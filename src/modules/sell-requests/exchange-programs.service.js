@@ -143,7 +143,7 @@ async function programsFor(productId) {
 }
 
 async function productPrice(productId) {
-  const { rows } = await query('SELECT name, COALESCE(sale_price, price) AS price FROM products WHERE id = $1 AND is_active = TRUE', [productId])
+  const { rows } = await query('SELECT p.name, COALESCE(p.sale_price, p.price) AS price FROM products p JOIN categories c ON c.id = p.category_id WHERE p.id = $1 AND p.is_active = TRUE AND p.deleted_at IS NULL AND p.exchange_enabled = TRUE AND c.exchange_enabled = TRUE AND c.deleted_at IS NULL', [productId])
   return rows[0] ? { name: rows[0].name, price: num(rows[0].price) } : null
 }
 

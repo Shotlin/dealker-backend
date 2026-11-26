@@ -117,7 +117,7 @@ export const listingsService = {
       `SELECT sp.id, sp.shop_id, sp.product_id, sp.approval_status, sp.listing_status, sp.rejection_reason, sp.approved_at,
               sp.price AS selling_price, sp.mrp, sp.stock_quantity, sp.handling_time_days, sp.cod_eligible,
               sp.nationwide_shipping_enabled, sp.local_delivery_enabled, sp.weight_grams, sp.seller_sku, sp.sold_count, sp.created_at,
-              p.name, p.brand, p.description, p.category_id, c.name AS category_name, p.images, p.thumbnail_url, p.condition, p.condition_notes,
+              p.name, p.brand, p.description, p.category_id, c.name AS category_name, p.exchange_enabled, c.exchange_enabled AS category_exchange_enabled, p.images, p.thumbnail_url, p.condition, p.condition_notes,
               p.usage_duration, p.warranty_info, p.accessories_included, p.battery_health, p.serial_number, p.imei, p.has_invoice, p.hsn_code,
               sp.qc_status, sp.qc_mode, sp.qc_score, sp.qc_notes, sp.qc_checked_at,
               sp.sell_b2c, sp.sell_b2b, sp.wholesale_price, sp.min_order_qty, sp.b2b_discount_pct, sp.b2b_notes, sp.vendor_qc, p.video_url, p.highlights,
@@ -219,6 +219,11 @@ export const listingsService = {
           input.condition, input.conditionNotes || null, input.usageDuration || null, input.warrantyInfo || null, input.accessoriesIncluded || null,
           input.batteryHealth ?? null, input.serialNumber || null, Boolean(input.hasInvoice), singleUnit ? 1 : 10,
           input.imei ? String(input.imei).replace(/[\s-]/g, '') : null])).rows[0].id
+      if (input.exchangeEnabled !== undefined) {
+        const category = await client.query('SELECT exchange_enabled FROM categories WHERE id = $1 AND deleted_at IS NULL FOR SHARE', [input.categoryId])
+        if (!category.rows[0]?.exchange_enabled) throw err(422, 'Exchange is not allowed for this category', 'EXCHANGE_NOT_ALLOWED')
+        await client.query('UPDATE products SET exchange_enabled = $2 WHERE id = $1', [pid, input.exchangeEnabled])
+      }
       if (input.videoUrl) await client.query(`UPDATE products SET video_url = $2 WHERE id = $1`, [pid, input.videoUrl])
       const hl = cleanHighlights(input.highlights)
       if (hl) await client.query(`UPDATE products SET highlights = $2::jsonb WHERE id = $1`, [pid, JSON.stringify(hl)])
@@ -262,9 +267,13 @@ export const listingsService = {
     const client = await getClient()
     try {
       await client.query('BEGIN')
+      if (input.exchangeEnabled !== undefined) {
+        const category = await client.query('SELECT exchange_enabled FROM categories WHERE id = $1 AND deleted_at IS NULL FOR SHARE', [input.categoryId ?? cur.category_id])
+        if (!category.rows[0]?.exchange_enabled) throw err(422, 'Exchange is not allowed for this category', 'EXCHANGE_NOT_ALLOWED')
+      }
       const sets = []; const vals = [cur.product_id]
       const set = (col, v) => { vals.push(v); sets.push(`${col} = $${vals.length}`) }
-      const map = { name: 'name', description: 'description', categoryId: 'category_id', brand: 'brand', condition: 'condition', conditionNotes: 'condition_notes',
+      const map = { exchangeEnabled: 'exchange_enabled', name: 'name', description: 'description', categoryId: 'category_id', brand: 'brand', condition: 'condition', conditionNotes: 'condition_notes',
         usageDuration: 'usage_duration', warrantyInfo: 'warranty_info', accessoriesIncluded: 'accessories_included', batteryHealth: 'battery_health',
         serialNumber: 'serial_number', imei: 'imei', hasInvoice: 'has_invoice', hsnCode: 'hsn_code', gstRate: 'gst_rate', returnPolicyDays: 'return_policy_days' }
       for (const [k, col] of Object.entries(map)) {

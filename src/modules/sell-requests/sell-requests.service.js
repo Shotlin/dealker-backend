@@ -603,7 +603,8 @@ export async function createRequest(actor, input) {
     const price = Number(e.newProductPrice)
     if (!String(e.newProduct || '').trim() || !Number.isFinite(price) || price <= 0) throw new SellError('VALIDATION', 'Exchange needs the new product and its price', 422)
     exchangeIn = { newProduct: String(e.newProduct).trim().slice(0, 200), newProductPrice: price }
-    // When the app says which product it is (it always does), the old device must be one that product accepts.
+    // Customer exchanges must identify the product so eligibility cannot be bypassed.
+    if (actor.kind === 'CUSTOMER' && !e.productId) throw new SellError('VALIDATION', 'Choose a product for this exchange', 422)
     if (e.productId) exchangeIn.creditLimit = await creditLimit(e.productId, deviceModel.category)
   }
 
