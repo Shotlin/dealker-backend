@@ -5,6 +5,20 @@ const STATUS = ['OPEN', 'ASSIGNED', 'IN_PROGRESS', 'RESOLVED', 'CLOSED', 'REOPEN
 const PRIORITY = ['LOW', 'NORMAL', 'HIGH', 'URGENT']
 const CATEGORY = ['GENERAL', 'ORDER', 'DELIVERY', 'RETURN_REFUND', 'PAYMENT', 'PRODUCT', 'ACCOUNT', 'SELLER']
 
+/** Files already uploaded by the client (photos via /uploads/local, files via /uploads/support-file); we only store the links. */
+const attachments = {
+  type: 'array', maxItems: 5,
+  items: {
+    type: 'object', required: ['url'], additionalProperties: false,
+    properties: {
+      url: { type: 'string', pattern: '^https?://', maxLength: 1000 },
+      name: { type: 'string', maxLength: 200 },
+      type: { enum: ['IMAGE', 'FILE'] },
+      size: { type: 'integer', minimum: 0 },
+    },
+  },
+}
+
 const wrap = (fn) => async (req, reply) => {
   try {
     return await fn(req, reply)
@@ -38,10 +52,10 @@ export async function adminSupportRoutes(fastify) {
 
   fastify.post('/tickets/:id/messages', {
     preHandler: pre,
-    schema: { body: { type: 'object', required: ['body'], properties: { body: { type: 'string', minLength: 1, maxLength: 4000 }, internal: { type: 'boolean' } }, additionalProperties: false } },
+    schema: { body: { type: 'object', properties: { body: { type: 'string', maxLength: 4000 }, internal: { type: 'boolean' }, attachments }, additionalProperties: false } },
   }, wrap(async (req, reply) => reply.code(201).send({
     success: true,
-    data: await svc.addMessage(req.params.id, { body: req.body.body, internal: req.body.internal, sender: { type: 'AGENT', id: me(req) } }),
+    data: await svc.addMessage(req.params.id, { body: req.body.body, attachments: req.body.attachments, internal: req.body.internal, sender: { type: 'AGENT', id: me(req) } }),
   })))
 
   fastify.patch('/tickets/:id', {
@@ -80,8 +94,8 @@ export async function customerSupportRoutes(fastify) {
 
   fastify.post('/tickets/:id/messages', {
     preHandler: pre,
-    schema: { body: { type: 'object', required: ['body'], properties: { body: { type: 'string', minLength: 1, maxLength: 4000 } }, additionalProperties: false } },
+    schema: { body: { type: 'object', properties: { body: { type: 'string', maxLength: 4000 }, attachments }, additionalProperties: false } },
   }, wrap(async (req, reply) => reply.code(201).send({
-    success: true, data: await svc.addMessage(req.params.id, { body: req.body.body, sender: { type: 'CUSTOMER', id: me(req) } }),
+    success: true, data: await svc.addMessage(req.params.id, { body: req.body.body, attachments: req.body.attachments, sender: { type: 'CUSTOMER', id: me(req) } }),
   })))
 }

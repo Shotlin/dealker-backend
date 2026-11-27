@@ -317,6 +317,7 @@ function manageRoutes(scopeKind) {
       act('pickup/sync', vendorOrStaff, async (a, id) => journey.syncPickup(a, id, await (async () => { const { ShippingService } = await import('../shipping/shipping.service.js'); return new ShippingService() })()))
       act('pickup/simulate', vendorOrStaff, (a, id) => autoPickup.advanceSimulation(a, id))
       act('pickup/store-closed', vendorOrStaff, (a, id, b) => autoPickup.storeClosed(a, id, b))
+      act('deal/complete', vendorOnly, (a, id, b) => journey.completeInPersonDeal(a, id, b))
       act('received', vendorOrStaff, (a, id) => journey.markReceived(a, id))
       act('returned', vendorOrStaff, (a, id) => journey.markReturned(a, id))
       // finance

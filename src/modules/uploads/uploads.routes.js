@@ -1,5 +1,6 @@
 import { UploadsController } from './uploads.controller.js'
 import { UploadsService } from './uploads.service.js'
+import { uploadSupportFile } from './support-file.handler.js'
 
 /**
  * Uploads routes plugin
@@ -51,6 +52,17 @@ export default async function uploadsRoutes(fastify) {
     },
     preHandler: [fastify.authenticate, fastify.authorize(['ADMIN'])],
   }, controller.uploadFile.bind(controller))
+
+  // POST /support-file — PDF / doc / docx / image for a support message [AUTH: customer, vendor, admin]
+  fastify.post('/support-file', {
+    schema: {
+      tags: ['Uploads'],
+      summary: 'Upload a support attachment (PDF, DOC, DOCX, image; max 10 MB)',
+      security: [{ bearerAuth: [] }],
+      consumes: ['multipart/form-data'],
+    },
+    preHandler: [fastify.authenticate],
+  }, uploadSupportFile)
 
   // GET /proxy — Proxy a Cloudinary file for mobile clients
   fastify.get('/proxy', {

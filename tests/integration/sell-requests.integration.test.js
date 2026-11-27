@@ -164,9 +164,9 @@ d('sell requests (real database)', () => {
       expect(rj.offers[0].status).toBe('DECLINED')
     })
 
-    it('rejects absurd offers and offers from inactive vendors', async () => {
+    it('rejects out-of-range offers and offers from inactive vendors', async () => {
       const x = await svc.createRequest(admin(), input())
-      await expect(svc.placeOffer(vendorA(), x.id, { amount: 10_000_000 })).rejects.toMatchObject({ code: 'VALIDATION' })
+      await expect(svc.placeOffer(vendorA(), x.id, { amount: 100_000_000 })).rejects.toMatchObject({ code: 'VALIDATION' })
       await expect(svc.placeOffer(vendorA(), x.id, { amount: -5 })).rejects.toMatchObject({ code: 'VALIDATION' })
       await q(`UPDATE vendors SET status='SUSPENDED' WHERE id=$1`, [F.vendorA])
       await expect(svc.placeOffer(vendorA(), x.id, { amount: 20000 })).rejects.toMatchObject({ code: 'VENDOR_NOT_ACTIVE' })

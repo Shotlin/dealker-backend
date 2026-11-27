@@ -189,7 +189,7 @@ d('sell journey', () => {
       expect((await call('GET', `${S}/${l.id}/offers`, T.other)).status).toBe(404)
     })
 
-    it('a vendor cannot offer once the window closes; the customer can refresh a limited number of times', async () => {
+    it('a vendor cannot offer once the window closes; the customer can refresh any number of times', async () => {
       await q(`UPDATE sell_requests SET offers_close_at = NOW() - INTERVAL '1 minute' WHERE id = $1`, [l.id])
       expect((await call('POST', `${M}/${l.id}/offers`, T.buyA, { amount: 39000 })).body.code).toBe('OFFERS_CLOSED')
       const stale = (await call('GET', `${S}/${l.id}/offers`, T.cust)).data
@@ -198,8 +198,7 @@ d('sell journey', () => {
       expect((await call('POST', `${S}/${l.id}/offers/${stale.offers[0].id}/accept`, T.cust)).body.code).toBe('OFFERS_CLOSED')
       expect((await call('POST', `${S}/${l.id}/offers/refresh`, T.cust)).data.open).toBe(true)
       expect((await call('POST', `${M}/${l.id}/offers`, T.buyA, { amount: 39000 })).status).toBe(200)
-      await call('POST', `${S}/${l.id}/offers/refresh`, T.cust)
-      expect((await call('POST', `${S}/${l.id}/offers/refresh`, T.cust)).body.code).toBe('REFRESH_LIMIT')
+      for (let i = 0; i < 4; i++) expect((await call('POST', `${S}/${l.id}/offers/refresh`, T.cust)).status).toBe(200)
     })
 
     it('accepting is exclusive even in parallel; the others are declined and the buyer must now pay', async () => {
@@ -408,6 +407,78 @@ d('sell journey', () => {
       await fund(a.id)
       expect((await call('POST', `${M}/${a.id}/pickup`, T.winner, { provider: 'SELF' })).status).toBe(409)   // pickup is only for PICKUP bookings
       expect((await call('POST', `${M}/${a.id}/received`, T.winner)).data.stage).toBe('RECEIVED')
+    })
+  })
+
+  describe('face-to-face deal (store visit / meet in person)', () => {
+    const upload = async (who, name = 'p.png') => {
+      const m = mp(name, 'image/png', Buffer.concat([PNG, crypto.randomBytes(8)]))
+      const up = await app.inject({ method: 'POST', url: `${M}/media`, headers: { authorization: `Bearer ${who.token}`, ...m.headers }, payload: m.payload })
+      expect(up.statusCode, up.body).toBe(201)
+      return up.json().data.files[0].media.id
+    }
+    const complete = (id, who, b) => call('POST', `${M}/${id}/deal/complete`, who, b)
+
+    it('store visit + UPI: needs the payment screenshot and the selfie, then completes with the agreed amount', async () => {
+      const a = await accepted()
+      const b = await call('POST', `${S}/${a.id}/fulfilment`, T.cust, { fulfilment: 'IN_STORE' })
+      expect(b.status, JSON.stringify(b.body)).toBe(200)
+      expect(b.data.nextAction).toBe('VISIT_STORE')
+      expect(b.data.buyer.address).toMatch(/Main Rd/)
+      expect(b.data.vendorPayment.status).toBe('NONE')
+      expect(b.data.steps.map((x) => x.label)).toEqual(['Offer Accepted', 'Store Visit Planned', 'Deal Done'])
+      // no escrow / courier / receive steps in this mode
+      expect((await call('POST', `${M}/${a.id}/received`, T.winner)).status).toBe(409)
+      expect((await call('POST', `${M}/${a.id}/pickup`, T.winner, { provider: 'SELF' })).status).toBe(409)
+      expect((await call('POST', `${M}/${a.id}/vendor-payment`, T.winner, { method: 'UPI', reference: 'UTR123456789', idempotencyKey: key() })).status).toBe(409)
+
+      const selfie = await upload(T.winner), proof = await upload(T.winner)
+      expect((await complete(a.id, T.winner, { method: 'UPI', selfieMediaId: selfie })).body.code).toBe('PAYMENT_PROOF_REQUIRED')
+      expect((await complete(a.id, T.winner, { method: 'UPI', paymentProofMediaId: proof })).body.code).toBe('SELFIE_REQUIRED')
+      expect((await complete(a.id, T.winner, { method: 'CARD', selfieMediaId: selfie })).status).toBe(422)
+      expect((await complete(a.id, T.winner, { method: 'UPI', selfieMediaId: selfie, paymentProofMediaId: selfie })).status).toBe(422)
+      const stranger = T.winner === T.buyA ? T.buyB : T.buyA
+      expect((await complete(a.id, stranger, { method: 'UPI', selfieMediaId: selfie, paymentProofMediaId: proof })).status).toBe(404)
+      expect((await complete(a.id, T.cust, { method: 'UPI', selfieMediaId: selfie, paymentProofMediaId: proof })).status).toBeGreaterThanOrEqual(400)
+
+      const done = await complete(a.id, T.winner, { method: 'UPI', selfieMediaId: selfie, paymentProofMediaId: proof, reference: 'UTR998877665544' })
+      expect(done.status, JSON.stringify(done.body)).toBe(200)
+      expect(done.data).toMatchObject({ stage: 'PAID', status: 'COMPLETED' })
+      expect(done.data.deal).toMatchObject({ method: 'UPI', amount: a.offer.amount, reference: 'UTR998877665544' })
+      expect((await complete(a.id, T.winner, { method: 'UPI', selfieMediaId: selfie, paymentProofMediaId: proof })).status).toBe(409)   // double submit
+
+      const mine = await call('GET', `${S}/${a.id}`, T.cust)
+      expect(mine.data.media.filter((m) => m.stage === 'HANDOVER_SELFIE')).toHaveLength(1)
+      expect(mine.data.media.filter((m) => m.stage === 'PAYMENT_PROOF')).toHaveLength(1)
+      const j = await call('GET', `${S}/${a.id}/journey`, T.cust)
+      expect(j.data).toMatchObject({ nextAction: 'DONE', deal: { method: 'UPI' } })
+      expect(j.data.steps.every((x) => x.done)).toBe(true)
+    })
+
+    it('meet in person + cash: no screenshot needed, but the selfie is; address and time are required', async () => {
+      const a = await accepted()
+      expect((await call('POST', `${S}/${a.id}/fulfilment`, T.cust, { fulfilment: 'MEET_UP' })).status).toBe(422)
+      expect((await call('POST', `${S}/${a.id}/fulfilment`, T.cust, { fulfilment: 'MEET_UP', date: tomorrow(), window: '9 AM - 12 PM', address: 'short', pincode: '700001' })).status).toBe(422)
+      const b = await call('POST', `${S}/${a.id}/fulfilment`, T.cust, { fulfilment: 'MEET_UP', date: tomorrow(), window: '12 PM - 3 PM', address: 'Near City Centre metro gate 2, Salt Lake', pincode: '700091' })
+      expect(b.status, JSON.stringify(b.body)).toBe(200)
+      expect(b.data.nextAction).toBe('MEET_BUYER')
+      expect(b.data.fulfilment).toMatchObject({ mode: 'MEET_UP', window: '12 PM - 3 PM' })
+      expect(b.data.buyer.address).toBeUndefined()
+      expect((await complete(a.id, T.winner, { method: 'CASH' })).body.code).toBe('SELFIE_REQUIRED')
+      const selfie = await upload(T.winner)
+      const done = await complete(a.id, T.winner, { method: 'CASH', selfieMediaId: selfie })
+      expect(done.status, JSON.stringify(done.body)).toBe(200)
+      expect(done.data.deal.method).toBe('CASH')
+      expect(done.data.payments.find((p) => p.kind === 'DIRECT_PAYMENT')).toMatchObject({ method: 'CASH', status: 'PAID' })
+    })
+
+    it('cannot start a face-to-face deal after the buyer already paid through Dealkr; a customer cannot complete it', async () => {
+      const a = await accepted()
+      await fund(a.id)
+      const b = await call('POST', `${S}/${a.id}/fulfilment`, T.cust, { fulfilment: 'IN_STORE' })
+      expect(b.status).toBe(409)
+      expect(b.body.code).toBe('FULFILMENT_UNAVAILABLE')
+      expect((await complete(a.id, T.winner, { method: 'CASH', selfieMediaId: await upload(T.winner) })).status).toBe(409)   // not a face-to-face request
     })
   })
 

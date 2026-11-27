@@ -268,9 +268,11 @@ export const supportService = {
   },
 
   // ── Messages ─────────────────────────────────────────────────────────
-  async addMessage(id, { body, internal = false, sender }) {
+  async addMessage(id, { body, attachments = [], internal = false, sender }) {
+    const files = Array.isArray(attachments) ? attachments.slice(0, 5) : []
     const text = String(body || '').trim()
-    if (!text) throw httpError(400, 'Message is empty', 'VALIDATION_ERROR')
+    if (!text && !files.length) throw httpError(400, 'Message is empty', 'VALIDATION_ERROR')
+    const shown = text || (files.length === 1 ? (files[0].type === 'IMAGE' ? '📷 Photo' : `📎 ${files[0].name || 'File'}`) : `📎 ${files.length} attachments`)
     const client = await getClient()
     try {
       await client.query('BEGIN')
@@ -282,8 +284,8 @@ export const supportService = {
       if (isCustomer && t.status === 'CLOSED') throw httpError(409, 'This conversation is closed. Please start a new one.', 'CLOSED')
       const isInternal = !isCustomer && Boolean(internal)
       const { rows: m } = await client.query(
-        `INSERT INTO support_messages (ticket_id, sender_type, sender_id, body, is_internal) VALUES ($1,$2,$3,$4,$5) RETURNING id, created_at`,
-        [id, sender.type, sender.id, text, isInternal])
+        `INSERT INTO support_messages (ticket_id, sender_type, sender_id, body, is_internal, attachments) VALUES ($1,$2,$3,$4,$5,$6::jsonb) RETURNING id, created_at`,
+        [id, sender.type, sender.id, text, isInternal, JSON.stringify(files)])
 
       let status = t.status
       let assignedTo = t.assigned_to
@@ -291,7 +293,7 @@ export const supportService = {
         if (['RESOLVED', 'CLOSED'].includes(t.status)) { status = 'REOPENED'; await addEvent(client, id, 'STATUS', sender.id, t.status, status) }
         await client.query(
           `UPDATE support_tickets SET status=$2, last_message_at=NOW(), last_message_preview=$3, last_sender_type='CUSTOMER', agent_unread=agent_unread+1, resolved_at=NULL, updated_at=NOW() WHERE id=$1`,
-          [id, status, preview(text)])
+          [id, status, preview(shown)])
       } else if (isInternal) {
         await client.query(`UPDATE support_tickets SET updated_at = NOW() WHERE id = $1`, [id])
       } else {
@@ -300,10 +302,10 @@ export const supportService = {
         await client.query(
           `UPDATE support_tickets SET status=$2, assigned_to=$3, assigned_at=COALESCE(assigned_at, NOW()), last_message_at=NOW(), last_message_preview=$4, last_sender_type='AGENT',
                   customer_unread=customer_unread+1, agent_unread=0, first_response_at=COALESCE(first_response_at, NOW()), updated_at=NOW() WHERE id=$1`,
-          [id, status, assignedTo, preview(text)])
+          [id, status, assignedTo, preview(shown)])
         await client.query(
           `INSERT INTO notifications (user_id, title, body, type, data) VALUES ($1,'Dealkr Support replied',$2,'SUPPORT',$3)`,
-          [t.user_id, preview(text), JSON.stringify({ ticketId: id, ticketNumber: t.ticket_number })])
+          [t.user_id, preview(shown), JSON.stringify({ ticketId: id, ticketNumber: t.ticket_number })])
       }
       await client.query('COMMIT')
       emit('support:message', { ticketId: id, internal: isInternal, from: sender.type }, { customerId: isInternal ? null : t.user_id, assigneeId: assignedTo })

@@ -74,14 +74,34 @@ d('sell negotiation', () => {
       const est = await call('POST', `${S}/estimate`, T.cust, body())
       expect(est.status).toBe(200)
       const mine = Math.round(est.data.quote * 1.15)
+      const before = Date.now()
       const r = await listed({ expectedPrice: mine })
       expect(r.status, JSON.stringify(r.body)).toBe(201)
-      expect(r.data.expectedPrice).toBe(mine)
+      const { rows: [saved] } = await q('SELECT expected_price, quote, created_at FROM sell_requests WHERE id = $1', [r.data.id])
+      expect(Number(saved.expected_price)).toBe(mine)
+      expect(Number(saved.quote)).toBe(est.data.quote)
+      expect(saved.created_at.getTime()).toBeGreaterThanOrEqual(before)
+      expect(saved.created_at.getTime()).toBeLessThanOrEqual(Date.now())
+      const priceAndTime = { expectedPrice: mine, quote: est.data.quote, createdAt: saved.created_at.toISOString() }
+      expect(r.data).toMatchObject(priceAndTime)
       const list = await call('GET', `${S}/mine`, T.cust)
       const row = list.data.items.find((x) => x.id === r.data.id)
-      expect(row.askingPrice).toBe(mine)
+      expect(row).toMatchObject({ ...priceAndTime, askingPrice: mine })
       expect(row.offerCount).toBe(0)
       expect(row).toHaveProperty('imageUrl')
+      const leads = await call('GET', `${M}?q=${r.data.code}`, T.buyA)
+      expect(leads.data.items).toEqual([expect.objectContaining({ id: r.data.id, ...priceAndTime })])
+      const detail = await call('GET', `${M}/${r.data.id}`, T.buyA)
+      expect(detail.data).toMatchObject(priceAndTime)
+    })
+    it('keeps the price typed for a phone outside the catalogue', async () => {
+      const custom = { brand: 'Test', model: `Phone ${rand()}`, expectedPrice: 30000, storage: true, colour: true }
+      const r = await listed({ model: undefined, custom })
+      expect(r.status, JSON.stringify(r.body)).toBe(201)
+      expect(r.data.quote).not.toBe(30000)
+      const { rows: [saved] } = await q('SELECT expected_price FROM sell_requests WHERE id = $1', [r.data.id])
+      expect(Number(saved.expected_price)).toBe(30000)
+      expect(r.data.expectedPrice).toBe(30000)
     })
     it('refuses nonsense prices', async () => {
       const high = await listed({ expectedPrice: 99999999 })
@@ -94,6 +114,25 @@ d('sell negotiation', () => {
       expect(r.status).toBe(201)
       expect(r.data.expectedPrice).toBe(r.data.quote)
     })
+  })
+
+  it('accepts and saves a vendor offer above the former valuation cap', async () => {
+    const model = `Offer test phone ${rand()}`
+    await q(`INSERT INTO sell_device_models (name, category, variants, colors, base_price)
+             VALUES ($1, 'Smartphone', '["128GB"]', '["White"]', 22000)`, [model])
+    const r = await listed({ model, expectedPrice: 30000 })
+    expect(r.status, JSON.stringify(r.body)).toBe(201)
+    expect(r.data.quote).toBeLessThan(28000)
+    const route = `${M}/${r.data.id}/offers`
+    expect((await call('POST', route, T.cust, { amount: 28000 })).status).toBe(403)
+    expect((await call('POST', route, T.buyA, { amount: 0 })).status).toBe(422)
+    const offer = await call('POST', route, T.buyA, { amount: 28000 })
+    expect(offer.status, JSON.stringify(offer.body)).toBe(200)
+    expect(offer.data.offers).toEqual([expect.objectContaining({ amount: 28000 })])
+    const { rows: [saved] } = await q('SELECT amount FROM sell_request_offers WHERE request_id = $1 AND vendor_id = $2', [r.data.id, T.buyA.vendorId])
+    expect(Number(saved.amount)).toBe(28000)
+    const customer = await call('GET', `${S}/${r.data.id}/offers`, T.cust)
+    expect(customer.data).toMatchObject({ askingPrice: 30000, offers: [{ amount: 28000 }] })
   })
 
   describe('chat', () => {

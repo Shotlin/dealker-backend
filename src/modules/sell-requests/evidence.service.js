@@ -14,10 +14,10 @@ import { query } from '../../config/database.js'
 import { SellError, addEvent, getSettings, lock, tx } from './sell-requests.service.js'
 import { EvidenceError, removeEvidence, saveEvidence, signEvidence } from './evidence-storage.js'
 
-export const STAGES = ['CUSTOMER_SUBMISSION', 'PICKUP_INSPECTION', 'TECHNICIAN_QC', 'FINAL_QC', 'DISPUTE']
+export const STAGES = ['CUSTOMER_SUBMISSION', 'PICKUP_INSPECTION', 'TECHNICIAN_QC', 'FINAL_QC', 'DISPUTE', 'PAYMENT_PROOF', 'HANDOVER_SELFIE']
 const CUSTOMER_STAGES = ['CUSTOMER_SUBMISSION', 'DISPUTE']
 // The buyer (vendor) inspects the phone itself, so it records pickup and inspection evidence.
-const VENDOR_STAGES = ['PICKUP_INSPECTION', 'TECHNICIAN_QC', 'FINAL_QC']
+const VENDOR_STAGES = ['PICKUP_INSPECTION', 'TECHNICIAN_QC', 'FINAL_QC', 'PAYMENT_PROOF', 'HANDOVER_SELFIE']
 const TERMINAL = ['REJECTED', 'CANCELLED', 'COMPLETED']
 const MAX_PENDING_PER_USER = 30
 const MAX_ATTACH_BATCH = 30
@@ -29,6 +29,8 @@ const STAGE_LABEL = {
   TECHNICIAN_QC: 'technician QC',
   FINAL_QC: 'final QC',
   DISPUTE: 'dispute',
+  PAYMENT_PROOF: 'payment proof',
+  HANDOVER_SELFIE: 'handover selfie',
 }
 
 export function serializeMedia(m) {

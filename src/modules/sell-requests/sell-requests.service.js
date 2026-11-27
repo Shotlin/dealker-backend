@@ -573,7 +573,9 @@ export async function createRequest(actor, input) {
       : 'Sell requests are created from the Sell section — use /sell-requests', 422)
   }
   // Phones and tablets are identified by a checked IMEI; other devices (headphones, watches…) by an optional serial.
-  const deviceModel = await resolveModel(input)
+  const deviceModel = input.type === 'EXCHANGE'
+    ? await resolveModel(input)
+    : (await resolveModelOrCustom(input)).model
   const { rows: typeRows } = await query('SELECT needs_imei FROM exchange_device_types WHERE key = $1', [deviceModel.category])
   if (typeRows[0] ? typeRows[0].needs_imei : true) {
     if (!isValidImei(input.imei)) throw new SellError('INVALID_IMEI', 'IMEI must be 15 digits and pass the checksum', 422)
@@ -615,13 +617,17 @@ export async function createRequest(actor, input) {
     const out = await tx(async (client) => {
       const q = await quote(input, client)
       const images = await cleanImages(input.images, q.settings.max_images)
-      const expected = input.expectedPrice == null || input.expectedPrice === '' ? q.value : Number(input.expectedPrice)
+      const suppliedPrice = input.expectedPrice == null || input.expectedPrice === ''
+        ? (input.type === 'EXCHANGE' ? null : input.custom?.expectedPrice)
+        : input.expectedPrice
+      const hasAskingPrice = suppliedPrice != null && suppliedPrice !== ''
+      const expected = hasAskingPrice ? Number(suppliedPrice) : q.value
       if (!Number.isFinite(expected) || expected < 0) throw new SellError('VALIDATION', 'Expected price is invalid', 422)
       // The customer names their own price; the system value is only a suggestion. Keep it sane so buyers are not shown nonsense.
       if (input.type !== 'EXCHANGE' && expected > Number(q.base) * 2) {
         throw new SellError('ASKING_PRICE_TOO_HIGH', `Your price is far above what this phone sells for. Please ask for ${Math.round(Number(q.base) * 2).toLocaleString('en-IN')} or less.`, 422)
       }
-      if (input.type !== 'EXCHANGE' && input.expectedPrice != null && input.expectedPrice !== '' && expected < 100) {
+      if (input.type !== 'EXCHANGE' && hasAskingPrice && expected < 100) {
         throw new SellError('VALIDATION', 'Please enter your price in rupees', 422)
       }
       const credit = exchangeIn ? Math.min(q.value, exchangeIn.creditLimit ?? Infinity) : 0
@@ -861,14 +867,14 @@ export const assignVendor = (actor, id, vendorId) => tx(async (client) => {
 
 export const placeOffer = (actor, id, input) => { let fresh = null; return tx(async (client) => {
   const amount = Number(input.amount)
-  if (!Number.isFinite(amount) || amount <= 0) throw new SellError('VALIDATION', 'Offer amount must be greater than zero', 422)
+  if (!Number.isFinite(amount) || amount < 0.01) throw new SellError('VALIDATION', 'Offer amount must be at least ₹0.01', 422)
+  if (amount > 99_999_999.99) throw new SellError('VALIDATION', 'Offer amount exceeds the supported maximum', 422)
   const { rows: v } = await client.query(`SELECT 1 FROM vendors WHERE id = $1 AND is_active = TRUE AND status IN ('VERIFIED','ACTIVE') AND deleted_at IS NULL`, [actor.vendorId])
   if (!v[0]) throw new SellError('VENDOR_NOT_ACTIVE', 'Only verified, active vendors can place offers', 403)
   const r = await lock(client, id, actor)
   need(r, OPEN, 'This request is no longer open for offers')
   if (r.assigned_vendor_id) throw new SellError('ALREADY_ASSIGNED', 'A vendor has already been assigned', 409)
   if (r.offers_close_at && new Date(r.offers_close_at).getTime() < Date.now()) throw new SellError('OFFERS_CLOSED', 'The offer window for this request has closed', 409)
-  if (amount > Number(r.base_price) * 1.25) throw new SellError('VALIDATION', 'Offer is unrealistically high for this device', 422)
   const computed = await vendorDistanceKm(actor.vendorId, r.pickup_lat != null ? Number(r.pickup_lat) : null, r.pickup_lng != null ? Number(r.pickup_lng) : null)
   const distance = computed ?? (input.distanceKm == null ? null : Math.max(0, Math.min(999, Number(input.distanceKm) || 0)))
   const { rows: ex } = await client.query('SELECT id, status FROM sell_request_offers WHERE request_id=$1 AND vendor_id=$2 FOR UPDATE', [id, actor.vendorId])
