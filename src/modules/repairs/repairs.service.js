@@ -560,7 +560,8 @@ async function cleanLines(client, requestId, raw) {
     if (!Number.isInteger(qty) || qty < 1 || qty > 1000) throw new RepairError('VALIDATION', `Line ${n + 1}: quantity must be a whole number from 1 to 1000`, 422)
     if (!Number.isFinite(unit) || unit < 0 || unit > 1_000_000 || Math.abs(Math.round(unit * 100) / 100 - unit) > 1e-9) throw new RepairError('VALIDATION', `Line ${n + 1}: price must be between 0 and 10,00,000 with at most 2 decimals`, 422)
     if (l.itemId != null && !byId.has(l.itemId)) throw new RepairError('VALIDATION', `Line ${n + 1}: that device is not on this request`, 422)
-    return { itemId: l.itemId ?? null, kind, description, qty, unitPrice: Math.round(unit * 100) / 100, serviceCode: l.serviceCode ? text(l.serviceCode, 40) : undefined }
+    if (l.problemCategory != null && !PROBLEMS.includes(l.problemCategory)) throw new RepairError('VALIDATION', `Line ${n + 1}: unknown repair type`, 422)
+    return { itemId: l.itemId ?? null, kind, description, qty, unitPrice: Math.round(unit * 100) / 100, serviceCode: l.serviceCode ? text(l.serviceCode, 40) : undefined, ...(l.problemCategory ? { problemCategory: l.problemCategory } : {}) }
   })
   const priced = new Set(lines.filter((l) => l.kind !== 'DIAGNOSTIC' && l.itemId).map((l) => l.itemId))
   const missing = items.filter((i) => i.item_status === 'PENDING' && !priced.has(i.id))
