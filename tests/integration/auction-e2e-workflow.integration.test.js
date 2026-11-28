@@ -172,8 +172,8 @@ d('auction workflow B2C + B2B (real database)', () => {
     // admin pays the vendor out
     const payout = await svc.settlements.createPayout(U.seller.id, { notes: 'e2e', createdBy: U.adminUser.id })
     expect(Number(payout.amount)).toBe(vendorBal)
-    const paid = await svc.settlements.markPayoutPaid(payout.id, { utrNumber: 'UTR123', actorId: U.adminUser.id })
-    expect(paid.status).toBe('PAID')
+    // new payouts land in the owner's wallet (already PAID); the vendor then withdraws to the bank
+    expect(payout).toMatchObject({ status: 'PAID', destination: 'WALLET' })
 
     // admin dashboard: every number is visible and consistent
     const detail = await svc.admin.getManage(U.admin, a.id)

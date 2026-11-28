@@ -271,37 +271,79 @@ export class VendorSettlementsService {
     }
   }
 
-  async createPayout(vendorId, { amount, notes, createdBy } = {}) {
+  /**
+   * Pay a vendor out of their settlement balance.
+   *  - destination 'WALLET' (default, new money): the amount is credited to the vendor OWNER's Dealkr wallet in the same
+   *    transaction as the ledger debit, and the payout is PAID at once. The owner then withdraws to a bank (see withdrawals).
+   *  - destination 'BANK': the old manual flow — PROCESSING until an admin records the bank reference (markPayoutPaid).
+   * Payouts created before destinations existed are 'BANK' and are never credited to a wallet.
+   * With sellerOrderId the payout is tied to that parcel and a second payout for the same parcel is refused.
+   */
+  async createPayout(vendorId, { amount, notes, createdBy, destination = 'WALLET', sellerOrderId = null } = {}) {
+    const fail = (statusCode, message, code) => Object.assign(new Error(message), { statusCode, code })
+    if (!['WALLET', 'BANK'].includes(destination)) throw fail(400, 'destination must be WALLET or BANK', 'VALIDATION')
+    if (amount != null && amount !== '' && (!Number.isFinite(Number(amount)) || Number(amount) <= 0)) {
+      throw fail(400, 'amount must be a number greater than 0', 'VALIDATION')
+    }
     const client = await getClient()
     try {
       await client.query('BEGIN')
       const { rows: vendorCheck } = await client.query(`SELECT id FROM vendors WHERE id = $1`, [vendorId])
-      if (!vendorCheck[0]) { const err = new Error('Vendor not found'); err.code = 'NOT_FOUND'; throw err }
+      if (!vendorCheck[0]) { const err = new Error('Vendor not found'); err.code = 'NOT_FOUND'; err.statusCode = 404; throw err }
       const balance = await this.#vendorBalance(client, vendorId)
-      const payoutAmount = Math.min(Number(amount || balance), balance)
+      if (sellerOrderId) {
+        const { rows: so } = await client.query(`SELECT id FROM seller_orders WHERE id = $1 AND vendor_id = $2 FOR UPDATE`, [sellerOrderId, vendorId])
+        if (!so[0]) throw fail(404, 'Parcel not found for this vendor', 'NOT_FOUND')
+        const { rows: dupe } = await client.query(
+          `SELECT 1 FROM seller_order_payouts l JOIN settlement_payouts p ON p.id = l.payout_id
+            WHERE l.seller_order_id = $1 AND p.status IN ('PENDING', 'PROCESSING', 'PAID') LIMIT 1`, [sellerOrderId])
+        if (dupe[0]) throw fail(409, 'A payout already exists for this parcel', 'DUPLICATE')
+      }
+      const payoutAmount = Number(Math.min(amount ? Number(amount) : balance, balance).toFixed(2))
       if (payoutAmount <= 0) {
         const err = new Error('Nothing to pay out for this vendor')
         err.code = 'NOTHING_TO_PAY'
+        err.statusCode = 400
         throw err
       }
+      let ownerId = null
+      if (destination === 'WALLET') {
+        const { rows: o } = await client.query(
+          `SELECT user_id FROM vendor_users WHERE vendor_id = $1 AND role = 'VENDOR_OWNER' AND is_active AND deleted_at IS NULL
+            ORDER BY created_at LIMIT 1`, [vendorId])
+        if (!o[0]) throw fail(409, 'This vendor has no active owner account to receive the payout', 'NO_WALLET_OWNER')
+        ownerId = o[0].user_id
+      }
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('payout-number'))`)
       const { rows: seq } = await client.query(
         `SELECT COALESCE(MAX(NULLIF(regexp_replace(payout_number, '\\D', '', 'g'), '')::int), 0) + 1 AS n FROM settlement_payouts`
       )
       const payoutNumber = `PO-${String(seq[0].n).padStart(6, '0')}`
       const { rows: payout } = await client.query(
-        `INSERT INTO settlement_payouts (vendor_id, payout_number, amount, status, notes, created_by)
-         VALUES ($1, $2, $3, 'PROCESSING', $4, $5) RETURNING *`,
-        [vendorId, payoutNumber, payoutAmount, notes, createdBy]
-      )
-      const { rows: bal } = await client.query(
-        `SELECT COALESCE(SUM(amount), 0) AS bal FROM settlement_ledger WHERE vendor_id = $1`, [vendorId]
+        `INSERT INTO settlement_payouts (vendor_id, payout_number, amount, status, notes, created_by, destination, paid_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, ${destination === 'WALLET' ? 'NOW()' : 'NULL'}) RETURNING *`,
+        [vendorId, payoutNumber, payoutAmount, destination === 'WALLET' ? 'PAID' : 'PROCESSING', notes, createdBy, destination]
       )
       await client.query(
         `INSERT INTO settlement_ledger (vendor_id, entry_type, amount, balance_after, reason, actor_id, idempotency_key)
          VALUES ($1, 'PAYOUT', $2, $3, $4, $5, $6)`,
-        [vendorId, -payoutAmount, Number((Number(bal[0].bal) - payoutAmount).toFixed(2)),
+        [vendorId, -payoutAmount, Number((balance - payoutAmount).toFixed(2)),
          `Payout ${payoutNumber}`, createdBy, `payout:${payout[0].id}`]
       )
+      if (destination === 'WALLET') {
+        await client.query('INSERT INTO wallets (user_id, balance) VALUES ($1, 0) ON CONFLICT (user_id) DO NOTHING', [ownerId])
+        const { rows: w } = await client.query('SELECT id FROM wallets WHERE user_id = $1 FOR UPDATE', [ownerId])
+        const credited = await client.query('UPDATE wallets SET balance = balance + $1, updated_at = NOW() WHERE id = $2 RETURNING balance', [payoutAmount, w[0].id])
+        await client.query(
+          `INSERT INTO wallet_transactions (wallet_id, type, amount, description, reference_id, balance_after, sub_type, source_id)
+           VALUES ($1, 'CREDIT', $2, $3, $4, $5, 'PAYOUT_CREDIT', $6)`,
+          [w[0].id, payoutAmount, `Payout ${payoutNumber}`, payoutNumber, credited.rows[0].balance, payout[0].id]
+        )
+      }
+      if (sellerOrderId) {
+        await client.query(`INSERT INTO seller_order_payouts (payout_id, seller_order_id, amount) VALUES ($1,$2,$3)`, [payout[0].id, sellerOrderId, payoutAmount])
+        await client.query(`UPDATE seller_orders SET payout_status = $2, updated_at = NOW() WHERE id = $1`, [sellerOrderId, destination === 'WALLET' ? 'PAID' : 'PROCESSING'])
+      }
       await client.query('COMMIT')
       return payout[0]
     } catch (err) {
@@ -312,13 +354,20 @@ export class VendorSettlementsService {
     }
   }
 
+  /** Record the bank reference for a BANK payout. Only PENDING/PROCESSING bank payouts can move to PAID, once. */
   async markPayoutPaid(payoutId, { utrNumber, actorId } = {}) {
+    const utr = String(utrNumber || '').trim()
+    if (!utr) throw Object.assign(new Error('Enter the bank transfer reference (UTR)'), { statusCode: 400, code: 'VALIDATION' })
     const { rows } = await query(
-      `UPDATE settlement_payouts SET status = 'PAID', utr_number = COALESCE($2, utr_number), paid_at = NOW(), updated_at = NOW()
-        WHERE id = $1 RETURNING *`,
-      [payoutId, utrNumber || null]
+      `UPDATE settlement_payouts SET status = 'PAID', utr_number = $2, paid_at = NOW(), updated_at = NOW()
+        WHERE id = $1 AND destination = 'BANK' AND status IN ('PENDING', 'PROCESSING') RETURNING *`,
+      [payoutId, utr]
     )
-    return rows[0] || null
+    if (rows[0]) return rows[0]
+    const { rows: cur } = await query(`SELECT status, destination FROM settlement_payouts WHERE id = $1`, [payoutId])
+    if (!cur[0]) return null
+    const why = cur[0].destination === 'WALLET' ? 'This payout was credited to the vendor wallet; there is no bank transfer to record' : `This payout is already ${cur[0].status}`
+    throw Object.assign(new Error(why), { statusCode: 409, code: 'INVALID_TRANSITION' })
   }
 
   /** A vendor's own payouts (what Dealkr sent or is sending to their bank). Internal notes and staff ids are never exposed. */
@@ -331,7 +380,7 @@ export class VendorSettlementsService {
     if (['PENDING', 'PROCESSING', 'PAID', 'FAILED', 'CANCELLED'].includes(st)) { params.push(st); where += ` AND p.status = $${params.length}` }
     const [{ rows }, { rows: agg }, { rows: cnt }] = await Promise.all([
       query(
-        `SELECT p.id, p.payout_number, p.amount, p.status, p.utr_number, p.paid_at, p.created_at
+        `SELECT p.id, p.payout_number, p.amount, p.status, p.destination, p.utr_number, p.paid_at, p.created_at
            FROM settlement_payouts p ${where} ORDER BY p.created_at DESC, p.id DESC LIMIT ${lim} OFFSET ${(pg - 1) * lim}`, params),
       query(
         `SELECT COALESCE(SUM(amount) FILTER (WHERE status = 'PAID'), 0) AS paid,
@@ -343,7 +392,7 @@ export class VendorSettlementsService {
     ])
     return {
       data: rows.map((r) => ({
-        id: r.id, payout_number: r.payout_number, amount: Number(r.amount), status: r.status,
+        id: r.id, payout_number: r.payout_number, amount: Number(r.amount), status: r.status, destination: r.destination,
         utr_number: r.utr_number || null, paid_at: r.paid_at, created_at: r.created_at,
       })),
       summary: {

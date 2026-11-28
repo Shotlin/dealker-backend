@@ -15,8 +15,8 @@ const STATE_TEXT = {
   WAITING_DELIVERY: ['Waiting for delivery', 'The seller is paid only after the customer has received the parcel.'],
   RETURN_WINDOW: ['Delivered — in the return window', 'Dealkr keeps the money for {days} days in case the customer returns it.'],
   READY: ['Ready to be paid', '{ready}'],
-  PROCESSING: ['Payout in progress', 'A payout has been created. Mark it as paid once the bank transfer is done.'],
-  PAID: ['Paid', 'The seller has been paid for this parcel.'],
+  PROCESSING: ['Payout in progress', 'A bank payout has been created. Mark it as paid once the bank transfer is done.'],
+  PAID: ['Paid', 'The seller has been paid for this parcel (credited to the seller wallet, or sent to the bank).'],
   ON_HOLD: ['On hold', 'Payment is paused. Release the hold when the issue is sorted out.'],
   REVERSED: ['Nothing to pay', 'This parcel was cancelled or returned, so the seller earns nothing from it.'],
 }
@@ -101,15 +101,14 @@ export const orderPayouts = {
     const net = Number(so.payable_to_seller)
     if (!(net > 0)) throw err(409, 'There is nothing to pay on this parcel', 'INVALID_TRANSITION')
     if (b.vendor_balance < net) throw err(409, `The seller’s balance (₹${b.vendor_balance}) is lower than this parcel’s payout (₹${net}).`, 'INSUFFICIENT_BALANCE')
-    const payout = await settlements.createPayout(so.vendor_id, { amount: net, notes: `Payout for parcel ${so.seller_order_number}`, createdBy: actorId })
-    await query(`INSERT INTO seller_order_payouts (payout_id, seller_order_id, amount) VALUES ($1,$2,$3)`, [payout.id, sellerOrderId, net])
-    await query(`UPDATE seller_orders SET payout_status = 'PROCESSING', updated_at = NOW() WHERE id = $1`, [sellerOrderId])
+    // One transaction: ledger debit + wallet credit + parcel link, and a second payout for the parcel is refused.
+    await settlements.createPayout(so.vendor_id, { amount: net, notes: `Payout for parcel ${so.seller_order_number}`, createdBy: actorId, sellerOrderId })
     return so.order_id
   },
 
   async markPaid(payoutId, utr, actorId) {
     if (!String(utr || '').trim()) throw err(400, 'Enter the bank transfer reference (UTR)', 'VALIDATION_ERROR')
-    const p = await settlements.markPayoutPaid(payoutId, { utrNumber: utr.trim(), actorId })
+    const p = await settlements.markPayoutPaid(payoutId, { utrNumber: utr, actorId })
     if (!p) throw err(404, 'Payout not found', 'NOT_FOUND')
     const rows = (await query(`UPDATE seller_orders so SET payout_status = 'PAID', updated_at = NOW() FROM seller_order_payouts l WHERE l.payout_id = $1 AND l.seller_order_id = so.id RETURNING so.order_id`, [payoutId])).rows
     return rows[0]?.order_id

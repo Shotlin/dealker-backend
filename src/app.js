@@ -573,6 +573,11 @@ export const buildApp = async () => {
   await app.register(vendorSettlementsRoutes, {
     prefix: "/api/v1/settlements",
   });
+  const { vendorWithdrawalRoutes, adminWithdrawalRoutes } = await import(
+    "./modules/vendor-settlements/vendor-withdrawals.routes.js"
+  );
+  await app.register(vendorWithdrawalRoutes, { prefix: "/api/v1/settlements" });
+  await app.register(adminWithdrawalRoutes, { prefix: "/api/v1/admin/settlements" });
 
   // Commission rules + vendor wallet (reason-coded ledger view)
   const { adminCommissionRoutes } = await import("./modules/commission/commission.routes.js");

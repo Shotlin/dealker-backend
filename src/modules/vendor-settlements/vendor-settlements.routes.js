@@ -47,11 +47,11 @@ export const adminSettlementsRoutes = async function settlementsAdminRoutes(fast
           amount: request.body?.amount,
           notes: request.body?.notes,
           createdBy: request.user?.id,
+          destination: request.body?.destination || 'WALLET',
         })
         return { success: true, data: payout }
       } catch (err) {
-        if (err.code === 'NOT_FOUND') return reply.status(404).send({ success: false, message: err.message })
-        if (err.code === 'NOTHING_TO_PAY') return reply.status(400).send({ success: false, message: err.message })
+        if (err.statusCode && err.statusCode < 500) return reply.status(err.statusCode).send({ success: false, message: err.message, code: err.code })
         throw err
       }
     },
@@ -68,11 +68,16 @@ export const adminSettlementsRoutes = async function settlementsAdminRoutes(fast
   fastify.post('/payouts/:id/mark-paid', {
     preHandler: [fastify.authenticate, fastify.requirePermission('settlements.manage')],
     handler: async (request, reply) => {
-      const payout = await service.markPayoutPaid(request.params.id, {
-        utrNumber: request.body?.utrNumber, actorId: request.user?.id,
-      })
-      if (!payout) return reply.status(404).send({ success: false, message: 'Payout not found' })
-      return { success: true, data: payout }
+      try {
+        const payout = await service.markPayoutPaid(request.params.id, {
+          utrNumber: request.body?.utrNumber, actorId: request.user?.id,
+        })
+        if (!payout) return reply.status(404).send({ success: false, message: 'Payout not found' })
+        return { success: true, data: payout }
+      } catch (err) {
+        if (err.statusCode && err.statusCode < 500) return reply.status(err.statusCode).send({ success: false, message: err.message, code: err.code })
+        throw err
+      }
     },
   })
 }
