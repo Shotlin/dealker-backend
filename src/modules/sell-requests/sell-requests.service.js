@@ -623,10 +623,9 @@ export async function createRequest(actor, input) {
       const hasAskingPrice = suppliedPrice != null && suppliedPrice !== ''
       const expected = hasAskingPrice ? Number(suppliedPrice) : q.value
       if (!Number.isFinite(expected) || expected < 0) throw new SellError('VALIDATION', 'Expected price is invalid', 422)
-      // The customer names their own price; the system value is only a suggestion. Keep it sane so buyers are not shown nonsense.
-      if (input.type !== 'EXCHANGE' && expected > Number(q.base) * 2) {
-        throw new SellError('ASKING_PRICE_TOO_HIGH', `Your price is far above what this phone sells for. Please ask for ${Math.round(Number(q.base) * 2).toLocaleString('en-IN')} or less.`, 422)
-      }
+      // The customer names their own price; the system value is only a suggestion (the app warns, never blocks).
+      // Only the column limit (NUMERIC(10,2)) is enforced.
+      if (expected > 99999999) throw new SellError('VALIDATION', 'That price is too high. Please check the amount.', 422)
       if (input.type !== 'EXCHANGE' && hasAskingPrice && expected < 100) {
         throw new SellError('VALIDATION', 'Please enter your price in rupees', 422)
       }

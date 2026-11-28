@@ -57,6 +57,8 @@ const forType = (r, m) => {
   return { ...m, title: fix(m.title), body: fix(m.body) }
 }
 
+/** Store drop-off paid directly at the store (same rule as sell-journey isStoreDeal; kept here to avoid an import cycle). */
+const storeDeal = (r) => r.fulfilment === 'DROP_OFF' && ['NONE', 'PENDING'].includes(r.vendor_payment_status)
 const rupees = (n) => `₹${Number(n).toLocaleString('en-IN')}`
 const MAX_BROADCAST_VENDORS = 500
 
@@ -77,7 +79,7 @@ const COPY = {
     c: (r, x) => ({ title: 'Request rejected', body: `${r.code} could not be accepted${x.reason ? `: ${x.reason}` : '.'}` }),
     v: (r) => ({ to: 'OFFERED', title: 'Request closed', body: `${r.code} · ${r.model_name} was rejected.` }),
   },
-  OFFER_ACCEPTED: { v: (r) => ({ to: 'ASSIGNED', title: 'Your offer was accepted', body: `${r.code} · ${r.model_name} at ${rupees(r.final_price)}. Pay to confirm the purchase.` }) },
+  OFFER_ACCEPTED: { v: (r) => ({ to: 'ASSIGNED', title: 'Your offer was accepted', body: `${r.code} · ${r.model_name} at ${rupees(r.final_price)}. Wait for the seller to choose how to hand over the phone.` }) },
   MESSAGE_FROM_VENDOR: { c: (r, x) => ({ title: `New message about your ${r.model_name}`, body: String(x.preview || '').slice(0, 90) }) },
   MESSAGE_FROM_CUSTOMER: { v: (r, x) => ({ to: 'THREAD', title: `Seller replied · ${r.code}`, body: String(x.preview || '').slice(0, 90) }) },
   OFFERS_REFRESHED: { v: (r) => ({ to: 'ALL_ACTIVE', title: 'Offers reopened', body: `${r.model_name} ${r.variant} — place or update your offer.` }) },
@@ -90,7 +92,13 @@ const COPY = {
   DEAL_COMPLETED: { c: (r) => ({ title: `${rupees(r.payout_amount)} received`, body: `${r.code}: the buyer paid ${r.deal_method === 'UPI' ? 'by UPI' : 'in cash'} for your ${r.model_name}. Open Dealkr to see the payment proof and photo.` }) },
   RECEIVED: { c: (r) => ({ title: 'Phone received', body: `${r.code}: the buyer has your ${r.model_name} and will inspect it now.` }) },
   PRICE_REVISED: { c: (r) => ({ title: 'Price changed after inspection', body: `${r.code}: please review the new price in the app.` }) },
-  FINAL_PRICE_APPROVED: { c: (r) => ({ title: 'Final price approved', body: `${r.code}: ${rupees(r.payout_amount ?? r.final_price)} is ready. Choose how you want to be paid.` }) },
+  FINAL_PRICE_APPROVED: {
+    c: (r) => ({ title: 'Final price approved', body: storeDeal(r)
+      ? `${r.code}: the buyer will pay you ${rupees(r.payout_amount ?? r.final_price)} at the store, by UPI or cash.${r.deal_upi ? '' : ' Add your UPI ID in the app to be paid by UPI.'}`
+      : `${r.code}: ${rupees(r.payout_amount ?? r.final_price)} is ready. Choose how you want to be paid.` }),
+    v: (r) => (storeDeal(r) ? { to: 'ASSIGNED', title: 'Final price agreed', body: `${r.code} · pay the seller ${rupees(r.payout_amount ?? r.final_price)} by UPI or cash, then take the selfie.` } : null),
+  },
+  DEAL_UPI_ADDED: { v: (r) => ({ to: 'ASSIGNED', title: 'Seller added their UPI ID', body: `${r.code} · ${r.model_name}: pay ${rupees(r.final_price)} to ${r.deal_upi}.` }) },
   PAYOUT_PROCESSING: { c: (r) => ({ title: 'Payment is on its way', body: `${r.code}: we are sending ${rupees(r.payout_amount)} to ${r.payout_display || 'your account'}.` }) },
   PAYOUT_PAID: { c: (r) => ({ title: `${rupees(r.payout_amount)} sent`, body: `${r.code}: payment sent to ${r.payout_display || 'you'}. Thank you for selling with Dealkr.` }) },
   PAYOUT_FAILED: { c: (r) => ({ title: 'Payment could not be sent', body: `${r.code}: please check your payment details and choose again.` }) },
@@ -134,8 +142,8 @@ export function notifySellEvent(kind, requestId, extra = {}) {
       if (copy.c && r.user_id && !extra.skipCustomer) {
         await send([r.user_id], 'customer', { ...forType(r, copy.c(r, extra)), data })
       }
-      if (copy.v) {
-        const v = copy.v(r, extra)
+      const v = copy.v ? copy.v(r, extra) : null
+      if (v) {
         let vendorIds = []
         if (v.to === 'ASSIGNED') vendorIds = r.assigned_vendor_id ? [r.assigned_vendor_id] : []
         else if (v.to === 'OFFERED') {

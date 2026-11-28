@@ -168,6 +168,19 @@ d('sell journey', () => {
 
   describe('listing → offers → accept', () => {
     let l
+    it('the customer may ask any price above the suggestion (only the column limit is enforced)', async () => {
+      for (const [price, status] of [[150000, 201], [999999999, 422]]) {
+        const i = imei()
+        const chk = await call('POST', `${S}/verify-imei`, T.cust, { imei: i })
+        const r = await call('POST', S, T.cust, body({ imei: i, imeiCheckId: chk.data.checkId, expectedPrice: price }))
+        expect(r.status, JSON.stringify(r.body)).toBe(status)
+        if (status === 201) {
+          expect(Number(r.data.expectedPrice ?? r.data.expected_price)).toBe(price)
+          await call('POST', `${S}/${r.data.id}/cancel`, T.cust, { reason: 'test' })
+        }
+      }
+    })
+
     it('the request stores the estimate band, offer window and the IMEI check', async () => {
       l = await listed({ offerA: 38000, offerB: 41000 })
       const j = (await call('GET', `${S}/${l.id}/journey`, T.cust)).data
@@ -201,13 +214,14 @@ d('sell journey', () => {
       for (let i = 0; i < 4; i++) expect((await call('POST', `${S}/${l.id}/offers/refresh`, T.cust)).status).toBe(200)
     })
 
-    it('accepting is exclusive even in parallel; the others are declined and the buyer must now pay', async () => {
+    it('accepting is exclusive even in parallel; the others are declined; no advance is asked before a hand-over is chosen', async () => {
       const offers = (await call('GET', `${S}/${l.id}/offers`, T.cust)).data.offers
       const [a, b] = await Promise.all(offers.map((o) => call('POST', `${S}/${l.id}/offers/${o.id}/accept`, T.cust)))
       expect([a.status, b.status].sort()).toEqual([200, 409])
       const j = (await call('GET', `${S}/${l.id}/journey`, T.cust)).data
       expect(j).toMatchObject({ stage: 'OFFER_ACCEPTED', nextAction: 'CHOOSE_FULFILMENT', status: 'IN_PROGRESS' })
-      expect(j.vendorPayment).toMatchObject({ status: 'PENDING' })
+      expect(j.vendorPayment).toMatchObject({ status: 'NONE' })
+      for (const v of [T.buyA, T.buyB]) expect((await call('POST', `${M}/${l.id}/vendor-payment`, v, { method: 'UPI', reference: 'UTR123456789', idempotencyKey: key() })).status).toBeGreaterThanOrEqual(404)
       const { rows } = await q(`SELECT status, COUNT(*)::int AS n FROM sell_request_offers WHERE request_id = $1 GROUP BY status`, [l.id])
       expect(Object.fromEntries(rows.map((r) => [r.status, r.n]))).toMatchObject({ ACCEPTED: 1, DECLINED: 1 })
     })
@@ -396,17 +410,117 @@ d('sell journey', () => {
     })
   })
 
-  describe('drop-off at the store', () => {
-    it('no courier: the customer drops the phone, the buyer marks it received after being paid', async () => {
+  describe('drop-off at the store (paid directly, no advance)', () => {
+    const upload = async (who) => {
+      const m = mp('s.png', 'image/png', Buffer.concat([PNG, crypto.randomBytes(8)]))
+      const up = await app.inject({ method: 'POST', url: `${M}/media`, headers: { authorization: `Bearer ${who.token}`, ...m.headers }, payload: m.payload })
+      expect(up.statusCode, up.body).toBe(201)
+      return up.json().data.files[0].media.id
+    }
+    const complete = (id, who, b) => call('POST', `${M}/${id}/deal/complete`, who, b)
+    const dropOff = async () => {
       const a = await accepted()
       const b = await call('POST', `${S}/${a.id}/fulfilment`, T.cust, { fulfilment: 'DROP_OFF' })
       expect(b.status, JSON.stringify(b.body)).toBe(200)
+      return { a, b }
+    }
+
+    it('no advance: received at the store, inspected, re-priced, accepted, then paid by UPI to the seller\'s UPI ID with a selfie', async () => {
+      const { a, b } = await dropOff()
       expect(b.data.buyer.address).toMatch(/Main Rd/)
-      expect(b.data.steps.map((s) => s.label)).toEqual(['Offer Accepted', 'Drop-off Chosen', 'Buyer Paid', 'Received at Store', 'Inspection', 'Final Price Approved', 'Payment Sent'])
-      expect((await call('POST', `${M}/${a.id}/received`, T.winner)).body.code).toBe('VENDOR_NOT_FUNDED')
+      expect(b.data.nextAction).toBe('DROP_OFF_DEVICE')
+      expect(b.data.vendorPayment.status).toBe('NONE')
+      expect(b.data.deal).toMatchObject({ mode: 'DROP_OFF', direct: true, store: true, sellerUpi: null })
+      expect(b.data.steps.map((s) => s.label)).toEqual(['Offer Accepted', 'Drop-off Chosen', 'Received at Store', 'Inspection', 'Final Price Approved', 'Paid at Store'])
+      // the buyer cannot pay Dealkr in advance for a drop-off
+      expect((await call('POST', `${M}/${a.id}/vendor-payment`, T.winner, { method: 'UPI', reference: 'UTR123456789', idempotencyKey: key() })).body.code).toBe('NO_ADVANCE_PAYMENT')
+      expect((await call('POST', `${M}/${a.id}/vendor-payment/confirm`, T.admin, { method: 'UPI', reference: 'X12345678', idempotencyKey: key() })).body.code).toBe('NO_ADVANCE_PAYMENT')
+      expect((await call('POST', `${M}/${a.id}/pickup`, T.winner, { provider: 'SELF' })).status).toBe(409)
+      // cannot be completed before the phone is received and priced
+      expect((await complete(a.id, T.winner, { method: 'CASH', selfieMediaId: await upload(T.winner) })).status).toBe(409)
+
+      // the seller adds a UPI ID any time; bad ones are refused; strangers cannot
+      expect((await call('POST', `${S}/${a.id}/deal/upi`, T.cust, { upiId: 'not-a-upi' })).status).toBe(422)
+      expect((await call('POST', `${S}/${a.id}/deal/upi`, T.other, { upiId: 'x@okaxis' })).status).toBe(404)
+      const up = await call('POST', `${S}/${a.id}/deal/upi`, T.cust, { upiId: 'seller.name@okaxis' })
+      expect(up.status, JSON.stringify(up.body)).toBe(200)
+      expect(up.data.deal.sellerUpi).toBe('seller.name@okaxis')
+
+      const rec = await call('POST', `${M}/${a.id}/received`, T.winner)
+      expect(rec.status, JSON.stringify(rec.body)).toBe(200)
+      expect(rec.data.stage).toBe('RECEIVED')
+      expect((await call('GET', `${S}/${a.id}/journey`, T.cust)).data.nextAction).toBe('WAIT_FOR_INSPECTION')
+
+      const lower = a.offer.amount - 2000
+      expect((await inspect(a.id, { price: lower })).status).toBe(200)
+      let j = (await call('GET', `${S}/${a.id}/journey`, T.cust)).data
+      expect(j).toMatchObject({ stage: 'FINAL_PRICE', nextAction: 'DECIDE_FINAL_PRICE' })
+      expect((await call('POST', `${S}/${a.id}/qc/decision`, T.cust, { decision: 'ACCEPT' })).status).toBe(200)
+      j = (await call('GET', `${S}/${a.id}/journey`, T.cust)).data
+      expect(j).toMatchObject({ stage: 'PAYOUT_PENDING', nextAction: 'GET_PAID_AT_STORE', payout: null })
+      expect(j.payoutOptions).toBeUndefined()
+      expect(j.deal.amountDue).toBe(lower)
+      // the Dealkr payout is never used for a store deal
+      expect((await call('POST', `${S}/${a.id}/payout`, T.cust, { method: 'UPI', upiId: 'seller.name@okaxis' })).status).toBe(409)
+
+      const v = await call('GET', `${M}/${a.id}`, T.winner)
+      expect(v.status).toBe(200)
+      expect(v.data.journey.deal).toMatchObject({ sellerUpi: 'seller.name@okaxis', amountDue: lower })
+      const selfie = await upload(T.winner)
+      expect((await complete(a.id, T.cust, { method: 'UPI', selfieMediaId: selfie })).status).toBeGreaterThanOrEqual(400)
+      // UPI from the buyer's app: the screenshot is optional, the selfie is not
+      expect((await complete(a.id, T.winner, { method: 'UPI' })).body.code).toBe('SELFIE_REQUIRED')
+      const done = await complete(a.id, T.winner, { method: 'UPI', selfieMediaId: selfie, reference: 'UTR445566778899' })
+      expect(done.status, JSON.stringify(done.body)).toBe(200)
+      expect(done.data).toMatchObject({ stage: 'PAID', status: 'COMPLETED' })
+      expect(done.data.deal).toMatchObject({ method: 'UPI', amount: lower, reference: 'UTR445566778899' })
+      expect(done.data.payments.find((p) => p.kind === 'DIRECT_PAYMENT')).toMatchObject({ method: 'UPI', amount: lower, status: 'PAID' })
+      expect(done.data.payments.some((p) => p.kind === 'CUSTOMER_PAYOUT' || p.kind === 'VENDOR_FUNDING')).toBe(false)
+      expect((await complete(a.id, T.winner, { method: 'UPI', selfieMediaId: selfie })).status).toBe(409)   // double submit
+      expect((await call('POST', `${S}/${a.id}/deal/upi`, T.cust, { upiId: 'other@ybl' })).status).toBe(409)   // finished
+      j = (await call('GET', `${S}/${a.id}/journey`, T.cust)).data
+      expect(j.nextAction).toBe('DONE')
+      expect(j.steps.every((x) => x.done)).toBe(true)
+    })
+
+    it('unchanged price + cash: the selfie completes it at the agreed amount', async () => {
+      const { a } = await dropOff()
+      expect((await call('POST', `${M}/${a.id}/received`, T.winner)).status).toBe(200)
+      expect((await inspect(a.id)).status).toBe(200)
+      expect((await call('GET', `${S}/${a.id}/journey`, T.cust)).data.nextAction).toBe('GET_PAID_AT_STORE')
+      expect((await complete(a.id, T.winner, { method: 'CASH' })).body.code).toBe('SELFIE_REQUIRED')
+      const done = await complete(a.id, T.winner, { method: 'CASH', selfieMediaId: await upload(T.winner) })
+      expect(done.status, JSON.stringify(done.body)).toBe(200)
+      expect(done.data.deal).toMatchObject({ method: 'CASH', amount: a.offer.amount })
+    })
+
+    it('declining the new price closes the sale and the phone goes back; no money involved', async () => {
+      const { a } = await dropOff()
+      await call('POST', `${M}/${a.id}/received`, T.winner)
+      await inspect(a.id, { price: a.offer.amount - 5000 })
+      expect((await call('POST', `${S}/${a.id}/qc/decision`, T.cust, { decision: 'DECLINE' })).status).toBe(200)
+      const j = (await call('GET', `${S}/${a.id}/journey`, T.cust)).data
+      expect(j.stage).toBe('RETURNING')
+      expect(j.vendorPayment.status).toBe('NONE')
+      expect((await call('POST', `${M}/${a.id}/returned`, T.winner)).status).toBe(200)
+    })
+
+    it('a drop-off already paid through Dealkr (old flow) keeps the held money and the platform payout', async () => {
+      const a = await accepted()
+      await bookPickup(a.id)
       await fund(a.id)
-      expect((await call('POST', `${M}/${a.id}/pickup`, T.winner, { provider: 'SELF' })).status).toBe(409)   // pickup is only for PICKUP bookings
+      // A drop-off booked under the old rules, with the buyer's money already held by Dealkr.
+      await q(`UPDATE sell_requests SET fulfilment = 'DROP_OFF', stage = 'PICKUP_REQUESTED' WHERE id = $1`, [a.id])
+      await q('DELETE FROM sell_pickups WHERE request_id = $1', [a.id])
+      const b = await call('GET', `${S}/${a.id}/journey`, T.cust)
+      expect(b.status, JSON.stringify(b.body)).toBe(200)
+      expect(b.data.vendorPayment.status).toBe('HELD')
+      expect(b.data.deal).toBeNull()
+      expect(b.data.steps.map((s) => s.label)).toContain('Buyer Paid')
+      expect((await call('POST', `${S}/${a.id}/deal/upi`, T.cust, { upiId: 'x@okaxis' })).status).toBe(409)
       expect((await call('POST', `${M}/${a.id}/received`, T.winner)).data.stage).toBe('RECEIVED')
+      await inspect(a.id)
+      expect((await call('GET', `${S}/${a.id}/journey`, T.cust)).data.nextAction).toBe('CHOOSE_PAYOUT')
     })
   })
 
@@ -474,6 +588,7 @@ d('sell journey', () => {
 
     it('cannot start a face-to-face deal after the buyer already paid through Dealkr; a customer cannot complete it', async () => {
       const a = await accepted()
+      await bookPickup(a.id)
       await fund(a.id)
       const b = await call('POST', `${S}/${a.id}/fulfilment`, T.cust, { fulfilment: 'IN_STORE' })
       expect(b.status).toBe(409)

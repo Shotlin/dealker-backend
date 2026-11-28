@@ -114,6 +114,7 @@ function customerRoutes(scopeKind) {
       fastify.post('/:id/fulfilment', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await journey.bookFulfilment(request.user.id, request.params.id, request.body || {}))))
       fastify.get('/:id/journey', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await journey.getJourney(request.user.id, request.params.id))))
       fastify.post('/:id/payout', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await journey.choosePayout(request.user.id, request.params.id, request.body || {}))))
+      fastify.post('/:id/deal/upi', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await journey.saveDealUpi(request.user.id, request.params.id, request.body || {}))))
     }
 
     fastify.post('/quote', { preHandler: auth }, wrap(async (request) => {

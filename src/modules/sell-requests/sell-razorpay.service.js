@@ -44,6 +44,8 @@ export async function createFundingOrder(actor, id) {
   if (!r || (actor.kind === 'VENDOR' && r.assigned_vendor_id !== actor.vendorId)) throw new SellError('NOT_FOUND', 'Sell request not found', 404)
   if (!r.assigned_vendor_id || !r.accepted_offer_id) throw new SellError('INVALID_STATE', 'No offer has been accepted yet', 409)
   if (['CANCELLED', 'REJECTED', 'COMPLETED'].includes(r.status)) throw new SellError('INVALID_STATE', 'This request is closed', 409)
+  // Only a courier pickup is paid in advance; drop-off and face-to-face deals are paid to the seller directly.
+  if (r.fulfilment !== 'PICKUP') throw new SellError('NO_ADVANCE_PAYMENT', r.fulfilment ? 'No advance payment for this deal: you pay the seller directly' : 'Wait for the seller to choose how to hand over the phone', 409)
   if (!['PENDING', 'SUBMITTED'].includes(r.vendor_payment_status)) throw new SellError('INVALID_STATE', 'Payment for this request is already settled', 409)
   const amount = money(r.final_price)
 

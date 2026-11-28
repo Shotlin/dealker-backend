@@ -74,6 +74,8 @@ d('sell razorpay', () => {
     const acc = await call('POST', `${S}/${l.id}/offers/${best.id}/accept`, T.cust)
     expect(acc.status, JSON.stringify(acc.body)).toBe(200)
     T.winner = best.vendorId === T.buyA.vendorId ? T.buyA : T.buyB
+    // Only a courier pickup is paid in advance through Dealkr.
+    expect((await bookPickup(l.id)).status).toBe(200)
     return { ...l, offer: best }
   }
   const fund = async (id, who = T.winner) => {
@@ -380,12 +382,11 @@ d('sell razorpay', () => {
       expect((await journey(a.id)).stage).toBe('RECEIVED')
     })
 
-    it('demo mode: paying before the customer picks a slot books it as soon as the slot is chosen', async () => {
+    it('demo mode: a chosen pickup slot is booked as soon as the buyer pays (never before)', async () => {
       await setSim(true)
-      const a = await accepted()
-      await payOnline(a.id)
+      const a = await accepted()   // the pickup slot is chosen, the buyer has not paid yet
       expect((await mgmt(a.id)).pickup).toBeNull()
-      await bookPickup(a.id)
+      await payOnline(a.id)
       expect((await mgmt(a.id)).pickup).toMatchObject({ auto: true, simulated: true })
     })
 

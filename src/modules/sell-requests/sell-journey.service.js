@@ -50,6 +50,14 @@ const CLOSED = ['REJECTED', 'CANCELLED', 'COMPLETED']
 export const IN_PERSON_MODES = ['IN_STORE', 'MEET_UP']
 export const DEAL_METHODS = ['UPI', 'CASH']
 const isInPerson = (r) => IN_PERSON_MODES.includes(r.fulfilment)
+/**
+ * Drop-off at the buyer's store is a direct deal: no advance to Dealkr. The buyer receives the phone, inspects it
+ * (and may re-price), then pays the seller at the store by UPI or cash and takes a selfie. Old drop-offs whose buyer
+ * already paid through Dealkr (SUBMITTED / HELD / refunds) keep the held-money flow and the platform payout.
+ */
+export const isStoreDeal = (r) => r.fulfilment === 'DROP_OFF' && ['NONE', 'PENDING'].includes(r.vendor_payment_status)
+const isDirect = (r) => isInPerson(r) || isStoreDeal(r)
+const DIRECT_NO_ADVANCE = 'No advance payment for this deal: you pay the seller directly'
 
 /** Rounded to the nearest ₹100 like every other quote. */
 const round100 = (n) => Math.round(Number(n) / 100) * 100
@@ -212,13 +220,12 @@ export const acceptOffer = (userId, id, offerId) => tx(async (client) => {
   if (!o) throw new SellError('OFFER_NOT_FOUND', 'Offer not found', 404)
   if (o.status !== 'OPEN') throw new SellError('OFFER_UNAVAILABLE', 'That offer is no longer available', 409)
   if (!o.live) throw new SellError('OFFER_UNAVAILABLE', 'That buyer is not available right now', 409)
-  const s = await getSettings(client)
   const declined = await client.query(`SELECT vendor_id FROM sell_request_offers WHERE request_id = $1 AND vendor_id <> $2 AND status = 'OPEN'`, [id, o.vendor_id])
   await client.query(`UPDATE sell_request_offers SET status = CASE WHEN id = $2 THEN 'ACCEPTED' ELSE 'DECLINED' END, updated_at = NOW() WHERE request_id = $1 AND status IN ('OPEN','ACCEPTED')`, [id, offerId])
   await client.query(
     `UPDATE sell_requests SET assigned_vendor_id = $2, final_price = $3, status = 'IN_PROGRESS', accepted_offer_id = $4, accepted_at = NOW(),
-            stage = 'OFFER_ACCEPTED', vendor_payment_status = $5, updated_at = NOW() WHERE id = $1`,
-    [id, o.vendor_id, o.amount, offerId, s.require_vendor_funding ? 'PENDING' : 'NONE'])
+            stage = 'OFFER_ACCEPTED', vendor_payment_status = 'NONE', updated_at = NOW() WHERE id = $1`,
+    [id, o.vendor_id, o.amount, offerId])
   await addEvent(client, id, 'OFFER_ACCEPTED', `Offer accepted — ${o.vendor_name}`, actor, { vendorId: o.vendor_id, amount: num(o.amount) })
   return declined.rows.map((x) => x.vendor_id)
 }).then((declinedVendorIds) => {
@@ -279,8 +286,11 @@ export const bookFulfilment = (userId, id, input = {}) => tx(async (client) => {
   await client.query(
     `UPDATE sell_requests SET fulfilment = $2, pickup_address = $3, pickup_pincode = $4, pickup_lat = COALESCE($5, pickup_lat), pickup_lng = COALESCE($6, pickup_lng),
             pickup_date = $7, pickup_window = $8, pickup_note = $9, stage = 'PICKUP_REQUESTED',
-            vendor_payment_status = CASE WHEN $10 THEN 'NONE' ELSE vendor_payment_status END, updated_at = NOW() WHERE id = $1`,
-    [id, mode, address, pincode, lat, lng, date, win, text(input.note, 300) || null, inPerson])
+            vendor_payment_status = CASE WHEN $10 AND vendor_payment_status IN ('NONE','PENDING') THEN 'NONE'
+                                         WHEN $11 AND vendor_payment_status = 'NONE' THEN 'PENDING' ELSE vendor_payment_status END,
+            updated_at = NOW() WHERE id = $1`,
+    // Only a courier pickup needs the buyer's advance (seller and buyer never meet); drop-off and face-to-face are paid directly.
+    [id, mode, address, pincode, lat, lng, date, win, text(input.note, 300) || null, inPerson || mode === 'DROP_OFF', mode === 'PICKUP' && Boolean(s.require_vendor_funding)])
   await addEvent(client, id, 'FULFILMENT_BOOKED', { PICKUP: 'Pickup requested', DROP_OFF: 'Drop-off chosen', IN_STORE: 'Store visit chosen', MEET_UP: 'Meet in person chosen' }[mode], actor, { mode, date, window: win })
 }).then(async () => { notifySellEvent('FULFILMENT_BOOKED', id, { skipCustomer: true }); await autoBookPickup(id).catch(() => {}); return getJourney(userId, id) })
 
@@ -294,6 +304,7 @@ const assignedVendorOnly = (actor, r) => {
 export const submitVendorFunding = (actor, id, input = {}) => tx(async (client) => {
   const r = await lock(client, id, actor)
   assignedVendorOnly(actor, r)
+  if (isDirect(r)) throw new SellError('NO_ADVANCE_PAYMENT', DIRECT_NO_ADVANCE, 409)
   if (r.vendor_payment_status === 'NONE' && !r.assigned_vendor_id) throw new SellError('INVALID_STATE', 'No offer has been accepted yet', 409)
   if (!['PENDING', 'SUBMITTED'].includes(r.vendor_payment_status)) throw new SellError('INVALID_STATE', 'Payment for this request is already settled', 409)
   const method = input.method
@@ -317,6 +328,7 @@ export const submitVendorFunding = (actor, id, input = {}) => tx(async (client) 
 export const confirmVendorFunding = (actor, id, input = {}) => tx(async (client) => {
   const r = await lock(client, id, actor)
   if (!r.assigned_vendor_id) throw new SellError('INVALID_STATE', 'No offer has been accepted yet', 409)
+  if (isDirect(r)) throw new SellError('NO_ADVANCE_PAYMENT', 'The buyer pays the seller directly for this deal', 409)
   if (!['PENDING', 'SUBMITTED'].includes(r.vendor_payment_status)) throw new SellError('INVALID_STATE', 'Payment for this request is already settled', 409)
   const amount = money(r.final_price)
   const { rows: sub } = await client.query(`SELECT * FROM sell_payments WHERE request_id = $1 AND kind = 'VENDOR_FUNDING' AND status = 'SUBMITTED' ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, [id])
@@ -441,7 +453,7 @@ export const markReceived = (actor, id) => tx(async (client) => {
   assignedVendorOnly(actor, r)
   if (isInPerson(r)) throw new SellError('INVALID_STATE', 'This is a face-to-face deal — complete it with the payment and selfie instead', 409)
   if (!r.fulfilment || !['PICKUP_REQUESTED', 'PICKUP_SCHEDULED', 'PICKED_UP', 'IN_TRANSIT'].includes(r.stage)) throw new SellError('INVALID_STATE', 'This request is not waiting for the phone to arrive', 409)
-  if (!(await fundedOrNotRequired(client, r))) throw new SellError('VENDOR_NOT_FUNDED', 'The buyer must pay before the phone is received', 409)
+  if (!isStoreDeal(r) && !(await fundedOrNotRequired(client, r))) throw new SellError('VENDOR_NOT_FUNDED', 'The buyer must pay before the phone is received', 409)
   const { rows: [p] } = await client.query('SELECT * FROM sell_pickups WHERE request_id = $1 FOR UPDATE', [id])
   if (p && p.status !== 'RECEIVED') {
     await client.query(`UPDATE sell_pickups SET status = 'RECEIVED', picked_up_at = COALESCE(picked_up_at, NOW()), received_at = NOW(), updated_at = NOW() WHERE id = $1`, [p.id])
@@ -462,8 +474,13 @@ export const markReceived = (actor, id) => tx(async (client) => {
 export const completeInPersonDeal = (actor, id, input = {}) => tx(async (client) => {
   const r = await lock(client, id, actor)
   assignedVendorOnly(actor, r)
-  if (!isInPerson(r)) throw new SellError('INVALID_STATE', 'This request is not a face-to-face deal', 409)
-  if (r.stage !== 'PICKUP_REQUESTED' || CLOSED.includes(r.status)) throw new SellError('INVALID_STATE', r.stage === 'PAID' ? 'This deal is already completed' : 'This deal cannot be completed right now', 409)
+  const store = isStoreDeal(r)
+  if (!isInPerson(r) && !store) throw new SellError('INVALID_STATE', 'This request is not a face-to-face deal', 409)
+  // A store drop-off is paid only after the inspection and the final price (the seller may have accepted a lower one).
+  if (r.stage !== (store ? 'PAYOUT_PENDING' : 'PICKUP_REQUESTED') || CLOSED.includes(r.status)) {
+    throw new SellError('INVALID_STATE', r.stage === 'PAID' ? 'This deal is already completed'
+      : store ? 'Receive the phone, finish the inspection and agree the final price first' : 'This deal cannot be completed right now', 409)
+  }
   const method = input.method
   if (!DEAL_METHODS.includes(method)) throw new SellError('VALIDATION', 'Choose how you paid: UPI or cash', 422)
   const amount = money(r.final_price)
@@ -471,24 +488,43 @@ export const completeInPersonDeal = (actor, id, input = {}) => tx(async (client)
   const uuid = (v) => (typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v) ? v : null)
   const selfieId = uuid(input.selfieMediaId), proofId = uuid(input.paymentProofMediaId)
   if (!selfieId) throw new SellError('SELFIE_REQUIRED', 'Add a selfie of you and the seller holding the phone', 422)
-  if (method === 'UPI' && !proofId) throw new SellError('PAYMENT_PROOF_REQUIRED', 'Add a screenshot of the UPI payment', 422)
-  const ids = method === 'UPI' ? [selfieId, proofId] : [selfieId]
+  // Store deals pay from the buyer's UPI app straight from Dealkr (UTR + selfie are the proof), so the screenshot is optional there.
+  if (method === 'UPI' && !proofId && !store) throw new SellError('PAYMENT_PROOF_REQUIRED', 'Add a screenshot of the UPI payment', 422)
+  const ids = method === 'UPI' && proofId ? [selfieId, proofId] : [selfieId]
   if (new Set(ids).size !== ids.length) throw new SellError('VALIDATION', 'The selfie and the payment screenshot must be two different photos', 422)
   const { rows: files } = await client.query('SELECT id, media_type FROM sell_request_media WHERE id = ANY($1) AND uploaded_by = $2 AND entity_id IS NULL', [ids, actor.userId])
   if (files.length !== ids.length) throw new SellError('NOT_FOUND', 'One or more uploads were not found — please upload again', 404)
   if (files.some((f) => f.media_type !== 'IMAGE')) throw new SellError('VALIDATION', 'The selfie and the payment screenshot must be photos', 422)
   await claimMedia(client, r, actor, [selfieId], 'HANDOVER_SELFIE')
-  if (method === 'UPI') await claimMedia(client, r, actor, [proofId], 'PAYMENT_PROOF')
+  if (method === 'UPI' && proofId) await claimMedia(client, r, actor, [proofId], 'PAYMENT_PROOF')
   const reference = text(input.reference, 80) || null
   await client.query(`INSERT INTO sell_payments (request_id, kind, method, amount, status, reference, idempotency_key, actor_id, actor_role)
                       VALUES ($1,'DIRECT_PAYMENT',$2,$3,'PAID',$4,$5,$6,$7)`, [id, method, amount, reference, `direct-${id}`, actor.userId, actor.kind])
   await client.query(
     `UPDATE sell_requests SET stage = 'PAID', status = 'COMPLETED', deal_method = $2, deal_reference = $3, deal_completed_at = NOW(),
             payout_status = 'PAID', payout_amount = $4, payout_at = NOW(), payout_display = $5, vendor_payment_status = 'NONE', decided_at = NOW(), updated_at = NOW() WHERE id = $1`,
-    [id, method, reference, amount, method === 'UPI' ? 'Paid directly by UPI' : 'Paid in cash'])
-  await addEvent(client, id, 'DEAL_COMPLETED', `Deal done — ₹${amount} paid ${method === 'UPI' ? 'by UPI' : 'in cash'}`, actor, { method, amount })
+    [id, method, reference, amount, method === 'UPI' ? `Paid directly by UPI${store && r.deal_upi ? ` to ${r.deal_upi}` : ''}` : 'Paid in cash'])
+  await addEvent(client, id, 'DEAL_COMPLETED', `Deal done — ₹${amount} paid ${method === 'UPI' ? 'by UPI' : 'in cash'}`, actor, { method, amount, upiId: method === 'UPI' && store ? r.deal_upi : undefined })
   await addEvent(client, id, 'COMPLETED', 'Completed', actor)
 }).then(() => { notifySellEvent('DEAL_COMPLETED', id); return getManageJourney(actor, id) })
+
+/**
+ * The seller tells the buyer where to send a UPI payment (store drop-off or face to face). Any time before the deal is
+ * done; the buyer sees it in the vendor app and pays it from their own UPI app. Not used for Dealkr payouts.
+ */
+export const saveDealUpi = (userId, id, input = {}) => tx(async (client) => {
+  const actor = { kind: 'CUSTOMER', scopeKind: 'SELL', userId }
+  const r = await lock(client, id, actor)
+  if (r.user_id !== userId) throw new SellError('NOT_FOUND', 'Sell request not found', 404)
+  if (!isDirect(r)) throw new SellError('INVALID_STATE', 'A UPI ID is only needed when the buyer pays you directly', 409)
+  if (CLOSED.includes(r.status) || ['PAID', 'RETURNING', 'CLOSED'].includes(r.stage)) throw new SellError('INVALID_STATE', 'This sale is already finished', 409)
+  const upi = text(input.upiId, 80)
+  if (!UPI_RE.test(upi)) throw new SellError('VALIDATION', 'Enter a valid UPI ID, like name@bank', 422)
+  if (upi === r.deal_upi) return false
+  await client.query('UPDATE sell_requests SET deal_upi = $2, updated_at = NOW() WHERE id = $1', [id, upi])
+  await addEvent(client, id, 'DEAL_UPI_ADDED', r.deal_upi ? 'Seller changed the UPI ID for payment' : 'Seller added a UPI ID for payment', actor)
+  return true
+}).then((changed) => { if (changed) notifySellEvent('DEAL_UPI_ADDED', id); return getJourney(userId, id) })
 
 // ── 6 · Inspection → final price (driven by request QC) ─────────────────
 
@@ -621,6 +657,7 @@ export async function choosePayout(userId, id, input = {}) {
     const actor = { kind: 'CUSTOMER', scopeKind: 'SELL', userId }
     const r = await lock(client, id, actor)
     if (r.user_id !== userId) throw new SellError('NOT_FOUND', 'Sell request not found', 404)
+    if (isDirect(r)) throw new SellError('INVALID_STATE', 'The buyer pays you directly at the store. Add your UPI ID instead, or take cash.', 409)
     if (r.stage !== 'PAYOUT_PENDING' || r.payout_status === 'PAID') throw new SellError('INVALID_STATE', 'Your payout can be set once the final price is approved', 409)
     if (r.payout_status === 'PROCESSING') throw new SellError('INVALID_STATE', 'Your payout is already being processed', 409)
     const opts = await payoutOptions(userId, Number(r.payout_amount))
@@ -641,7 +678,7 @@ export async function releasePayout(actor, id, { system = false } = {}) {
     const { rows } = await client.query('SELECT * FROM sell_requests WHERE id = $1 FOR UPDATE', [id])
     const r = rows[0]
     if (!r || r.kind !== 'SELL') throw new SellError('NOT_FOUND', 'Sell request not found', 404)
-    if (r.stage !== 'PAYOUT_PENDING' || r.payout_status !== 'PENDING' || !r.payout_method) return null
+    if (r.stage !== 'PAYOUT_PENDING' || r.payout_status !== 'PENDING' || !r.payout_method || isDirect(r)) return null
     if (!(await fundedOrNotRequired(client, r))) throw new SellError('VENDOR_NOT_FUNDED', 'The buyer’s payment has not been confirmed', 409)
     const amount = money(r.payout_amount)
     if (amount <= 0 || (r.vendor_payment_status === 'HELD' && amount > money(r.vendor_held_amount))) throw new SellError('AMOUNT_MISMATCH', 'The payout is more than the amount held', 409)
@@ -751,6 +788,10 @@ const CUSTOMER_STEPS = {
   ],
   IN_STORE: [['Offer Accepted', 'OFFER_ACCEPTED'], ['Store Visit Planned', 'FULFILMENT_BOOKED'], ['Deal Done', 'DEAL_COMPLETED']],
   MEET_UP: [['Offer Accepted', 'OFFER_ACCEPTED'], ['Meet-up Planned', 'FULFILMENT_BOOKED'], ['Deal Done', 'DEAL_COMPLETED']],
+  STORE_DEAL: [
+    ['Offer Accepted', 'OFFER_ACCEPTED'], ['Drop-off Chosen', 'FULFILMENT_BOOKED'], ['Received at Store', 'RECEIVED'], ['Inspection', 'INSPECTING'],
+    ['Final Price Approved', 'FINAL_PRICE_APPROVED'], ['Paid at Store', 'DEAL_COMPLETED'],
+  ],
   DROP_OFF: [
     ['Offer Accepted', 'OFFER_ACCEPTED'], ['Drop-off Chosen', 'FULFILMENT_BOOKED'], ['Buyer Paid', 'VENDOR_FUNDED'], ['Received at Store', 'RECEIVED'], ['Inspection', 'INSPECTING'],
     ['Final Price Approved', 'FINAL_PRICE_APPROVED'], ['Payment Sent', 'PAYOUT_PAID'],
@@ -764,6 +805,8 @@ function nextAction(r, qc, pickup) {
   if (r.stage === 'LISTED') return offerOpen(r) ? 'WAIT_FOR_OFFERS' : 'REFRESH_OFFERS'
   if (r.stage === 'OFFER_ACCEPTED') return 'CHOOSE_FULFILMENT'
   if (isInPerson(r) && r.stage === 'PICKUP_REQUESTED') return r.fulfilment === 'IN_STORE' ? 'VISIT_STORE' : 'MEET_BUYER'
+  if (isStoreDeal(r) && r.stage === 'PICKUP_REQUESTED') return 'DROP_OFF_DEVICE'
+  if (isStoreDeal(r) && r.stage === 'PAYOUT_PENDING') return 'GET_PAID_AT_STORE'
   if (['PICKUP_REQUESTED', 'PICKUP_SCHEDULED'].includes(r.stage)) {
     if (r.vendor_payment_status === 'PENDING' || r.vendor_payment_status === 'SUBMITTED') return 'WAIT_FOR_BUYER_PAYMENT'
     return r.stage === 'PICKUP_REQUESTED' ? (r.fulfilment === 'DROP_OFF' ? 'DROP_OFF_DEVICE' : 'WAIT_FOR_PICKUP_SLOT') : 'WAIT_FOR_PICKUP'
@@ -789,7 +832,7 @@ async function build(r, { forCustomer }) {
   ])
   const first = new Map()
   for (const e of ev) if (!first.has(e.kind)) first.set(e.kind, e)
-  const defs = r.fulfilment ? CUSTOMER_STEPS[r.fulfilment] : BEFORE_CHOICE
+  const defs = r.fulfilment ? CUSTOMER_STEPS[isStoreDeal(r) ? 'STORE_DEAL' : r.fulfilment] : BEFORE_CHOICE
   const ended = ['CANCELLED', 'REJECTED'].includes(r.status)
   const steps = defs.map(([label, kind]) => ({ key: kind, label, done: first.has(kind), at: iso(first.get(kind)?.created_at) }))
   // A step the courier never reported (picked up → received, skipping "in transit") must not stay open behind later ones.
@@ -812,18 +855,18 @@ async function build(r, { forCustomer }) {
       scheduledAt: iso(p.scheduled_at), pickedUpAt: iso(p.picked_up_at), receivedAt: iso(p.received_at),
     } : null,
     inspection: qc ? { status: qc.status, finalValuation: num(qc.final_valuation), customerDecision: qc.customer_decision, originalPrice: num(r.accepted_offer_id ? r.final_price : null) } : null,
-    payout: r.payout_status === 'NONE' && r.stage !== 'PAYOUT_PENDING' ? null : {
+    payout: r.payout_status === 'NONE' && (r.stage !== 'PAYOUT_PENDING' || isDirect(r)) ? null : {
       method: r.payout_method, display: r.payout_display, status: r.payout_status, amount: num(r.payout_amount), reference: forCustomer ? undefined : r.payout_reference,
       paidAt: iso(r.payout_at), receiptRef: r.payout_status === 'PAID' ? r.payout_reference : undefined,
     },
-    deal: isInPerson(r) ? { mode: r.fulfilment, method: r.deal_method, reference: r.deal_reference, amount: r.deal_completed_at ? num(r.payout_amount) : null, completedAt: iso(r.deal_completed_at), amountDue: r.accepted_offer_id ? num(r.final_price) : null } : null,
+    deal: isDirect(r) ? { mode: r.fulfilment, direct: true, store: isStoreDeal(r), sellerUpi: r.deal_upi || null, method: r.deal_method, reference: r.deal_reference, amount: r.deal_completed_at ? num(r.payout_amount) : null, completedAt: iso(r.deal_completed_at), amountDue: r.accepted_offer_id ? num(r.final_price) : null } : null,
     vendorPayment: { status: r.vendor_payment_status, heldAmount: num(r.vendor_held_amount), amountDue: r.accepted_offer_id ? num(r.final_price) : null },
   }
   if (!forCustomer) {
     out.payments = pay.map((x) => ({ id: x.id, kind: x.kind, method: x.method, amount: num(x.amount), status: x.status, reference: x.reference, note: x.note, at: iso(x.created_at) }))
     out.pickupEvents = p ? (await query('SELECT status, provider_status, note, occurred_at FROM sell_pickup_events WHERE pickup_id = $1 ORDER BY occurred_at', [p.id])).rows.map((e) => ({ status: e.status, providerStatus: e.provider_status, note: e.note, at: iso(e.occurred_at) })) : []
   } else {
-    out.payoutOptions = r.stage === 'PAYOUT_PENDING' ? await payoutOptions(r.user_id, Number(r.payout_amount)) : undefined
+    out.payoutOptions = r.stage === 'PAYOUT_PENDING' && !isDirect(r) ? await payoutOptions(r.user_id, Number(r.payout_amount)) : undefined
   }
   return out
 }

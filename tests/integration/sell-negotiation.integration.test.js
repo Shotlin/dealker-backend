@@ -104,9 +104,9 @@ d('sell negotiation', () => {
       expect(r.data.expectedPrice).toBe(30000)
     })
     it('refuses nonsense prices', async () => {
-      const high = await listed({ expectedPrice: 99999999 })
+      // Any price above the suggestion is allowed (user rule 2026-11-27); only the column limit is refused.
+      const high = await listed({ expectedPrice: 100000000 })
       expect(high.status).toBe(422)
-      expect(high.body.code).toBe('ASKING_PRICE_TOO_HIGH')
       expect((await listed({ expectedPrice: 5 })).status).toBe(422)
     })
     it('falls back to the system value when no price is sent', async () => {
