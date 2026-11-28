@@ -569,6 +569,21 @@ async function cleanLines(client, requestId, raw) {
   return lines
 }
 
+// What the new estimate changes compared with the price the customer last saw (earlier estimate, else the chosen offer).
+async function quoteChange(client, r, id, q) {
+  const { rows: prev } = await client.query(`SELECT lines, total FROM repair_quotes WHERE request_id = $1 AND status IN ('SUPERSEDED','APPROVED') ORDER BY version DESC LIMIT 1`, [id])
+  let before = prev[0] ? { lines: prev[0].lines, total: Number(prev[0].total) } : null
+  if (!before && r.selected_offer_id) {
+    const { rows: so } = await client.query('SELECT lines, total FROM repair_offers WHERE id = $1', [r.selected_offer_id])
+    if (so[0]) before = { lines: so[0].lines, total: Number(so[0].total) }
+  }
+  if (!before) return { previousTotal: null, addedParts: [] }
+  const had = new Set((before.lines || []).map((l) => l.problemCategory).filter(Boolean))
+  const label = (k) => String(k).replace(/_/g, ' ').toLowerCase()
+  const added = [...new Set(q.lines.map((l) => l.problemCategory).filter((k) => k && !had.has(k)))].map(label)
+  return { previousTotal: before.total, addedParts: added }
+}
+
 export const createQuote = (actor, id, { lines, note } = {}) => tx(async (client) => {
   staffOnly(actor)
   const r = await lock(client, id, actor)
@@ -582,8 +597,12 @@ export const createQuote = (actor, id, { lines, note } = {}) => tx(async (client
     `INSERT INTO repair_quotes (request_id, version, lines, subtotal, discount_pct, discount_amount, taxable, tax_pct, tax_amount, total, note, valid_until, created_by)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, NOW() + ($12 || ' days')::interval, $13)`,
     [id, v[0].v, JSON.stringify(q.lines), q.subtotal, q.discountPct, q.discountAmount, q.taxable, q.taxPct, q.taxAmount, q.total, text(note, 1000) || null, String(s.estimate_validity_days), actor.userId])
-  if (r.status === 'INSPECTION') await moveTo(client, r, 'ESTIMATE_SENT', actor, `Estimate sent — ₹${q.total}`, {}, { total: q.total, version: v[0].v })
-  else await addEvent(client, id, 'ESTIMATE_REVISED', `Estimate revised (v${v[0].v}) — ₹${q.total}`, actor, { meta: { total: q.total } })
+  const ch = await quoteChange(client, r, id, q)
+  const why = ch.previousTotal != null && ch.previousTotal !== q.total
+    ? ` (was ₹${ch.previousTotal}${ch.addedParts.length ? `, added ${ch.addedParts.join(', ')}` : ''})` : ''
+  const meta = { total: q.total, version: v[0].v, ...(ch.previousTotal != null ? { previousTotal: ch.previousTotal } : {}), ...(ch.addedParts.length ? { addedParts: ch.addedParts } : {}) }
+  if (r.status === 'INSPECTION') await moveTo(client, r, 'ESTIMATE_SENT', actor, `Estimate sent — ₹${q.total}${why}`, {}, meta)
+  else await addEvent(client, id, 'ESTIMATE_REVISED', `Estimate revised (v${v[0].v}) — ₹${q.total}${why}`, actor, { meta })
   return q.total
 }).then((total) => { notifyRepair('ESTIMATE_SENT', id, { total }); return getManage(actor, id) })
 
