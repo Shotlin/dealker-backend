@@ -1,3 +1,4 @@
+import { vendorShops, vendorShopFollow } from './vendor-shops.service.js'
 import { markPacked } from '../listing-units/units.service.js'
 import { b2b } from './b2b.service.js'
 import { requireVendorScope } from '../../middlewares/vendor-scope.js'
@@ -43,6 +44,21 @@ export async function vendorB2bRoutes(fastify) {
   const actor = (req) => ({ userId: req.userId || req.user.id, vendorId: req.vendorId, label: 'Vendor' })
 
   fastify.get('/requirements', { preHandler: pre }, wrap(async (req) => ({ success: true, ...(await b2b.listForVendor(req.vendorId, req.query || {})) })))
+  fastify.get('/shops', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await vendorShops(req.vendorId) })))
+  fastify.get('/shops/:id', { preHandler: pre, schema: { params: { type: 'object', properties: { id: uuid }, required: ['id'] } } }, wrap(async (req, reply) => {
+    const shop = (await vendorShops(req.vendorId, req.params.id))[0]
+    return shop ? { success: true, data: shop } : reply.code(404).send({ success: false, message: 'Shop not found' })
+  }))
+  fastify.get('/shops/:id/products', { preHandler: pre, schema: { params: { type: 'object', properties: { id: uuid }, required: ['id'] } } }, wrap(async (req, reply) => {
+    if (!(await vendorShops(req.vendorId, req.params.id)).length) return reply.code(404).send({ success: false, message: 'Shop not found' })
+    return { success: true, ...(await b2b.wholesaleList(req.vendorId, { ...req.query, shopId: req.params.id })) }
+  }))
+  for (const [method, following] of [['POST', true], ['DELETE', false]]) {
+    fastify.route({ method, url: '/shops/:id/follow', preHandler: pre, schema: { params: { type: 'object', properties: { id: uuid }, required: ['id'] } }, handler: wrap(async (req, reply) => {
+      const data = await vendorShopFollow(req.vendorId, req.params.id, following)
+      return data ? { success: true, data } : reply.code(404).send({ success: false, message: 'Shop not found' })
+    }) })
+  }
   // Wholesale shelf: other vendors' B2B listings (browse → buy at the listed price)
   fastify.get('/wholesale', { preHandler: pre }, wrap(async (req) => ({ success: true, ...(await b2b.wholesaleList(req.vendorId, req.query || {})) })))
   fastify.get('/wholesale/categories', { preHandler: pre }, wrap(async (req) => ({ success: true, ...(await b2b.wholesaleCategories(req.vendorId)) })))

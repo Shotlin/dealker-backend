@@ -325,11 +325,12 @@ export const b2b = {
 
   // ── Wholesale shelf: other vendors' B2B listings, bought directly ────────
   /** Browse verified vendors' wholesale listings (never the caller's own). */
-  async wholesaleList(vendorId, { search, brand, condition, category, deals, sort = 'newest', page = 1, limit = 20 } = {}) {
+  async wholesaleList(vendorId, { search, brand, condition, category, deals, shopId, sort = 'newest', page = 1, limit = 20 } = {}) {
     const params = [vendorId, SELLER_ELIGIBLE]
     const where = [`sp.sell_b2b = TRUE`, `sp.wholesale_price > 0`, `sp.deleted_at IS NULL`, `p.deleted_at IS NULL`, `sp.approval_status = 'APPROVED'`,
       `sp.listing_status = 'ACTIVE'`, `sp.stock_quantity >= GREATEST(sp.min_order_qty, 1)`, `p.owner_vendor_id IS NOT NULL`, `p.owner_vendor_id <> $1`, `v.status = ANY($2)`, `v.is_active = TRUE`]
     const p_ = (x) => { params.push(x); return `$${params.length}` }
+    if (shopId && UUID_RE.test(String(shopId))) where.push(`sp.shop_id = ${p_(String(shopId))}`)
     if (search) { const s = p_(`%${String(search).slice(0, 80)}%`); where.push(`(p.name ILIKE ${s} OR p.brand ILIKE ${s})`) }
     // A category filter takes in its sub-categories; "deals" keeps only listings with a B2B discount.
     if (category && UUID_RE.test(String(category))) {
