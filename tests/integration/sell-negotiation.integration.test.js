@@ -172,6 +172,50 @@ d('sell negotiation', () => {
       expect(num.body.code).toBe('NO_CONTACT_DETAILS')
       expect((await call('POST', `${M}/${id}/messages`, T.buyA, { body: '   ' })).status).toBe(422)
     })
+    it('carries photos and files both ways, alone or with text, and refuses links we did not issue', async () => {
+      const photo = { url: 'http://localhost:4500/uploads/2026-11/a1.jpg', name: 'front.jpg', type: 'IMAGE', size: 1234 }
+      const doc = { url: 'http://localhost:4500/uploads/2026-11/bill.pdf', name: 'bill.pdf', type: 'FILE' }
+      const v = await call('POST', `${M}/${id}/messages`, T.buyA, { body: '', attachments: [photo] })
+      expect(v.status, JSON.stringify(v.body)).toBe(200)
+      expect(v.data.messages.at(-1)).toMatchObject({ from: 'ME', body: '', attachments: [expect.objectContaining({ url: photo.url, type: 'IMAGE', name: 'front.jpg' })] })
+      const c = await call('POST', `${S}/${id}/threads/${T.buyA.vendorId}/messages`, T.cust, { body: 'Here is the bill', attachments: [doc, photo] })
+      expect(c.status, JSON.stringify(c.body)).toBe(200)
+      expect(c.data.messages.at(-1).attachments.map((a) => a.type)).toEqual(['FILE', 'IMAGE'])
+      const list = await call('GET', `${S}/${id}/threads`, T.cust)
+      expect(list.data.threads[0].lastMessage).toBe('Here is the bill')
+      const seen = await call('GET', `${S}/${id}/threads/${T.buyA.vendorId}`, T.cust)
+      expect(seen.data.messages.some((m) => m.from === 'OTHER' && m.body === '' && m.attachments.length === 1)).toBe(true)
+      // a link that did not come from our upload endpoints, too many files, and an empty message are all refused
+      expect((await call('POST', `${M}/${id}/messages`, T.buyA, { body: 'x', attachments: [{ url: 'https://evil.example.com/a.jpg', name: 'a.jpg', type: 'IMAGE' }] })).status).toBe(422)
+      expect((await call('POST', `${M}/${id}/messages`, T.buyA, { body: 'x', attachments: Array(6).fill(photo) })).status).toBe(422)
+      expect((await call('POST', `${M}/${id}/messages`, T.buyA, { body: '  ', attachments: [] })).status).toBe(422)
+      // phone numbers cannot ride in a file name before an offer is accepted
+      const sneaky = await call('POST', `${M}/${id}/messages`, T.buyA, { body: '', attachments: [{ ...photo, name: 'call 98765 43210.jpg' }] })
+      expect(sneaky.status).toBe(422)
+      expect(sneaky.body.code).toBe('NO_CONTACT_DETAILS')
+    })
+    it('a photo and a PDF really uploaded through the upload endpoints are accepted by the chat', async () => {
+      const multipart = (filename, mime, bytes) => {
+        const b = 'XBOUNDARYX'
+        const head = Buffer.from(`--${b}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${mime}\r\n\r\n`)
+        return { payload: Buffer.concat([head, bytes, Buffer.from(`\r\n--${b}--\r\n`)]), headers: { 'content-type': `multipart/form-data; boundary=${b}` } }
+      }
+      const upload = async (who, url, filename, mime, bytes) => {
+        const m = multipart(filename, mime, bytes)
+        const res = await app.inject({ method: 'POST', url, headers: { authorization: `Bearer ${who.token}`, ...m.headers }, payload: m.payload })
+        expect(res.statusCode, res.body).toBe(200)
+        const d = res.json().data
+        return d.urls ? d.urls[0] : d.url
+      }
+      const jpg = Buffer.from('/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=', 'base64')
+      const photoUrl = await upload(T.buyA, '/api/v1/uploads/local', 'phone-front.jpg', 'image/jpeg', jpg)
+      const pdfUrl = await upload(T.cust, '/api/v1/uploads/support-file', 'bill.pdf', 'application/pdf', Buffer.from('%PDF-1.4\n%%EOF\n'))
+      const v = await call('POST', `${M}/${id}/messages`, T.buyA, { body: '', attachments: [{ url: photoUrl, name: 'phone-front.jpg', type: 'IMAGE', size: jpg.length }] })
+      expect(v.status, JSON.stringify(v.body)).toBe(200)
+      const c = await call('POST', `${S}/${id}/threads/${T.buyA.vendorId}/messages`, T.cust, { body: '', attachments: [{ url: pdfUrl, name: 'bill.pdf', type: 'FILE' }] })
+      expect(c.status, JSON.stringify(c.body)).toBe(200)
+      expect(c.data.messages.at(-1).attachments[0]).toMatchObject({ url: pdfUrl, type: 'FILE' })
+    })
     it('keeps other customers and unrelated buyers out', async () => {
       expect((await call('GET', `${S}/${id}/threads`, T.other)).status).toBe(404)
       expect((await call('GET', `${S}/${id}/threads/${T.buyB.vendorId}`, T.cust)).status).toBe(404)

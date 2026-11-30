@@ -244,6 +244,15 @@ d('auction workflow B2C + B2B (real database)', () => {
     expect(asBuyer.messages.map((m) => [m.from, m.mine])).toEqual([['SELLER', false], ['BUYER', true]])
     expect(await svc.chat.unreadChat(seller, a.id)).toBe(1)                                   // the buyer's message is unread for the seller
     await expect(svc.chat.sendChat(seller, a.id, { body: '   ' })).rejects.toMatchObject({ code: 'VALIDATION' })
+    // photos and files: alone or with text, both sides; a link we did not issue is refused
+    const file = { url: 'http://localhost:4500/uploads/2026-11/p1.jpg', name: 'packed.jpg', type: 'IMAGE', size: 99 }
+    const sent = await svc.chat.sendChat(seller, a.id, { body: '', attachments: [file] })
+    expect(sent.attachments).toEqual([file])
+    await svc.chat.sendChat(buyer, a.id, { body: 'Payment proof', attachments: [{ url: 'http://localhost:4500/uploads/2026-11/pay.pdf', name: 'pay.pdf', type: 'FILE' }] })
+    const withFiles = await svc.chat.listChat(buyer, a.id)
+    expect(withFiles.messages.at(-2).attachments).toHaveLength(1)
+    expect(withFiles.messages.at(-1)).toMatchObject({ body: 'Payment proof', attachments: [expect.objectContaining({ type: 'FILE', name: 'pay.pdf' })] })
+    await expect(svc.chat.sendChat(seller, a.id, { body: 'x', attachments: [{ url: 'https://evil.example.com/a.jpg', name: 'a.jpg' }] })).rejects.toMatchObject({ code: 'VALIDATION' })
     // a loser, another vendor and an unrelated user are all refused
     await expect(svc.chat.listChat({ kind: 'BUYER', userId: U.l2 }, a.id)).rejects.toMatchObject({ code: 'NOT_FOUND' })
     await expect(svc.chat.sendChat({ kind: 'VENDOR', userId: U.loser.userId, vendorId: U.loser.id }, a.id, { body: 'hi' })).rejects.toMatchObject({ code: 'NOT_FOUND' })

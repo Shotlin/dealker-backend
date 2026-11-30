@@ -19,6 +19,7 @@ import { haversineKm } from '../../utils/distance.js'
 import { advanceFor, computeQuote, money, TABS } from './repairs.engine.js'
 import { notifyRepair } from './repairs.notify.js'
 import { pingVendors } from '../../utils/vendor-live.js'
+import { attachmentPreview, cleanAttachments, viewAttachments } from '../../utils/chat-attachments.js'
 import {
   CATEGORIES, PROBLEMS, RepairError, addEvent, getManage, getSettings, lock, moveTo, num, patch, text, tx,
 } from './repairs.service.js'
@@ -920,7 +921,7 @@ export const respondMismatch = (actor, id, { mismatchId, choice, note } = {}) =>
 
 // ── chat between the customer and the chosen shop ───────────────────────
 
-const msgView = (m, role) => ({ id: Number(m.id), mine: m.sender_role === role, from: m.sender_role, body: m.body, at: m.created_at.toISOString() })
+const msgView = (m, role) => ({ id: Number(m.id), mine: m.sender_role === role, from: m.sender_role, body: m.body, attachments: viewAttachments(m.attachments), at: m.created_at.toISOString() })
 
 async function chatParty(actor, requestId) {
   const r = await getManage(actor, requestId)   // enforces who may see this request
@@ -940,12 +941,14 @@ export async function sendMessage(actor, requestId, input = {}) {
   const { role, request } = await chatParty(actor, requestId)
   if (['REJECTED', 'CANCELLED'].includes(request.status)) throw new RepairError('INVALID_STATE', 'This repair is closed', 409)
   const body = text(input.body, 1000)
-  if (!body) throw new RepairError('VALIDATION', 'Type a message', 422)
+  const files = cleanAttachments(input.attachments, (m) => new RepairError('VALIDATION', m, 422))
+  if (!body && !files.length) throw new RepairError('VALIDATION', 'Type a message', 422)
+  const shown = body || attachmentPreview(files)
   const { rows: c } = await query('SELECT COUNT(*)::int AS n FROM repair_messages WHERE request_id = $1', [requestId])
   if (c[0].n >= 500) throw new RepairError('RATE_LIMITED', 'This chat is full', 429)
-  const { rows } = await query(`INSERT INTO repair_messages (request_id, sender_role, sender_id, body) VALUES ($1,$2,$3,$4) RETURNING *`, [requestId, role, actor.userId, body])
-  if (role === 'CUSTOMER' && request.serviceCenterId) pingVendors([request.serviceCenterId], { kind: 'chat', title: 'New repair message', body: body.slice(0, 80), data: { requestId }, push: true })
-  if (role === 'VENDOR') notifyRepair('MESSAGE', requestId, { preview: body.slice(0, 80) })
+  const { rows } = await query(`INSERT INTO repair_messages (request_id, sender_role, sender_id, body, attachments) VALUES ($1,$2,$3,$4,$5::jsonb) RETURNING *`, [requestId, role, actor.userId, body, JSON.stringify(files)])
+  if (role === 'CUSTOMER' && request.serviceCenterId) pingVendors([request.serviceCenterId], { kind: 'chat', title: 'New repair message', body: shown.slice(0, 80), data: { requestId }, push: true })
+  if (role === 'VENDOR') notifyRepair('MESSAGE', requestId, { preview: shown.slice(0, 80) })
   return msgView(rows[0], role)
 }
 

@@ -12,6 +12,7 @@
 import { query } from '../../config/database.js'
 import { SellError, tx } from './sell-requests.service.js'
 import { notifySellEvent } from './sell-requests.notify.js'
+import { attachmentPreview, cleanAttachments, viewAttachments } from '../../utils/chat-attachments.js'
 
 const OPEN = ['PENDING', 'IN_PROGRESS']
 const WRITABLE = ['PENDING', 'IN_PROGRESS', 'APPROVED']
@@ -20,11 +21,18 @@ const PHONE_LIKE = /(?:\d[\s\-.]?){10,}/
 const iso = (d) => (d ? new Date(d).toISOString() : null)
 const num = (v) => (v == null ? null : Number(v))
 
-function cleanBody(raw, { assigned }) {
+const cleanFiles = (raw) => cleanAttachments(raw, (m) => new SellError('VALIDATION', m, 422))
+
+function cleanBody(raw, { assigned, files = [] }) {
+  const hasFiles = files.length > 0
   const body = String(raw ?? '').replace(/\s+\n/g, '\n').trim().slice(0, 1000)
-  if (!body) throw new SellError('VALIDATION', 'Type a message first', 422)
+  if (!body && !hasFiles) throw new SellError('VALIDATION', 'Type a message first', 422)
   if (!assigned && PHONE_LIKE.test(body)) {
     throw new SellError('NO_CONTACT_DETAILS', 'For your safety, phone numbers can be shared only after an offer is accepted.', 422)
+  }
+  // a file name is text the other side reads, so it follows the same rule
+  if (!assigned && files.some((f) => PHONE_LIKE.test(f.name))) {
+    throw new SellError('NO_CONTACT_DETAILS', 'For your safety, phone numbers can be shared only after an offer is accepted. Rename the file and try again.', 422)
   }
   return body
 }
@@ -36,7 +44,7 @@ function lockedReason(r, vendorId) {
   return null
 }
 
-const msg = (m, mine) => ({ id: Number(m.id), from: m.sender_role === mine ? 'ME' : 'OTHER', body: m.body, at: iso(m.created_at) })
+const msg = (m, mine) => ({ id: Number(m.id), from: m.sender_role === mine ? 'ME' : 'OTHER', body: m.body, attachments: viewAttachments(m.attachments), at: iso(m.created_at) })
 
 async function ownRequest(userId, id, client = null) {
   const run = client ? client.query.bind(client) : query
@@ -56,14 +64,14 @@ export async function customerThreads(userId, id) {
         UNION SELECT vendor_id FROM sell_request_messages WHERE request_id = $1)
      SELECT t.vendor_id, COALESCE(s.shop_name, v.name) AS vendor_name, s.city, COALESCE(s.rating, 0) AS rating,
             o.id AS offer_id, o.amount AS offer_amount, o.status AS offer_status,
-            lm.body AS last_body, lm.sender_role AS last_role, lm.created_at AS last_at,
+            lm.body AS last_body, lm.attachments AS last_files, lm.sender_role AS last_role, lm.created_at AS last_at,
             (SELECT COUNT(*)::int FROM sell_request_messages m WHERE m.request_id = $1 AND m.vendor_id = t.vendor_id
                 AND m.sender_role = 'VENDOR' AND m.customer_read_at IS NULL) AS unread
        FROM talk t JOIN vendors v ON v.id = t.vendor_id
        LEFT JOIN LATERAL (SELECT MIN(name) AS shop_name, MIN(city) AS city, COALESCE(MAX(seller_rating), 0) AS rating
                             FROM shops WHERE vendor_id = t.vendor_id AND deleted_at IS NULL AND is_active) s ON TRUE
        LEFT JOIN sell_request_offers o ON o.request_id = $1 AND o.vendor_id = t.vendor_id AND o.status <> 'WITHDRAWN'
-       LEFT JOIN LATERAL (SELECT body, sender_role, created_at FROM sell_request_messages
+       LEFT JOIN LATERAL (SELECT body, attachments, sender_role, created_at FROM sell_request_messages
                            WHERE request_id = $1 AND vendor_id = t.vendor_id ORDER BY id DESC LIMIT 1) lm ON TRUE
       ORDER BY lm.created_at DESC NULLS LAST, o.amount DESC NULLS LAST`, [id])
   return {
@@ -72,7 +80,7 @@ export async function customerThreads(userId, id) {
     threads: rows.map((x) => ({
       vendorId: x.vendor_id, vendorName: x.vendor_name, city: x.city || null, rating: Number(x.rating || 0),
       offerId: x.offer_id || null, offerAmount: num(x.offer_amount), offerStatus: x.offer_status || null,
-      lastMessage: x.last_body || null, lastFrom: x.last_role ? (x.last_role === 'CUSTOMER' ? 'ME' : 'OTHER') : null, lastAt: iso(x.last_at),
+      lastMessage: x.last_body || attachmentPreview(viewAttachments(x.last_files)) || null, lastFrom: x.last_role ? (x.last_role === 'CUSTOMER' ? 'ME' : 'OTHER') : null, lastAt: iso(x.last_at),
       unread: x.unread, canReply: !lockedReason(r, x.vendor_id),
     })),
   }
@@ -100,8 +108,9 @@ export async function customerThread(userId, id, vendorId) {
   }
 }
 
-export async function customerSend(userId, id, vendorId, bodyRaw) {
-  await tx(async (client) => {
+export async function customerSend(userId, id, vendorId, bodyRaw, filesRaw) {
+  const files = cleanFiles(filesRaw)
+  const preview = await tx(async (client) => {
     const r = await ownRequest(userId, id, client)
     const locked = lockedReason(r, vendorId)
     if (locked) throw new SellError('THREAD_CLOSED', locked, 409)
@@ -111,12 +120,13 @@ export async function customerSend(userId, id, vendorId, bodyRaw) {
     if (!ok[0]) throw new SellError('NOT_FOUND', 'That buyer has not made an offer or written to you yet', 404)
     const { rows: c } = await client.query('SELECT COUNT(*)::int AS n FROM sell_request_messages WHERE request_id = $1 AND vendor_id = $2', [id, vendorId])
     if (c[0].n >= MAX_THREAD) throw new SellError('THREAD_FULL', 'This conversation is full', 409)
-    const body = cleanBody(bodyRaw, { assigned: r.assigned_vendor_id === vendorId })
+    const body = cleanBody(bodyRaw, { assigned: r.assigned_vendor_id === vendorId, files })
     await client.query(
-      `INSERT INTO sell_request_messages (request_id, vendor_id, sender_role, sender_user_id, body, customer_read_at) VALUES ($1,$2,'CUSTOMER',$3,$4,NOW())`,
-      [id, vendorId, userId, body])
-    return body
-  }).then((body) => notifySellEvent('MESSAGE_FROM_CUSTOMER', id, { vendorId, preview: body, skipCustomer: true }))
+      `INSERT INTO sell_request_messages (request_id, vendor_id, sender_role, sender_user_id, body, attachments, customer_read_at) VALUES ($1,$2,'CUSTOMER',$3,$4,$5::jsonb,NOW())`,
+      [id, vendorId, userId, body, JSON.stringify(files)])
+    return body || attachmentPreview(files)
+  })
+  await notifySellEvent('MESSAGE_FROM_CUSTOMER', id, { vendorId, preview, skipCustomer: true })
   return customerThread(userId, id, vendorId)
 }
 
@@ -141,7 +151,8 @@ export async function vendorThread(actor, id) {
   return { requestId: id, code: r.code, canReply: !locked, lockedReason: locked, messages: m.map((x) => msg(x, 'VENDOR')) }
 }
 
-export async function vendorSend(actor, id, bodyRaw) {
+export async function vendorSend(actor, id, bodyRaw, filesRaw) {
+  const files = cleanFiles(filesRaw)
   const body = await tx(async (client) => {
     const r = await vendorRequest(actor, id, client)
     const locked = lockedReason(r, actor.vendorId)
@@ -149,11 +160,11 @@ export async function vendorSend(actor, id, bodyRaw) {
     if (!r.user_id) throw new SellError('INVALID_STATE', 'This request has no app customer to chat with', 409)
     const { rows: c } = await client.query('SELECT COUNT(*)::int AS n FROM sell_request_messages WHERE request_id = $1 AND vendor_id = $2', [id, actor.vendorId])
     if (c[0].n >= MAX_THREAD) throw new SellError('THREAD_FULL', 'This conversation is full', 409)
-    const text = cleanBody(bodyRaw, { assigned: r.assigned_vendor_id === actor.vendorId })
+    const text = cleanBody(bodyRaw, { assigned: r.assigned_vendor_id === actor.vendorId, files })
     await client.query(
-      `INSERT INTO sell_request_messages (request_id, vendor_id, sender_role, sender_user_id, body, vendor_read_at) VALUES ($1,$2,'VENDOR',$3,$4,NOW())`,
-      [id, actor.vendorId, actor.userId || null, text])
-    return text
+      `INSERT INTO sell_request_messages (request_id, vendor_id, sender_role, sender_user_id, body, attachments, vendor_read_at) VALUES ($1,$2,'VENDOR',$3,$4,$5::jsonb,NOW())`,
+      [id, actor.vendorId, actor.userId || null, text, JSON.stringify(files)])
+    return text || attachmentPreview(files)
   })
   notifySellEvent('MESSAGE_FROM_VENDOR', id, { vendorId: actor.vendorId, preview: body })
   return vendorThread(actor, id)

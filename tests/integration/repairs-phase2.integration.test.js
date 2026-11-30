@@ -136,6 +136,16 @@ d('repair marketplace phase 2', () => {
       const mine = (await call('GET', `${C}/${x}/messages`, T.cust)).data.messages
       expect(mine.map((m) => m.mine)).toEqual([true, false])
       expect((await call('POST', `${M}/${x}/messages`, T.cust, { body: 'x' })).status).toBe(403)
+      // photos and files, alone or with text, both ways; a link we did not issue is refused
+      const pic = { url: 'http://localhost:4500/uploads/2026-11/r1.jpg', name: 'screen.jpg', type: 'IMAGE', size: 10 }
+      const onlyPic = await call('POST', `${C}/${x}/messages`, T.cust, { body: '', attachments: [pic] })
+      expect(onlyPic.status, JSON.stringify(onlyPic.body)).toBe(201)
+      expect(onlyPic.data.attachments).toEqual([pic])
+      const quote = { url: 'http://localhost:4500/uploads/2026-11/quote.pdf', name: 'quote.pdf', type: 'FILE' }
+      expect((await call('POST', `${M}/${x}/messages`, w, { body: 'Our estimate', attachments: [quote] })).status).toBe(201)
+      const both = (await call('GET', `${C}/${x}/messages`, T.cust)).data.messages
+      expect(both.at(-1)).toMatchObject({ body: 'Our estimate', attachments: [expect.objectContaining({ name: 'quote.pdf', type: 'FILE' })] })
+      expect((await call('POST', `${C}/${x}/messages`, T.cust, { body: 'x', attachments: [{ url: 'https://evil.example.com/a.jpg', name: 'a.jpg' }] })).status).toBe(422)
     })
 
     it('the shop names the technician; the customer sees it', async () => {

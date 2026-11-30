@@ -110,7 +110,7 @@ function customerRoutes(scopeKind) {
       fastify.get('/:id/threads', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await chat.customerThreads(request.user.id, request.params.id))))
       fastify.get('/:id/threads/:vendorId', { preHandler: auth, schema: { params: threadParams } }, wrap(async (request) => ok(await chat.customerThread(request.user.id, request.params.id, request.params.vendorId))))
       fastify.post('/:id/threads/:vendorId/messages', { preHandler: auth, schema: { params: threadParams } },
-        wrap(async (request) => ok(await chat.customerSend(request.user.id, request.params.id, request.params.vendorId, request.body?.body))))
+        wrap(async (request) => ok(await chat.customerSend(request.user.id, request.params.id, request.params.vendorId, request.body?.body, request.body?.attachments))))
       fastify.post('/:id/fulfilment', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await journey.bookFulfilment(request.user.id, request.params.id, request.body || {}))))
       fastify.get('/:id/journey', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await journey.getJourney(request.user.id, request.params.id))))
       fastify.post('/:id/payout', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await journey.choosePayout(request.user.id, request.params.id, request.body || {}))))
@@ -333,7 +333,7 @@ function manageRoutes(scopeKind) {
     fastify.post('/:id/offers', { preHandler: pre(vendorOnly), schema: params }, wrap(async (request) =>
       ok(await svc.placeOffer(actorOf(request), request.params.id, request.body || {}))))
     fastify.get('/:id/messages', { preHandler: pre(vendorOnly), schema: params }, wrap(async (request) => ok(await chat.vendorThread(actorOf(request), request.params.id))))
-    fastify.post('/:id/messages', { preHandler: pre(vendorOnly), schema: params }, wrap(async (request) => ok(await chat.vendorSend(actorOf(request), request.params.id, request.body?.body))))
+    fastify.post('/:id/messages', { preHandler: pre(vendorOnly), schema: params }, wrap(async (request) => ok(await chat.vendorSend(actorOf(request), request.params.id, request.body?.body, request.body?.attachments))))
     fastify.delete('/:id/offers', { preHandler: pre(vendorOnly), schema: params }, wrap(async (request) =>
       ok(await svc.withdrawOffer(actorOf(request), request.params.id))))
   }

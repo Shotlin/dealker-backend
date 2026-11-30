@@ -10,6 +10,7 @@
 import { query } from '../../config/database.js'
 import { pingVendors } from '../../utils/vendor-live.js'
 import { AuctionError, notifyUser } from './auction.shared.js'
+import { attachmentPreview, cleanAttachments, viewAttachments } from '../../utils/chat-attachments.js'
 
 const OPEN = ['AWAITING_PAYMENT', 'SOLD']
 
@@ -26,7 +27,7 @@ async function party(actor, auctionId) {
   return { a, role }
 }
 
-const view = (m, role) => ({ id: String(m.id), mine: m.sender_role === role, from: m.sender_role, body: m.body, at: m.created_at.toISOString(), read: !!m.read_at })
+const view = (m, role) => ({ id: String(m.id), mine: m.sender_role === role, from: m.sender_role, body: m.body, attachments: viewAttachments(m.attachments), at: m.created_at.toISOString(), read: !!m.read_at })
 
 export async function listChat(actor, auctionId) {
   const { a, role } = await party(actor, auctionId)
@@ -39,12 +40,14 @@ export async function listChat(actor, auctionId) {
 export async function sendChat(actor, auctionId, input = {}) {
   const { a, role } = await party(actor, auctionId)
   const body = String(input.body ?? '').trim().slice(0, 1000)
-  if (!body) throw new AuctionError('VALIDATION', 'Type a message', 422)
+  const files = cleanAttachments(input.attachments, (m) => new AuctionError('VALIDATION', m, 422))
+  if (!body && !files.length) throw new AuctionError('VALIDATION', 'Type a message', 422)
+  const shown = body || attachmentPreview(files)
   const { rows: c } = await query('SELECT COUNT(*)::int AS n FROM auction_messages WHERE auction_id = $1 AND buyer_id = $2', [a.id, a.winner_id])
   if (c[0].n >= 500) throw new AuctionError('RATE_LIMITED', 'This chat is full', 429)
-  const { rows } = await query('INSERT INTO auction_messages (auction_id, buyer_id, sender_role, sender_id, body) VALUES ($1,$2,$3,$4,$5) RETURNING *', [a.id, a.winner_id, role, actor.userId, body])
-  if (role === 'SELLER') notifyUser(a.winner_id, { title: 'Message from the seller', body: body.slice(0, 80), data: { type: 'AUCTION_CHAT', auctionId: a.id } })
-  else if (a.vendor_id) pingVendors([a.vendor_id], { kind: 'chat', title: 'New message from the buyer', body: body.slice(0, 80), data: { auctionId: a.id }, push: true })
+  const { rows } = await query('INSERT INTO auction_messages (auction_id, buyer_id, sender_role, sender_id, body, attachments) VALUES ($1,$2,$3,$4,$5,$6::jsonb) RETURNING *', [a.id, a.winner_id, role, actor.userId, body, JSON.stringify(files)])
+  if (role === 'SELLER') notifyUser(a.winner_id, { title: 'Message from the seller', body: shown.slice(0, 80), data: { type: 'AUCTION_CHAT', auctionId: a.id } })
+  else if (a.vendor_id) pingVendors([a.vendor_id], { kind: 'chat', title: 'New message from the buyer', body: shown.slice(0, 80), data: { auctionId: a.id }, push: true })
   return view(rows[0], role)
 }
 
