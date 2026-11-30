@@ -349,13 +349,13 @@ export async function getIncoming(actor, id) {
   const [{ rows: items }, { rows: offers }, { rows: media }] = await Promise.all([
     query('SELECT * FROM repair_items WHERE request_id = $1 ORDER BY line_no', [id]),
     query('SELECT * FROM repair_offers WHERE request_id = $1 AND vendor_id = $2', [id, actor.vendorId]),
-    query(`SELECT id, media_type, evidence_stage FROM repair_media WHERE entity_id = $1 AND evidence_stage = 'CUSTOMER_SUBMISSION' ORDER BY created_at`, [id]),
+    query(`SELECT id, item_id, media_type, evidence_stage FROM repair_media WHERE entity_id = $1 AND evidence_stage = 'CUSTOMER_SUBMISSION' ORDER BY created_at`, [id]),
   ])
   const { rows: hist } = await query(`SELECT COUNT(*)::int AS n FROM repair_requests WHERE user_id = $1 AND status = 'COMPLETED'`, [req.user_id])
   req.customer_repairs = hist[0].n
   const { rows: svcs } = await query('SELECT * FROM repair_vendor_services WHERE vendor_id = $1 AND is_active', [actor.vendorId])
   const view = vendorRequestView(req, items, offers[0] || null, near.distanceKm, estimateFor(items, svcs, Number((await getSettings()).tax_pct)))
-  view.media = media.map((m) => ({ id: m.id, type: m.media_type }))
+  view.media = media.map((m) => ({ id: m.id, type: m.media_type, itemId: m.item_id }))
   return view
 }
 

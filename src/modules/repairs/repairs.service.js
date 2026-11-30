@@ -136,7 +136,8 @@ function cleanItems(raw, max) {
       if (seen.has(imei)) throw new RepairError('VALIDATION', `IMEI / serial ${imei} is listed twice`, 422)
       seen.add(imei)
     }
-    return { line_no: idx + 1, category, brand, model, imei, problemCategory, problemCategories, problemDescription: text(i.problemDescription, 1000), warranty, accessories: text(i.accessories, 200) || null, color: text(i.color, 40) || null }
+    return { line_no: idx + 1, category, brand, model, imei, problemCategory, problemCategories, problemDescription: text(i.problemDescription, 1000), warranty, accessories: text(i.accessories, 200) || null, color: text(i.color, 40) || null,
+      mediaIds: Array.isArray(i.mediaIds) ? i.mediaIds.slice(0, 30) : [] }
   })
 }
 
@@ -236,13 +237,19 @@ export async function createRequest(actor, input = {}) {
         marketplace ? 'MARKETPLACE' : 'DIRECT', loc.lat, loc.lng, loc.pincode, String(s.offer_window_hours)]
     )
     const r = rows[0]
+    const itemIds = []
     for (const i of items) {
-      await client.query(
+      const { rows: made } = await client.query(
         `INSERT INTO repair_items (request_id, line_no, category, brand, model, imei_serial, problem_category, problem_categories, problem_description, warranty_status, accessories, color)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
         [r.id, i.line_no, i.category, i.brand, i.model, i.imei, i.problemCategory, i.problemCategories, i.problemDescription, i.warranty, i.accessories, i.color])
+      itemIds.push(made[0].id)
     }
     await addEvent(client, r.id, 'REQUESTED', channel === 'B2B' ? 'Business repair request submitted' : 'Repair request submitted', actor, { to: 'REQUESTED', meta: { devices: items.length } })
+    // Each device keeps its own photos / videos (bulk repairs: "this phone's cracked screen").
+    for (const [n, i] of items.entries()) {
+      if (i.mediaIds.length) await claimRepairMedia(client, r, actor, i.mediaIds, 'CUSTOMER_SUBMISSION', itemIds[n])
+    }
     if (Array.isArray(input.mediaIds) && input.mediaIds.length) await claimRepairMedia(client, r, actor, input.mediaIds, 'CUSTOMER_SUBMISSION')
     return r.id
   })
