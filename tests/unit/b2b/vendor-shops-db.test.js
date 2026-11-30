@@ -18,9 +18,10 @@ describe.skipIf(!process.env.VENDOR_SHOPS_SCRATCH)('vendor shop database', () =>
     await db.query('SET search_path TO vendor_shops_test')
     await db.query(`CREATE TABLE vendors(id uuid PRIMARY KEY, name text, is_active boolean, deleted_at timestamptz, status text);
       CREATE TABLE vendor_profiles(vendor_id uuid, latitude numeric, longitude numeric);
-      CREATE TABLE shops(id uuid PRIMARY KEY, vendor_id uuid, name text, logo_url text, banner_url text, city text, state text, address_line1 text, is_verified boolean, seller_rating numeric, rating_count integer, is_active boolean, deleted_at timestamptz, lat numeric, lng numeric);
-      CREATE TABLE products(id uuid PRIMARY KEY, owner_vendor_id uuid, deleted_at timestamptz);
-      CREATE TABLE shop_products(id uuid PRIMARY KEY, shop_id uuid, product_id uuid, sell_b2b boolean, wholesale_price numeric, deleted_at timestamptz, approval_status text, listing_status text, stock_quantity integer, min_order_qty integer);`)
+      CREATE TABLE shops(id uuid PRIMARY KEY, vendor_id uuid, name text, logo_url text, banner_url text, city text, state text, address_line1 text, address_line2 text, pincode text, description text, created_at timestamptz DEFAULT now(), is_verified boolean, seller_rating numeric, rating_count integer, is_active boolean, deleted_at timestamptz, lat numeric, lng numeric);
+      CREATE TABLE categories(id uuid PRIMARY KEY, name text, image_url text);
+      CREATE TABLE products(id uuid PRIMARY KEY, owner_vendor_id uuid, deleted_at timestamptz, category_id uuid);
+      CREATE TABLE shop_products(id uuid PRIMARY KEY, shop_id uuid, product_id uuid, sell_b2b boolean, wholesale_price numeric, deleted_at timestamptz, approval_status text, listing_status text, stock_quantity integer, min_order_qty integer, b2b_discount_pct numeric);`)
     await db.query(await readFile('src/database/migrations/241_vendor_shop_follows.sql', 'utf8'))
     await db.query(`INSERT INTO vendors VALUES ($1, 'Buyer', true, null, 'ACTIVE'), ($2, 'Seller', true, null, 'ACTIVE');`, [buyer, seller])
     await db.query('INSERT INTO vendor_profiles VALUES ($1, 12.9, 77.5)', [buyer])

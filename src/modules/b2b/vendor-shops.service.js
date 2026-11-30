@@ -9,9 +9,19 @@ const eligible = `s.is_active = TRUE AND s.deleted_at IS NULL AND s.vendor_id <>
       AND sp.approval_status = 'APPROVED' AND sp.listing_status = 'ACTIVE'
       AND sp.stock_quantity >= GREATEST(sp.min_order_qty, 1))`
 
+// A shop's purchasable wholesale listings (same rule as `eligible` above, per listing).
+const shelf = `sp.shop_id = s.id AND p.owner_vendor_id = s.vendor_id AND sp.sell_b2b = TRUE AND sp.wholesale_price > 0
+  AND sp.deleted_at IS NULL AND p.deleted_at IS NULL AND sp.approval_status = 'APPROVED' AND sp.listing_status = 'ACTIVE'
+  AND sp.stock_quantity >= GREATEST(sp.min_order_qty, 1)`
+
 export async function vendorShops(vendorId, shopId = null) {
   const { rows } = await query(`SELECT s.id, s.name, s.logo_url, s.banner_url, s.city, s.state,
-      s.address_line1, s.is_verified, COALESCE(s.seller_rating, 0)::float AS rating,
+      s.address_line1, s.address_line2, s.pincode, s.description, s.created_at, s.is_verified, COALESCE(s.seller_rating, 0)::float AS rating,
+      (SELECT COUNT(*)::int FROM shop_products sp JOIN products p ON p.id = sp.product_id WHERE ${shelf}) AS product_count,
+      (SELECT COUNT(*)::int FROM shop_products sp JOIN products p ON p.id = sp.product_id WHERE ${shelf} AND sp.b2b_discount_pct > 0) AS deal_count,
+      (SELECT COALESCE(json_agg(x ORDER BY x.count DESC, x.name), '[]'::json) FROM (
+         SELECT c.id, c.name, c.image_url, COUNT(*)::int AS count FROM shop_products sp JOIN products p ON p.id = sp.product_id
+           JOIN categories c ON c.id = p.category_id WHERE ${shelf} GROUP BY c.id, c.name, c.image_url) x) AS categories,
       CASE WHEN origin.latitude IS NULL OR origin.longitude IS NULL OR s.lat IS NULL OR s.lng IS NULL THEN NULL
       ELSE ROUND((6371 * 2 * ASIN(SQRT(LEAST(1.0,
         POWER(SIN(RADIANS(s.lat::float8 - origin.latitude::float8) / 2), 2) +
