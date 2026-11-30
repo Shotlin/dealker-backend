@@ -1,4 +1,4 @@
-import { reserveUnits, attachOrder, releaseForOrder, setOrderUnits, orderUnits, releaseNos } from '../listing-units/units.service.js'
+import { reserveUnits, attachOrder, releaseForOrder, setOrderUnits, orderUnits, releaseNos, deviceReports, maskImei } from '../listing-units/units.service.js'
 import { quoteDevicePrices, sumDevicePrices, validateQuoteDevices } from './quote-devices.js'
 import crypto from 'node:crypto'
 import { query, getClient } from '../../config/database.js'
@@ -23,6 +23,16 @@ const orderAmount = (order, quantity, fromEnd = false) => {
   if (quantity === order.quantity) return Number(order.subtotal)
   if (!order.device_prices) return round2(Number(order.unit_price) * quantity)
   return sumDevicePrices(fromEnd ? order.device_prices.slice(-quantity) : order.device_prices.slice(0, quantity))
+}
+
+/** The offered devices of a quote with their QC, for the buyer (and admin) to compare before choosing. */
+async function offeredDevices(quote) {
+  if (!quote.listing_id || !quote.unit_nos?.length) return []
+  const prices = new Map(quote.device_prices?.map((device) => [device.unit_no, device.unit_price]))
+  const awarded = new Set(quote.awarded_unit_nos || [])
+  return (await deviceReports(quote.listing_id, quote.unit_nos)).map((device) => ({
+    ...device, unit_price: prices.get(device.unit_no) ?? Number(quote.unit_price), awarded: awarded.has(device.unit_no),
+  }))
 }
 
 // Cancelled orders keep their price snapshots for history and free their selections for any later award.
@@ -815,8 +825,12 @@ export const b2b = {
     const toNum = (o) => ({ ...o, unit_price: Number(o.unit_price), subtotal: o.subtotal != null ? Number(o.subtotal) : undefined, commission_amount: o.commission_amount != null ? Number(o.commission_amount) : undefined,
       seller_payable: o.seller_payable != null ? Number(o.seller_payable) : undefined, commission_percent: o.commission_percent != null ? Number(o.commission_percent) : undefined, released_amount: o.released_amount != null ? Number(o.released_amount) : null })
     const mine = viewer.vendorId && !isBuyer && !isAdmin ? qrows.find((q) => q.seller_vendor_id === viewer.vendorId) : null
+    const quotes = []
+    for (const q of qrows) {
+      quotes.push({ ...quoteWithTotal(toNum(q)), offer_state: offerState(q), ...(full ? { devices: await offeredDevices(q) } : {}) })
+    }
     return {
-      requirement: out, quotes: qrows.map((q) => ({ ...quoteWithTotal(toNum(q)), offer_state: offerState(q) })), orders: orows.map(toNum), events,
+      requirement: out, quotes, orders: orows.map(toNum), events,
       payment: payment ? { ...payment, amount: Number(payment.amount) } : null,
       viewer: { isBuyer: Boolean(isBuyer), isAdmin, myQuoteId: mine?.id ?? null },
     }
@@ -1163,6 +1177,7 @@ export const b2b = {
     const prices = new Map(o.device_prices?.map((device) => [device.unit_no, device.unit_price]))
     const devices = (await orderUnits(orderId)).map((device) => ({
       ...device,
+      imei: paid || isSeller ? device.imei : maskImei(device.imei),
       unit_price: prices.get(device.unit_no) ?? Number(o.unit_price),
     }))
     return {

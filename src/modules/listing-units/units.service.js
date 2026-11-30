@@ -108,6 +108,27 @@ export async function firstAvailable(productId, n) {
   return rows.map((r) => r.unit_no)
 }
 
+const AUTO_NOTE = 'Based on the seller’s listing details — this device has not been inspected one by one yet.'
+const fullReport = (u) => ({ ...reportOf(u.qc), ...(u.auto_filled ? { auto_note: AUTO_NOTE } : {}) })
+
+/** IMEI as shown before money has changed hands: only the last 4 digits. */
+export const maskImei = (imei) => (imei ? `${'•'.repeat(Math.max(0, imei.length - 4))}${imei.slice(-4)}` : null)
+
+/**
+ * QC report, photos and masked IMEI of specific devices of a listing, in the order asked —
+ * what a bulk-demand buyer reads before choosing a seller's offer.
+ */
+export async function deviceReports(shopProductId, unitNos) {
+  const { rows } = await query(
+    `SELECT u.unit_no, u.imei, u.qc, u.qc_photos, u.qc_score, u.battery_health, u.defects, u.checked_by, u.checked_at, u.auto_filled, u.status, p.name
+       FROM listing_units u JOIN shop_products sp ON sp.id = u.shop_product_id JOIN products p ON p.id = sp.product_id
+      WHERE u.shop_product_id = $1 AND u.unit_no = ANY($2)`, [shopProductId, unitNos])
+  const byNo = new Map(rows.map((u) => [u.unit_no, u]))
+  return unitNos.map((n) => byNo.get(n)).filter(Boolean).map((u) => ({
+    ...brief(u), report: fullReport(u), qc_photos: u.qc_photos, imei: maskImei(u.imei), product_name: u.name, inspected: !u.auto_filled && !!u.checked_by,
+  }))
+}
+
 /** Full report of one device by its number. */
 export async function unitReport(productId, unitNo) {
   const spId = await listingOf(productId)
@@ -116,7 +137,7 @@ export async function unitReport(productId, unitNo) {
   const { rows } = await query(`SELECT unit_no, qc, qc_score, battery_health, defects, checked_at, auto_filled, status FROM listing_units WHERE shop_product_id = $1 AND unit_no = $2`, [spId, Number(unitNo)])
   const u = rows[0]
   if (!u) throw err(404, 'Device not found', 'NOT_FOUND')
-  return { ...brief(u), report: { ...reportOf(u.qc), ...(u.auto_filled ? { auto_note: 'Based on the seller’s listing details — this device has not been inspected one by one yet.' } : {}) } }
+  return { ...brief(u), report: fullReport(u) }
 }
 
 /** The first available device's QC as the flat checks the customer product page already renders. */
@@ -262,10 +283,13 @@ export async function markPacked(orderId, sellerVendorId, unitNo, packed = true)
 /** Devices of an order (for the buyer and the seller): number, state, score and the product they belong to. */
 export async function orderUnits(orderId) {
   const { rows } = await query(
-    `SELECT u.unit_no, u.status, u.qc_score, u.defects, u.battery_health, u.packed_at, u.qc, p.name, p.id AS product_id
+    `SELECT u.unit_no, u.status, u.qc_score, u.defects, u.battery_health, u.packed_at, u.qc, u.qc_photos, u.imei, u.auto_filled, p.name, p.id AS product_id
        FROM listing_units u JOIN shop_products sp ON sp.id = u.shop_product_id JOIN products p ON p.id = sp.product_id
       WHERE u.b2b_order_id = $1 ORDER BY u.unit_no`, [orderId])
-  return rows.map((u) => ({ unit_no: u.unit_no, status: u.status, score: u.qc_score, defects: u.defects, battery_health: u.battery_health, packed_at: u.packed_at, chips: chipsOf(u.qc), product_id: u.product_id, product_name: u.name }))
+  return rows.map((u) => ({
+    unit_no: u.unit_no, status: u.status, score: u.qc_score, defects: u.defects, battery_health: u.battery_health, packed_at: u.packed_at, chips: chipsOf(u.qc), product_id: u.product_id, product_name: u.name,
+    report: fullReport(u), qc_photos: u.qc_photos, imei: u.imei,
+  }))
 }
 
 /** Unpaid reservations older than 45 minutes are released and their order cancelled. */
