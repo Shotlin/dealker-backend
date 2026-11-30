@@ -89,6 +89,10 @@ export async function vendorB2bRoutes(fastify) {
   fastify.get('/demand/summary', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2b.demandSummary(req.vendorId) })))
   fastify.get('/wallet', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2b.walletFor(req.vendorId) })))
   fastify.get('/requirements/:id/match', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2b.matchFor(req.params.id, req.vendorId) })))
+  fastify.post('/requirements/:id/stock', {
+    preHandler: pre,
+    schema: { body: { type: 'object', required: ['quantity'], additionalProperties: false, properties: { quantity: { type: 'integer', minimum: 1, maximum: 100000 }, condition: { type: 'string', maxLength: 20 } } } },
+  }, wrap(async (req) => ({ success: true, data: await b2b.addDemandStock(req.params.id, req.vendorId, req.body) })))
   fastify.post('/requirements/:id/dismiss', { preHandler: pre }, wrap(async (req) => { await b2b.dismiss(req.params.id, req.vendorId); return { success: true } }))
   fastify.post('/requirements', { preHandler: pre, schema: { body: requirementBody } }, wrap(async (req, reply) =>
     reply.code(201).send({ success: true, data: await b2b.createRequirement(req.body, actor(req)) })))

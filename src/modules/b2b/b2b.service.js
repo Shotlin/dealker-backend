@@ -1,4 +1,4 @@
-import { reserveUnits, attachOrder, releaseForOrder, setOrderUnits, orderUnits, releaseNos, deviceReports, maskImei } from '../listing-units/units.service.js'
+import { ensureUnits, reserveUnits, attachOrder, releaseForOrder, setOrderUnits, orderUnits, releaseNos, deviceReports, maskImei } from '../listing-units/units.service.js'
 import { quoteDevicePrices, sumDevicePrices, validateQuoteDevices } from './quote-devices.js'
 import crypto from 'node:crypto'
 import { query, getClient } from '../../config/database.js'
@@ -761,6 +761,13 @@ export const b2b = {
     const r = (await query(`${REQ_CARD()} WHERE r.id = $1`, [requirementId])).rows[0]
     if (!r) throw err(404, 'Requirement not found', 'NOT_FOUND')
     const inv = await inventoryFor(vendorId)
+    const demand = (await query(
+      `SELECT sp.id, p.name, p.brand, p.condition, p.battery_health, p.specifications->>'storage' AS storage, p.thumbnail_url, sp.stock_quantity AS stock,
+              COALESCE(sp.sale_price, sp.price) AS price
+         FROM shop_products sp JOIN products p ON p.id = sp.product_id
+        WHERE sp.demand_requirement_id = $1 AND p.owner_vendor_id = $2 AND sp.deleted_at IS NULL AND sp.stock_quantity > 0`, [requirementId, vendorId])).rows
+    const demandIds = new Set(demand.map((d) => d.id))
+    for (const d of demand) inv.unshift({ ...d, stock: Number(d.stock), price: Number(d.price), wholesale_price: null, sell_b2b: false, min_order_qty: 1, battery_health: d.battery_health != null ? Number(d.battery_health) : null })
     const m = matchInventory(r, inv)
     const exact = m.listings.filter((l) => l.level === 'EXACT')
     const lead = exact[0] || m.listings[0] || null
@@ -776,12 +783,62 @@ export const b2b = {
       listings: m.listings.slice(0, 10).map((l) => ({
         id: l.id, name: l.name, brand: l.brand, condition: l.condition, battery_health: l.battery_health, storage: l.storage ?? parseStorage(l.name),
         stock: l.stock, price: l.price, wholesale_price: l.wholesale_price, sell_b2b: l.sell_b2b, min_order_qty: l.min_order_qty,
-        thumbnail_url: l.thumbnail_url, level: l.level, reasons: l.reasons, suggested_price: suggestedUnitPrice(l),
+        thumbnail_url: l.thumbnail_url, level: l.level, reasons: l.reasons, suggested_price: demandIds.has(l.id) ? null : suggestedUnitPrice(l), demand_only: demandIds.has(l.id),
       })),
-      suggested: lead ? { listingId: lead.id, unitPrice: suggestedUnitPrice(lead), quantity: Math.min(lead.stock, remaining), condition: lead.condition } : null,
+      suggested: lead ? { listingId: lead.id, unitPrice: demandIds.has(lead.id) ? null : suggestedUnitPrice(lead), quantity: Math.min(lead.stock, remaining), condition: lead.condition } : null,
       commissionPercent: await commissionFor(vendorId),
       myQuote: my ? { ...quoteWithTotal(my), unit_price: Number(my.unit_price), offer_state: offerState(my) } : null,
     }
+  },
+
+  /**
+   * "Add this phone" from inside an offer: the vendor says how many of the demanded model they can supply. Creates (or grows) a
+   * hidden demand-only listing with that many devices awaiting IMEI → QC → photos. Needs no catalogue approval.
+   */
+  async addDemandStock(requirementId, vendorId, input) {
+    const v = (await query(`SELECT status FROM vendors WHERE id=$1`, [vendorId])).rows[0]
+    if (!v || !SELLER_ELIGIBLE.includes(v.status)) throw err(403, 'Only verified vendors can send offers', 'VENDOR_NOT_ELIGIBLE')
+    const r = (await query(`SELECT * FROM b2b_requirements WHERE id=$1`, [requirementId])).rows[0]
+    if (!r) throw err(404, 'Requirement not found', 'NOT_FOUND')
+    if (r.buyer_vendor_id === vendorId) throw err(400, 'You cannot offer on your own requirement', 'OWN_REQUIREMENT')
+    if (r.status !== 'OPEN' || new Date(r.response_deadline) <= new Date()) throw err(409, 'This requirement is no longer accepting offers', 'CLOSED')
+    const remaining = r.quantity_needed - r.quantity_awarded
+    const qty = Number(input.quantity)
+    if (!Number.isInteger(qty) || qty < 1 || qty > remaining) throw err(400, `Enter between 1 and ${remaining} phones`, 'VALIDATION_ERROR')
+    const condition = input.condition || 'USED_GOOD'
+    if (!COND.includes(condition)) throw err(400, 'Invalid condition', 'VALIDATION_ERROR')
+    const isNew = ['NEW', 'OPEN_BOX'].includes(condition)
+    if (r.condition_pref === 'NEW' && !isNew) throw err(400, 'The buyer wants new phones only', 'VALIDATION_ERROR')
+    if (r.condition_pref === 'USED_OR_REFURBISHED' && isNew) throw err(400, 'The buyer wants used or refurbished phones only', 'VALIDATION_ERROR')
+    const client = await getClient()
+    let listingId
+    try {
+      await client.query('BEGIN')
+      const shop = (await client.query(`SELECT id FROM shops WHERE vendor_id=$1 AND is_active=true AND deleted_at IS NULL ORDER BY created_at LIMIT 1`, [vendorId])).rows[0]
+      if (!shop) throw err(409, 'Your store is not active yet — complete KYC first', 'NO_ACTIVE_SHOP')
+      const cur = (await client.query(
+        `SELECT sp.id, sp.stock_quantity, sp.product_id FROM shop_products sp WHERE sp.demand_requirement_id=$1 AND sp.shop_id=$2 AND sp.deleted_at IS NULL FOR UPDATE`, [requirementId, shop.id])).rows[0]
+      if (cur) {
+        if (qty <= Number(cur.stock_quantity)) throw err(400, `You already added ${cur.stock_quantity} phones — enter a higher number to add more`, 'VALIDATION_ERROR')
+        listingId = cur.id
+        await client.query(`UPDATE products SET condition=$2, updated_at=NOW() WHERE id=$1`, [cur.product_id, condition])
+        await client.query(`UPDATE shop_products SET stock_quantity=$2, updated_at=NOW() WHERE id=$1`, [cur.id, qty])
+      } else {
+        const price = Number(r.target_price_max ?? r.target_price ?? 1) || 1
+        const slug = `demand-${r.requirement_number}-${Math.random().toString(36).slice(2, 7)}`.toLowerCase()
+        const pid = (await client.query(
+          `INSERT INTO products (name, slug, price, sale_price, category_id, stock_quantity, unit, images, is_active, brand, specifications, owner_type, owner_vendor_id, condition, max_order_qty)
+           VALUES ($1,$2,$3,$3,$4,$5,'pc','[]'::jsonb,false,$6,$7,'VENDOR',$8,$9,10) RETURNING id`,
+          [r.product_name, slug, price, r.category_id, qty, r.brand || null, JSON.stringify(r.storage ? { storage: r.storage } : {}), vendorId, condition])).rows[0].id
+        listingId = (await client.query(
+          `INSERT INTO shop_products (shop_id, product_id, price, sale_price, mrp, stock_quantity, low_stock_threshold, max_order_qty, is_available, approval_status, approved_at,
+             min_order_qty, listing_status, sell_b2c, sell_b2b, demand_requirement_id)
+           VALUES ($1,$2,$3,$3,$3,$4,0,10,false,'APPROVED',NOW(),1,'PAUSED',false,false,$5) RETURNING id`, [shop.id, pid, price, qty, requirementId])).rows[0].id
+      }
+      await client.query('COMMIT')
+    } catch (x) { await client.query('ROLLBACK').catch(() => {}); throw x } finally { client.release() }
+    await ensureUnits(listingId, { includeNew: true })
+    return { listingId, quantity: qty }
   },
 
   /** "Not interested" — hides the requirement from this vendor's lists (the buyer never sees who passed). */

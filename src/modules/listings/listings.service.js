@@ -57,7 +57,7 @@ export const listingsService = {
 
   async list(scope, q = {}) {
     const { owner, vendorId, condition, categoryId, approval, qc: qcFilter, section, channel, stock, status, search, sort = 'newest', page = 1, limit = 25 } = q
-    const where = []; const params = []
+    const where = ['sp.demand_requirement_id IS NULL']; const params = [] // demand-only listings (devices added inside a bulk-demand offer) are not catalogue items
     const p = (v) => { params.push(v); return `$${params.length}` }
     if (scope.vendorId) where.push(`p.owner_vendor_id = ${p(scope.vendorId)}`)
     else {
@@ -100,7 +100,7 @@ export const listingsService = {
               COUNT(DISTINCT p.owner_vendor_id) FILTER (WHERE sp.sell_b2b)::int AS b2b_vendors,
               COALESCE(SUM(sp.stock_quantity) FILTER (WHERE sp.sell_b2b), 0)::int AS b2b_units,
               COUNT(*) FILTER (WHERE sp.sell_b2b AND sp.b2b_discount_pct > 0)::int AS b2b_deals
-         ${BASE}${vid ? ' AND p.owner_vendor_id = $2' : ''}`, vid ? [USED, vid] : [USED])
+         ${BASE} AND sp.demand_requirement_id IS NULL${vid ? ' AND p.owner_vendor_id = $2' : ''}`, vid ? [USED, vid] : [USED])
     return rows[0]
   },
 
