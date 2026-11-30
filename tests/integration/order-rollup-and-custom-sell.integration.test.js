@@ -70,7 +70,7 @@ d('vendor order roll-up + custom sell device (real database)', () => {
   })
 
   it('an unlisted phone needs a sensible expected price, storage and colour', async () => {
-    await expect(sell.quote({ custom: { brand: 'X', model: 'Y Phone', expectedPrice: 10 }, variant: '128 GB', color: 'Black', qa: QA })).rejects.toMatchObject({ statusCode: 422 })
+    await expect(sell.quote({ custom: { brand: 'X', model: 'Y Phone', expectedPrice: 0 }, variant: '128 GB', color: 'Black', qa: QA })).rejects.toMatchObject({ statusCode: 422 })
     await expect(sell.quote({ custom: { brand: 'X', model: 'Y Phone', expectedPrice: 9000 }, variant: '', color: 'Black', qa: QA })).rejects.toMatchObject({ statusCode: 422 })
   })
 

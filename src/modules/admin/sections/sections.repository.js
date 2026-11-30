@@ -56,10 +56,28 @@ export class SectionsRepository {
     }
   }
 
+  /**
+   * The layout a shop actually serves. Mirrors the customer manifest query
+   * (themes/public.controller.js): a shop with at least one scoped section row
+   * uses its own layout, otherwise it falls back to the default one (shop_id
+   * NULL). Without this the builder showed an "Empty tab" for a shop whose
+   * scoped layout is empty (marker row, no sections) while customers saw the
+   * 31 default sections (Mobile / All, 2026-11-30).
+   */
+  async effectiveShopId(tabId, shopId) {
+    if (!shopId) return null
+    const { rows } = await query(
+      `SELECT 1 FROM section_manifests WHERE tab_id = $1 AND shop_id = $2 LIMIT 1`,
+      [tabId, shopId]
+    )
+    return rows.length ? shopId : null
+  }
+
   async findByTabId(tabId, shopId = null, { ensureShopScope = false } = {}) {
     if (ensureShopScope && shopId) {
       await this.ensureShopLayout(tabId, shopId)
     }
+    if (shopId) shopId = await this.effectiveShopId(tabId, shopId)
     const { rows } = await query(
       `SELECT * FROM section_manifests
        WHERE tab_id = $1
@@ -80,7 +98,10 @@ export class SectionsRepository {
   }
 
   async create(tabId, data, shopId = null) {
-    if (shopId) await this.ensureShopLayout(tabId, shopId)
+    if (shopId) {
+      await this.ensureShopLayout(tabId, shopId)
+      shopId = await this.effectiveShopId(tabId, shopId)
+    }
     const { rows: [{ max_order }] } = await query(
       `SELECT COALESCE(MAX(sort_order), -1) AS max_order
        FROM section_manifests
@@ -195,6 +216,7 @@ export class SectionsRepository {
   }
 
   async reorder(tabId, orderedIds, shopId = null) {
+    if (shopId) shopId = await this.effectiveShopId(tabId, shopId)
     const client = await getClient()
     try {
       await client.query('BEGIN')

@@ -24,6 +24,8 @@ import { claimMedia, listMedia } from './evidence.service.js'
 import { assertQcAllowsApproval, assertQcAllowsCompletion, ensureQc, getQc } from './request-qc.service.js'
 import { assertNotBlocked, countNearbyVendors, estimateRange, findPassingCheck, vendorDistanceKm } from './sell-journey.service.js'
 
+const MAX_PRICE = 99_999_999 // NUMERIC(10,2) column limit
+
 export class SellError extends Error {
   constructor(code, message, statusCode = 400, details = {}) {
     super(message)
@@ -284,8 +286,8 @@ async function resolveModelOrCustom(input, client = null) {
     const { rows: byName } = rows[0] ? { rows } : await run(`SELECT * FROM sell_device_models WHERE is_active = TRUE AND lower(name) = lower($1) LIMIT 1`, [name])
     if (byName[0]) return withSellerPrice(byName[0], c, input)
     const price = Number(c.expectedPrice)
-    if (!Number.isFinite(price) || price < 1000 || price > 500000) {
-      throw new SellError('VALIDATION', 'Enter the price you expect for this phone (₹1,000 to ₹5,00,000)', 422)
+    if (!Number.isFinite(price) || price <= 0 || price > MAX_PRICE) {
+      throw new SellError('VALIDATION', 'Enter the price you want for this phone', 422)
     }
     const variant = short(input.variant, 30)
     const color = short(input.color, 30)
@@ -306,8 +308,8 @@ function withSellerPrice(model, c, input) {
   const custom = { storage: !!c?.storage, colour: !!c?.colour }
   if (model.base_price != null) return { model, custom }
   const price = Number(c?.expectedPrice ?? input?.expectedPrice)
-  if (!Number.isFinite(price) || price < 1000 || price > 500000) {
-    throw new SellError('PRICE_REQUIRED', 'Enter the price you expect for this phone (₹1,000 to ₹5,00,000)', 422)
+  if (!Number.isFinite(price) || price <= 0 || price > MAX_PRICE) {
+    throw new SellError('PRICE_REQUIRED', 'Enter the price you want for this phone', 422)
   }
   return { model: { ...model, base_price: price, custom: true }, custom }
 }
@@ -623,11 +625,11 @@ export async function createRequest(actor, input) {
       const hasAskingPrice = suppliedPrice != null && suppliedPrice !== ''
       const expected = hasAskingPrice ? Number(suppliedPrice) : q.value
       if (!Number.isFinite(expected) || expected < 0) throw new SellError('VALIDATION', 'Expected price is invalid', 422)
-      // The customer names their own price; the system value is only a suggestion (the app warns, never blocks).
-      // Only the column limit (NUMERIC(10,2)) is enforced.
-      if (expected > 99999999) throw new SellError('VALIDATION', 'That price is too high. Please check the amount.', 422)
-      if (input.type !== 'EXCHANGE' && hasAskingPrice && expected < 100) {
-        throw new SellError('VALIDATION', 'Please enter your price in rupees', 422)
+      // The customer names their own price and it is saved exactly (user rule 2026-11-30: no range, no suggestion, no warning).
+      // Only the column limit (NUMERIC(10,2)) is enforced, and a selling price must be above zero.
+      if (expected > MAX_PRICE) throw new SellError('VALIDATION', 'That price is too high. Please check the amount.', 422)
+      if (input.type !== 'EXCHANGE' && hasAskingPrice && expected <= 0) {
+        throw new SellError('VALIDATION', 'Enter the price you want for this phone', 422)
       }
       const credit = exchangeIn ? Math.min(q.value, exchangeIn.creditLimit ?? Infinity) : 0
       const exchange = exchangeIn

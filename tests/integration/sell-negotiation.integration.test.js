@@ -103,11 +103,24 @@ d('sell negotiation', () => {
       expect(Number(saved.expected_price)).toBe(30000)
       expect(r.data.expectedPrice).toBe(30000)
     })
-    it('refuses nonsense prices', async () => {
-      // Any price above the suggestion is allowed (user rule 2026-11-27); only the column limit is refused.
-      const high = await listed({ expectedPrice: 100000000 })
-      expect(high.status).toBe(422)
-      expect((await listed({ expectedPrice: 5 })).status).toBe(422)
+    it('saves any positive price exactly — no range, no clamping (user rule 2026-11-30)', async () => {
+      const est = await call('POST', `${S}/estimate`, T.cust, body())
+      for (const price of [1, 5, 99, Math.round(est.data.quote * 0.2), Math.round(est.data.quote * 3), 150000, 2500000]) {
+        const r = await listed({ expectedPrice: price })
+        expect(r.status, `${price}: ${JSON.stringify(r.body)}`).toBe(201)
+        const mine = await call('GET', `${S}/${r.data.id}`, T.cust)
+        expect(Number(mine.data.expectedPrice)).toBe(price)
+        const offers = await call('GET', `${S}/${r.data.id}/offers`, T.cust)
+        expect(offers.status).toBe(200)
+        expect(offers.data.askingPrice).toBe(price)
+        const list = await call('GET', `${S}/mine`, T.cust)
+        expect(list.data.items.find((i) => i.id === r.data.id).askingPrice).toBe(price)
+      }
+    })
+    it('refuses only a zero/negative price and one past the column limit', async () => {
+      expect((await listed({ expectedPrice: 100000000 })).status).toBe(422)
+      expect((await listed({ expectedPrice: 0 })).status).toBe(422)
+      expect((await listed({ expectedPrice: -50 })).status).toBe(422)
     })
     it('falls back to the system value when no price is sent', async () => {
       const r = await listed()
