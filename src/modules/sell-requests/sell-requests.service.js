@@ -604,7 +604,7 @@ export async function createRequest(actor, input) {
     const e = input.exchange || {}
     const price = Number(e.newProductPrice)
     if (!String(e.newProduct || '').trim() || !Number.isFinite(price) || price <= 0) throw new SellError('VALIDATION', 'Exchange needs the new product and its price', 422)
-    exchangeIn = { newProduct: String(e.newProduct).trim().slice(0, 200), newProductPrice: price }
+    exchangeIn = { newProduct: String(e.newProduct).trim().slice(0, 200), newProductPrice: price, productId: e.productId || null }
     // Customer exchanges must identify the product so eligibility cannot be bypassed.
     if (actor.kind === 'CUSTOMER' && !e.productId) throw new SellError('VALIDATION', 'Choose a product for this exchange', 422)
     if (e.productId) exchangeIn.creditLimit = await creditLimit(e.productId, deviceModel.category)
@@ -631,7 +631,7 @@ export async function createRequest(actor, input) {
       }
       const credit = exchangeIn ? Math.min(q.value, exchangeIn.creditLimit ?? Infinity) : 0
       const exchange = exchangeIn
-        ? { newProduct: exchangeIn.newProduct, newProductPrice: exchangeIn.newProductPrice, tradeInValue: credit, payable: Math.max(0, exchangeIn.newProductPrice - credit) }
+        ? { newProduct: exchangeIn.newProduct, newProductPrice: exchangeIn.newProductPrice, productId: exchangeIn.productId, tradeInValue: credit, payable: Math.max(0, exchangeIn.newProductPrice - credit) }
         : null
 
       const { rows } = await client.query(

@@ -120,8 +120,10 @@ function customerRoutes(scopeKind) {
     fastify.post('/quote', { preHandler: auth }, wrap(async (request) => {
       const q = await svc.quote(request.body || {})
       // With a productId the answer is also capped to what that product accepts as credit.
-      const limit = scopeKind === 'EXCHANGE' && request.body?.productId ? await xp.creditLimit(request.body.productId, q.model.category) : null
-      return ok({ quote: q.value, credit: limit == null ? q.value : Math.min(q.value, limit), condition: q.condition, base: q.base, deductions: q.deductions })
+      const info = scopeKind === 'EXCHANGE' && request.body?.productId ? await xp.creditInfo(request.body.productId, q.model.category) : null
+      const credit = info == null ? q.value : Math.min(q.value, info.limit, info.price)
+      // netPrice = what this product costs after the credit (server-made so the app never subtracts money itself).
+      return ok({ quote: q.value, credit, ...(info ? { price: info.price, netPrice: Math.max(0, info.price - credit) } : {}), condition: q.condition, base: q.base, deductions: q.deductions })
     }))
 
     fastify.post('/', { preHandler: auth }, wrap(async (request, reply) => {

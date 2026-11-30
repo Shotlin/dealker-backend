@@ -4,6 +4,8 @@ import { CartService } from './cart.service.js'
 import { CartRepository } from './cart.repository.js'
 import { BillSummaryService } from './bill-summary.service.js'
 import { PaymentSettingsService } from '../payment-settings/payment-settings.service.js'
+import * as orderExchanges from '../order-exchanges/order-exchanges.service.js'
+import { SellError } from '../sell-requests/sell-requests.service.js'
 import { ProductsService } from '../products/products.service.js'
 import { ProductsRepository } from '../products/products.repository.js'
 import {
@@ -98,4 +100,19 @@ export default async function cartRoutes(fastify) {
   fastify.put('/delivery-instructions', {
     schema: updateDeliveryInstructionsSchema,
   }, controller.updateInstructions.bind(controller))
+
+  // ── Exchange (trade-in) applied to a product in the cart ──
+  const exchangeWrap = (fn) => async (request, reply) => {
+    try { return { success: true, data: await fn(request) } } catch (err) {
+      if (err instanceof SellError) return reply.code(err.statusCode).send({ success: false, code: err.code, message: err.message })
+      throw err
+    }
+  }
+  const uuid = { type: 'string', format: 'uuid' }
+  fastify.get('/exchange', { schema: { tags: ['Cart'], summary: 'Exchanges applied to products (net price per product)', querystring: { type: 'object', properties: { productId: uuid } } } },
+    exchangeWrap((r) => orderExchanges.listApplied(r.user.id, r.query?.productId || null)))
+  fastify.post('/exchange', { schema: { tags: ['Cart'], summary: 'Apply a saved exchange to a product', body: { type: 'object', required: ['productId', 'requestId'], properties: { productId: uuid, requestId: uuid }, additionalProperties: false } } },
+    exchangeWrap((r) => orderExchanges.applyToCart(r.user.id, r.body)))
+  fastify.delete('/exchange/:productId', { schema: { tags: ['Cart'], summary: 'Remove the exchange from a product', params: { type: 'object', required: ['productId'], properties: { productId: uuid } } } },
+    exchangeWrap((r) => orderExchanges.removeFromCart(r.user.id, r.params.productId)))
 }

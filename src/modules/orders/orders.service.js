@@ -18,6 +18,7 @@ import { ShopProductsRepository } from '../shop-products/shop-products.repositor
 import { CouponsRepository } from '../coupons/coupons.repository.js'
 import { CouponsService } from '../coupons/coupons.service.js'
 import { WalletRepository } from '../wallet/wallet.repository.js'
+import * as orderExchanges from '../order-exchanges/order-exchanges.service.js'
 
 const ALLOWED_TRANSITIONS = {
   CART_CREATED: ['ORDER_PLACED', 'CANCELLED'],
@@ -206,6 +207,16 @@ export class OrdersService {
       groupCharges.reduce((sum, g) => sum + g.payableBeforeWallet, 0).toFixed(2)
     )
 
+    // ── Exchange (trade-in) credit — resolved by the SAME function the cart bill uses, so the order can never
+    // deduct more (or less) than the customer was shown. Platform-funded: the vendor is still paid in full
+    // (booked as a platform discount on that vendor's parcel), the customer simply pays less.
+    const exchangeResolved = await orderExchanges.resolveForCart(customerId, allCartItems, { priceMode })
+    const exchangeCredit = Math.min(exchangeResolved.total, Math.max(0, combinedPayableBeforeWallet))
+    const exchangeByProduct = new Map(exchangeResolved.entries.map((e) => [e.productId, e]))
+    groupCharges.forEach((g) => {
+      g.exchangeCredit = Number(g.items.reduce((sum, it) => sum + (exchangeByProduct.get(it.productId)?.credit || 0), 0).toFixed(2))
+    })
+
     // ── Loyalty points — requested by the customer, clamped by the
     // backend to the admin-configured cap (spec §41). Applied at PARENT
     // level; per-seller ledger effects are reconciled in settlements.
@@ -226,7 +237,7 @@ export class OrdersService {
     // Wallet + loyalty are PARENT-level tenders now: one customer order,
     // one payment. Seller orders only carry their commercial slice
     // (item subtotal, seller-funded discount share, commission).
-    const payableAfterLoyalty = Number((combinedPayableBeforeWallet - loyaltyRedeemedAmount).toFixed(2))
+    const payableAfterLoyalty = Number((combinedPayableBeforeWallet - exchangeCredit - loyaltyRedeemedAmount).toFixed(2))
     // walletApplied = min(availableWalletBalance, currentPayableAmount) —
     // never more than the customer actually has, never more than the bill.
     const walletApplied = payload.useWallet ? Math.min(walletBalance, Math.max(0, payableAfterLoyalty)) : 0
@@ -260,6 +271,7 @@ export class OrdersService {
     const client = await getClient()
     const created = []
     const sellerOrders = []
+    const sellerOrderByProduct = new Map()
     try {
       await client.query('BEGIN')
 
@@ -301,6 +313,11 @@ export class OrdersService {
         amountPaid: walletApplied,
         amountDue: combinedPayable,
       })
+
+      if (exchangeCredit > 0) {
+        await client.query('UPDATE orders SET exchange_discount_amount = $2 WHERE id = $1', [parentRow.id, exchangeCredit])
+        parentRow.exchange_discount_amount = exchangeCredit
+      }
 
       // ── 2. Loyalty redemption ledger (idempotent per parent order) ────
       if (pointsRedeemed > 0) {
@@ -345,7 +362,7 @@ export class OrdersService {
         })
         const commissionRate = fees.effectiveRate
         const commissionAmount = fees.commission
-        const payableToSeller = Math.max(0, Number((fees.sellingPrice - fees.commission - fees.platformCharge - fees.tax).toFixed(2)))
+        const payableToSeller = Math.max(0, Number((fees.sellingPrice - fees.commission - fees.platformCharge - fees.tax + (group.exchangeCredit || 0)).toFixed(2)))
 
         const sellerOrder = await this.repository.createSellerOrder(client, {
           orderId: parentRow.id,
@@ -355,7 +372,7 @@ export class OrdersService {
           status: 'ORDER_PLACED',
           itemSubtotal: group.subtotal,
           sellerDiscount: group.discount,
-          platformDiscount: 0,
+          platformDiscount: group.exchangeCredit || 0,
           commissionRate,
           commissionAmount,
           platformCharge: fees.platformCharge,
@@ -369,6 +386,7 @@ export class OrdersService {
             : null,
         })
         sellerOrders.push(sellerOrder)
+        for (const it of group.items) sellerOrderByProduct.set(it.productId, { id: sellerOrder.id, vendorId: shop.vendor_id || null })
 
         const row = await this.repository.createCheckoutOrder(client, {
           // Marketplace mode: snapshot items against the parent order +
@@ -410,6 +428,15 @@ export class OrdersService {
         await this.repository.logStatusTransition(
           parentRow.id, null, 'ORDER_PLACED', customerId, `Seller order ${sellerOrder.seller_order_number} created`, client
         )
+      }
+
+      // ── 5. Freeze the exchange(s) against this order → creates the pickup-with-delivery task ──
+      if (exchangeResolved.entries.length) {
+        const priceOf = new Map(allCartItems.map((l) => [l.productId, Number(l.effectivePrice)]))
+        await orderExchanges.createForOrder(client, {
+          orderId: parentRow.id, orderNumber, customerId, sellerOrderByProduct,
+          entries: exchangeResolved.entries.map((e) => ({ ...e, unitPrice: priceOf.get(e.productId) ?? 0 })),
+        })
       }
 
       await client.query('COMMIT')
@@ -575,6 +602,7 @@ export class OrdersService {
           WHERE order_id = $1 AND status NOT IN ('CANCELLED', 'DELIVERED', 'CLOSED', 'RETURNED')`,
         [orderId, reason || 'Cancelled by customer']
       )
+      await orderExchanges.release(client, { orderId })
       const items = await this.repository.getOrderItems(orderId)
       await this.shopProductsRepo.restoreStockForCancelledOrder(client, {
         orderId,
@@ -953,11 +981,23 @@ export class OrdersService {
       err.code = 'ORDER_NOT_FOUND'
       throw err
     }
-    return isOwner ? this._withDeliveryOtp(order) : order
+    const withExchange = await this._withExchanges(order, isOwner ? 'customer' : 'admin')
+    return isOwner ? this._withDeliveryOtp(withExchange) : withExchange
+  }
+
+  /** Adds the trade-in block (device snapshot, photos, pickup steps) — a customer only ever sees their own order's. */
+  async _withExchanges(order, audience) {
+    if (!order || !(Number(order.exchange_discount_amount) > 0)) return order
+    const exchanges = await orderExchanges.forOrder(order.id, audience)
+    return { ...order, exchangeDiscount: Number(order.exchange_discount_amount), exchanges }
   }
 
   async listOrders(params = {}) {
-    return this.repository.listOrders(params.customerId, params.warehouseId, params.status)
+    const orders = await this.repository.listOrders(params.customerId, params.warehouseId, params.status)
+    const withExchange = orders.filter((o) => Number(o.exchange_discount_amount) > 0)
+    if (!withExchange.length) return orders
+    const by = await orderExchanges.summariesForOrders(withExchange.map((o) => o.id))
+    return orders.map((o) => (by.has(o.id) ? { ...o, exchangeDiscount: Number(o.exchange_discount_amount), exchange: by.get(o.id) } : o))
   }
 
   async getInvoice(userId, orderId) {

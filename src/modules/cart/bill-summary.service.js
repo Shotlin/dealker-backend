@@ -7,6 +7,7 @@ import { CartMilestonesService } from '../cart-milestones/cart-milestones.servic
 import { haversineKm } from '../../utils/distance.js'
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
+import * as orderExchanges from '../order-exchanges/order-exchanges.service.js'
 
 /**
  * Bill summary service — computes the complete cart bill breakdown for
@@ -185,8 +186,16 @@ export class BillSummaryService {
       : 0
     aggregate.tax = gstAmount
 
+    // Exchange (trade-in) credit — the SAME resolver OrdersService.placeOrder uses, deducted last (after fees and GST).
+    let exchangeResolved = { entries: [], total: 0 }
+    try {
+      exchangeResolved = await orderExchanges.resolveForCart(userId, cart.items, { priceMode })
+    } catch (err) {
+      logger.warn({ userId, err: err.message }, 'Exchange resolver failed for cart summary — no exchange applied')
+    }
+    const exchangeCredit = exchangeResolved.total
     const toPayFinal = this._round(
-      Math.max(0, itemTotalDiscounted - firstTimeOfferDiscount + feesTotal + gstAmount + tipAmount)
+      Math.max(0, itemTotalDiscounted - firstTimeOfferDiscount + feesTotal + gstAmount + tipAmount - exchangeCredit)
     )
     const toPayOriginal = this._round(
       itemTotalOriginal + deliveryFeeOriginal + handlingFee + platformFee + smallCartFee + surgeFee + packagingFee + quickDeliverySurcharge + gstAmount + tipAmount
@@ -322,6 +331,8 @@ export class BillSummaryService {
         description: config.small_cart_fee_description || 'Applied to small orders.',
       },
       totalPayable: toPayFinal,
+      // Trade-in credit deducted from totalPayable (null when none). Items say which old device on which product.
+      exchange: orderExchanges.billBlock(exchangeResolved),
       paymentMethods: this._buildPaymentMethods(paymentConfig, toPayFinal),
       cartMilestone,
       firstTimeOffer: firstTimeOfferMeta

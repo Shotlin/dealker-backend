@@ -13,6 +13,7 @@
  */
 
 import { query } from '../../config/database.js'
+import * as orderExchanges from '../order-exchanges/order-exchanges.service.js'
 
 export const TYPES = ['all', 'product', 'auction', 'repair']
 export const STAGES = ['all', 'new', 'active', 'shipped', 'done', 'cancelled']
@@ -112,8 +113,10 @@ export async function list(vendorId, { type = 'all', tab = 'all', q = '', page =
       ORDER BY CASE stage WHEN 'NEW' THEN 0 WHEN 'ACTIVE' THEN 1 WHEN 'SHIPPED' THEN 2 ELSE 3 END, created_at DESC
       LIMIT $${rowParams.length - 1} OFFSET $${rowParams.length}`, rowParams)
 
+  const xs = await orderExchanges.summariesForSellerOrders(rows.filter((r) => r.kind === 'PRODUCT').map((r) => r.id))
   return {
     data: rows.map((r) => ({
+      exchange: xs.get(r.id) || null,
       kind: r.kind, id: r.id, number: r.number, parent_number: r.parent_number, status: r.raw_status, stage: r.stage,
       title: r.title, quantity: r.quantity, thumbnail: r.thumbnail, customer: r.customer, channel: r.channel,
       amount: Number(r.amount || 0), payable: Number(r.payable || 0), payment_method: r.payment_method, payment_status: r.payment_status,

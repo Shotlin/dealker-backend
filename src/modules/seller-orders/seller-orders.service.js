@@ -11,6 +11,7 @@
 import { query, getClient } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { ShopProductsRepository } from '../shop-products/shop-products.repository.js'
+import * as orderExchanges from '../order-exchanges/order-exchanges.service.js'
 import { announceOrderStatusById } from '../orders/order-events.js'
 import { assertInvoiceAttached, stripInvoicePath } from '../invoices/order-invoice.js'
 
@@ -124,7 +125,9 @@ export class SellerOrdersService {
       ),
       query(`SELECT * FROM shipments WHERE seller_order_id = $1 ORDER BY created_at DESC`, [id]),
     ])
-    return { ...stripInvoicePath(rows[0]), items, shipment: shipments[0] || null }
+    // The trade-in(s) the vendor must be aware of: old device, declared condition/IMEI, photos/video, QC and the pickup status.
+    const exchanges = await orderExchanges.forSellerOrder(id, 'vendor')
+    return { ...stripInvoicePath(rows[0]), items, shipment: shipments[0] || null, exchanges }
   }
 
   /**
@@ -293,6 +296,7 @@ export class SellerOrdersService {
       await shopProductsRepo.restoreStockForCancelledOrder(client, {
         orderId: current.order_id, items, source: 'API', actor: { userId: actorId },
       })
+      await orderExchanges.release(client, { sellerOrderId: current.id })
       const { rows: left } = await client.query(
         `SELECT 1 FROM seller_orders WHERE order_id = $1 AND status <> 'CANCELLED' LIMIT 1`,
         [current.order_id]

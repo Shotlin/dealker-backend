@@ -1,4 +1,5 @@
 import { query, getClient } from '../../config/database.js'
+import * as orderExchanges from '../order-exchanges/order-exchanges.service.js'
 import { VendorSettlementsService } from '../vendor-settlements/vendor-settlements.service.js'
 import { ShippingService } from '../shipping/shipping.service.js'
 import { payoutBlocks } from './order-payout.service.js'
@@ -232,6 +233,7 @@ export const shipmentTracking = {
                   delivered_at = CASE WHEN $2 = 'DELIVERED' THEN NOW() ELSE delivered_at END WHERE id = $1`,
           [soId, next, next === 'DELIVERED' ? 'DELIVERED' : 'DISPATCHED'])
         delivered = next === 'DELIVERED'
+        await orderExchanges.onParcelStatus(client, soId, next)   // pickup-with-delivery task follows the parcel
         parentNext = await rollUpParent(client, so.order_id, actorId)
       }
       await client.query('COMMIT')

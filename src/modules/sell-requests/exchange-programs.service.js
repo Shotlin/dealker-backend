@@ -197,3 +197,13 @@ export async function creditLimit(productId, deviceType) {
   if (!programs.length) throw new SellError('NOT_ELIGIBLE', 'This product cannot be bought with that kind of old device', 422)
   return Math.floor((product.price * Math.max(...programs.map((p) => num(p.max_value_pct)))) / 100)
 }
+
+/** Like creditLimit, but also says which programme gives the highest share (stored on the order so it can never drift). */
+export async function creditInfo(productId, deviceType) {
+  const product = await productPrice(productId)
+  if (!product) throw new SellError('NOT_FOUND', 'Product not found', 404)
+  const programs = (await programsFor(productId)).filter((p) => p.device_types.includes(deviceType))
+  if (!programs.length) throw new SellError('NOT_ELIGIBLE', 'This product cannot be bought with that kind of old device', 422)
+  const best = programs.reduce((a, b) => (num(b.max_value_pct) > num(a.max_value_pct) ? b : a))
+  return { limit: Math.floor((product.price * num(best.max_value_pct)) / 100), programId: best.id, programName: best.name, price: product.price }
+}

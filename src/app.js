@@ -371,6 +371,8 @@ export const buildApp = async () => {
   }
 
   // Seller Orders — one seller_order per vendor/shop group per parent order
+  const { orderExchangesRoutes } = await import("./modules/order-exchanges/order-exchanges.routes.js");
+  await app.register(orderExchangesRoutes, { prefix: "/api/v1/order-exchanges" });
   const { sellerOrdersRoutes } = await import(
     "./modules/seller-orders/seller-orders.routes.js"
   );
