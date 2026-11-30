@@ -208,8 +208,8 @@ export class OrdersService {
     )
 
     // ── Exchange (trade-in) credit — resolved by the SAME function the cart bill uses, so the order can never
-    // deduct more (or less) than the customer was shown. Platform-funded: the vendor is still paid in full
-    // (booked as a platform discount on that vendor's parcel), the customer simply pays less.
+    // deduct more (or less) than the customer was shown. Platform-funded: the vendor's item price,
+    // commission and payout are untouched (the settlement books the full item subtotal); only the customer pays less.
     const exchangeResolved = await orderExchanges.resolveForCart(customerId, allCartItems, { priceMode })
     const exchangeCredit = Math.min(exchangeResolved.total, Math.max(0, combinedPayableBeforeWallet))
     const exchangeByProduct = new Map(exchangeResolved.entries.map((e) => [e.productId, e]))
@@ -227,7 +227,7 @@ export class OrdersService {
     if (requestedPoints > 0) {
       const { LoyaltyService } = await import('../loyalty/loyalty.service.js')
       const loyalty = this.loyaltyService || new LoyaltyService()
-      const eligibleSubtotal = Math.max(0, combinedSubtotal - couponDiscount)
+      const eligibleSubtotal = Math.max(0, combinedSubtotal - couponDiscount - exchangeCredit)
       const { maxPoints, pointValue } = await loyalty.computeMaxRedeemable(customerId, eligibleSubtotal)
       loyaltyMaxPoints = maxPoints
       pointsRedeemed = Math.min(requestedPoints, maxPoints)
@@ -325,7 +325,7 @@ export class OrdersService {
         const loyalty = this.loyaltyService || new LoyaltyService()
         await loyalty.redeemForOrder(
           client, customerId, parentRow.id, pointsRedeemed,
-          Math.max(0, combinedSubtotal - couponDiscount)
+          Math.max(0, combinedSubtotal - couponDiscount - exchangeCredit)
         )
       }
 
@@ -362,7 +362,7 @@ export class OrdersService {
         })
         const commissionRate = fees.effectiveRate
         const commissionAmount = fees.commission
-        const payableToSeller = Math.max(0, Number((fees.sellingPrice - fees.commission - fees.platformCharge - fees.tax + (group.exchangeCredit || 0)).toFixed(2)))
+        const payableToSeller = Math.max(0, Number((fees.sellingPrice - fees.commission - fees.platformCharge - fees.tax).toFixed(2)))
 
         const sellerOrder = await this.repository.createSellerOrder(client, {
           orderId: parentRow.id,
@@ -372,7 +372,7 @@ export class OrdersService {
           status: 'ORDER_PLACED',
           itemSubtotal: group.subtotal,
           sellerDiscount: group.discount,
-          platformDiscount: group.exchangeCredit || 0,
+          platformDiscount: 0,
           commissionRate,
           commissionAmount,
           platformCharge: fees.platformCharge,

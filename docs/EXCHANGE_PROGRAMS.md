@@ -39,3 +39,26 @@ UI: Dashboard → Sell Requests → Settings → **Exchange programmes** tab (pr
 - A customer's saved exchange is still linked to the order by staff (`link-order`), as before; there is no in-cart "apply exchange" yet.
 - Programmes target categories and product ids; the dashboard UI offers categories only (product ids are supported by the API).
 - Brands without a logo file show a letter badge in the app.
+
+
+## Exchange on the order — deduction, pickup at delivery (2026-11-30, migration 248)
+
+Source: support video `docs/support/video-2026-11-30-exchange-transcript.md` (exchange value was not deducted anywhere).
+
+**Flow.** Customer saves an exchange (device, IMEI for phones/tablets, condition answers, 3 photos + optional video via `POST /exchange-requests/media`, then `POST /exchange-requests` with `mediaIds`; the request now also stores `exchange.productId`) → `POST /cart/exchange {productId, requestId}` applies it → the cart bill, checkout and `POST /orders` all deduct the SAME server-computed credit → order creation freezes it and creates the pickup task.
+
+**One resolver.** `order-exchanges.service.js#resolveForCart` is used by `BillSummaryService` and `OrdersService.placeOrder`. Credit = `min(request quote, programme cap % of current price, unit price)`; requests that are cancelled, already used, someone else's, for a product no longer in the cart, or in a wholesale cart are silently ignored. Deducted LAST (after fees and GST, before wallet/points). Platform-funded: vendor item price, commission and payout are unchanged.
+
+**Tables (248).** `cart_exchanges` (apply), `order_exchanges` (snapshot: credit, programme id, device JSON incl. IMEI/condition/QA/deductions, media ids, status, check result, revalued amount, difference due), `order_exchange_events`, `orders.exchange_discount_amount`. Media stays in `sell_request_media` (immutable); signed URLs are minted per read.
+
+**Pickup statuses.** `SCHEDULED → PICKUP_WITH_DELIVERY (parcel OUT_FOR_DELIVERY, automatic) → COLLECTED → VERIFIED → COMPLETED`; `REVALUED` (worth less) / `REJECTED` (not accepted); `CANCELLED` when the order/parcel is cancelled before collection (request is freed). A parcel marked DELIVERED before collection never fails the courier webhook: the task is flagged `needs_attention`.
+
+**Status sync.** Migration 248 also adds DB triggers on `seller_orders.status` / `orders.status`, so every writer (Shiprocket/Porter webhooks, dashboard, admin overrides, cancellations) moves the pickup to PICKUP_WITH_DELIVERY, flags delivered-without-pickup, or frees the exchange on cancel.
+
+**Rule when the device does not match (decision to confirm).** Customer pays the difference: `REVALUED` → credit − new value; `REJECTED` → the whole credit. For COD/PARTIAL it is added to `orders.total_payable` and `amount_due` (collected at delivery by the existing roll-up). For prepaid orders it is only recorded (`difference_due`) and staff must collect it.
+
+**API.** Customer: `GET/POST /cart/exchange`, `DELETE /cart/exchange/:productId`; `GET /cart/summary` → `exchange:{total,items[]}`; `GET /orders/:id` → `exchangeDiscount`, `exchanges[]` (device, media, steps, events); `GET /orders` → short `exchange`. `POST /exchange-requests/quote` with `productId` also returns `price`, `netPrice`. Vendor/platform staff (`seller_orders.view|manage`): `GET /seller-orders/:id` → `exchanges[]` (+QC outcome, declared answers); `GET /manage/orders` rows carry `exchange`; `GET /order-exchanges/:id`, `POST /order-exchanges/:id/{collect,verify,complete,revalue,reject}` (vendor only for their own parcel). `verify` compares a supplied IMEI with the declared one on the server.
+
+**Tests.** `tests/integration/order-exchanges.integration.test.js` (11 tests, real DB + Redis, whole HTTP stack; `SELL_TEST_DB=1`).
+
+**Known gaps.** No dashboard screen for the pickup actions yet (API only; vendor app has buttons). An unpaid ONLINE order that is abandoned (not cancelled) keeps the exchange linked until cancelled. Prepaid difference is not auto-collected. Checkout totals in `placeOrder` still use the flat ₹25/₹5 fees (pre-existing), so the final order total can differ by a few rupees from `GET /cart/summary`; the exchange deduction itself is identical in both.

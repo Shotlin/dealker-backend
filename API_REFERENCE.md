@@ -845,3 +845,27 @@ All API responses follow a consistent structure:
 > **Total Endpoints: 135+**  
 > **Generated:** March 6, 2026  
 > **Version:** v1
+
+
+---
+
+## Exchange on the order (added 2026-11-30, migration 248)
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| POST | `/exchange-requests/media` | customer | Upload photo/video of the old device (multipart `files`) → media ids for `mediaIds` |
+| POST | `/exchange-requests/quote` | customer | with `productId` also returns `price`, `netPrice` |
+| GET | `/cart/exchange?productId=` | customer | Exchanges applied (`credit`, `price`, `netPrice`) |
+| POST | `/cart/exchange` | customer | `{productId, requestId}` apply a saved exchange |
+| DELETE | `/cart/exchange/:productId` | customer | remove |
+| GET | `/cart/summary` | customer | now has `exchange:{total,items[]}`; `totalPayable` already net of it |
+| GET | `/orders/:id`, `/orders` | customer | `exchangeDiscount`, `exchanges[]` (detail) / `exchange` (list) |
+| GET | `/seller-orders/:id` | vendor/staff | `exchanges[]` with device, declared QA, QC outcome, media, pickup steps |
+| GET | `/order-exchanges/:id` | vendor/staff | one exchange |
+| POST | `/order-exchanges/:id/collect` | vendor/staff | `{imei?, note?}` device handed over with the delivery |
+| POST | `/order-exchanges/:id/verify` | vendor/staff | `{modelMatches?, conditionMatches?, imei?, note?}` all match → VERIFIED |
+| POST | `/order-exchanges/:id/complete` | vendor/staff | VERIFIED → COMPLETED |
+| POST | `/order-exchanges/:id/revalue` | vendor/staff | `{amount, note?}` lower value; customer pays the difference |
+| POST | `/order-exchanges/:id/reject` | vendor/staff | `{reason}` whole credit becomes payable |
+
+See `docs/EXCHANGE_PROGRAMS.md` for statuses and the money rule.

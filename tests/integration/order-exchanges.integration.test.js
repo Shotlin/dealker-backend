@@ -134,6 +134,10 @@ d('order exchanges (real database, full HTTP stack)', () => {
     expect(x.device.imei).toMatch(/^\d{15}$/)
     expect(x.media_ids).toHaveLength(2)
     F.exchangeA = x.id
+    // platform-funded: the vendor's slice is untouched (never paid MORE than the item price)
+    const so = (await q('SELECT item_subtotal, platform_discount, payable_to_seller FROM seller_orders WHERE order_id = $1', [F.orderA])).rows[0]
+    expect(Number(so.platform_discount)).toBe(0)
+    expect(Number(so.payable_to_seller)).toBeLessThanOrEqual(Number(so.item_subtotal))
     expect((await q('SELECT exchange_order_id FROM sell_requests WHERE id = $1', [F.requestA])).rows[0].exchange_order_id).toBe(F.orderA)
     expect((await q('SELECT 1 FROM cart_exchanges WHERE user_id = $1', [F.user])).rows).toHaveLength(0)
     // the used request cannot be applied again
@@ -239,6 +243,24 @@ d('order exchanges (real database, full HTTP stack)', () => {
     expect((await q('SELECT status FROM order_exchanges WHERE order_id = $1', [orderId])).rows[0].status).toBe('CANCELLED')
     expect((await q('SELECT exchange_order_id FROM sell_requests WHERE id = $1', [r.id])).rows[0].exchange_order_id).toBeNull()
     expect((await call('POST', '/cart/exchange', F.tCustomer, { productId: F.product, requestId: r.id })).status).toBe(200)
+  })
+
+  it('any writer is covered: an admin/webhook status change on the parcel or order moves or frees the exchange', async () => {
+    const r = await savedExchange(F.tCustomer, F.user)
+    await fillCart(F.tCustomer); await call('POST', '/cart/exchange', F.tCustomer, { productId: F.product, requestId: r.id })
+    const orderId = (await placeCod(F.tCustomer)).data.order.id
+    const soId = (await call('GET', `/seller-orders?orderId=${orderId}`, F.tVendor)).data[0].id
+    await q(`UPDATE seller_orders SET status = 'OUT_FOR_DELIVERY' WHERE id = $1`, [soId]) // e.g. Shiprocket Quick / admin override
+    expect((await q('SELECT status FROM order_exchanges WHERE order_id = $1', [orderId])).rows[0].status).toBe('PICKUP_WITH_DELIVERY')
+    await q(`UPDATE seller_orders SET status = 'DELIVERED' WHERE id = $1`, [soId])
+    expect((await q('SELECT needs_attention FROM order_exchanges WHERE order_id = $1', [orderId])).rows[0].needs_attention).toBe(true)
+    // a different order cancelled by an admin path that only touches orders.status
+    const r2 = await savedExchange(F.tCustomer, F.user)
+    await fillCart(F.tCustomer); await call('POST', '/cart/exchange', F.tCustomer, { productId: F.product, requestId: r2.id })
+    const o2 = (await placeCod(F.tCustomer)).data.order.id
+    await q(`UPDATE orders SET status = 'CANCELLED' WHERE id = $1`, [o2])
+    expect((await q('SELECT status FROM order_exchanges WHERE order_id = $1', [o2])).rows[0].status).toBe('CANCELLED')
+    expect((await q('SELECT exchange_order_id FROM sell_requests WHERE id = $1', [r2.id])).rows[0].exchange_order_id).toBeNull()
   })
 
   it('an order without an exchange is untouched', async () => {

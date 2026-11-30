@@ -67,3 +67,55 @@ CREATE TABLE IF NOT EXISTS order_exchange_events (
 CREATE INDEX IF NOT EXISTS idx_order_exchange_events ON order_exchange_events (exchange_id, id);
 
 COMMENT ON TABLE order_exchanges IS 'Trade-in bought against an order. credit_amount is deducted from orders.total_payable and never recomputed; device/media_ids are the frozen declaration the delivery person checks the old device against.';
+
+-- ── Keep the pickup task in step with the parcel/order, whoever changes the status ──────────────────
+-- (courier webhooks, dashboard actions, admin overrides, cancellations all write seller_orders/orders directly)
+CREATE OR REPLACE FUNCTION order_exchange_release(p_order UUID, p_seller UUID) RETURNS VOID AS $$
+DECLARE r RECORD;
+BEGIN
+  FOR r IN
+    UPDATE order_exchanges SET status = 'CANCELLED', updated_at = NOW()
+     WHERE ((p_order IS NOT NULL AND order_id = p_order) OR (p_seller IS NOT NULL AND seller_order_id = p_seller))
+       AND status IN ('SCHEDULED','PICKUP_WITH_DELIVERY') RETURNING id, sell_request_id
+  LOOP
+    UPDATE sell_requests SET exchange_order_id = NULL, exchange_linked_at = NULL, updated_at = NOW() WHERE id = r.sell_request_id;
+    INSERT INTO order_exchange_events (exchange_id, status, note, actor_role) VALUES (r.id, 'CANCELLED', 'Order cancelled', 'SYSTEM');
+  END LOOP;
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION order_exchange_on_seller_order() RETURNS trigger AS $$
+DECLARE r RECORD;
+BEGIN
+  IF NEW.status IS NOT DISTINCT FROM OLD.status THEN RETURN NEW; END IF;
+  IF NEW.status = 'OUT_FOR_DELIVERY' THEN
+    FOR r IN UPDATE order_exchanges SET status = 'PICKUP_WITH_DELIVERY', updated_at = NOW()
+              WHERE seller_order_id = NEW.id AND status = 'SCHEDULED' RETURNING id LOOP
+      INSERT INTO order_exchange_events (exchange_id, status, note, actor_role)
+      VALUES (r.id, 'PICKUP_WITH_DELIVERY', 'Parcel is out for delivery — old device will be collected', 'SYSTEM');
+    END LOOP;
+  ELSIF NEW.status IN ('DELIVERED','CLOSED') THEN
+    FOR r IN UPDATE order_exchanges SET needs_attention = TRUE, updated_at = NOW()
+              WHERE seller_order_id = NEW.id AND status IN ('SCHEDULED','PICKUP_WITH_DELIVERY') AND needs_attention = FALSE RETURNING id LOOP
+      INSERT INTO order_exchange_events (exchange_id, status, note, actor_role)
+      VALUES (r.id, 'PICKUP_WITH_DELIVERY', 'Parcel delivered but the old device is not collected yet', 'SYSTEM');
+    END LOOP;
+  ELSIF NEW.status = 'CANCELLED' THEN
+    PERFORM order_exchange_release(NULL, NEW.id);
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION order_exchange_on_order() RETURNS trigger AS $$
+BEGIN
+  IF NEW.status IS DISTINCT FROM OLD.status AND NEW.status = 'CANCELLED' THEN
+    PERFORM order_exchange_release(NEW.id, NULL);
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_order_exchange_seller_order ON seller_orders;
+CREATE TRIGGER trg_order_exchange_seller_order AFTER UPDATE OF status ON seller_orders
+  FOR EACH ROW EXECUTE FUNCTION order_exchange_on_seller_order();
+DROP TRIGGER IF EXISTS trg_order_exchange_order ON orders;
+CREATE TRIGGER trg_order_exchange_order AFTER UPDATE OF status ON orders
+  FOR EACH ROW EXECUTE FUNCTION order_exchange_on_order();
