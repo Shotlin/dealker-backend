@@ -1,4 +1,5 @@
 import { reserveUnits, attachOrder, releaseForOrder, setOrderUnits, orderUnits, releaseNos } from '../listing-units/units.service.js'
+import { quoteDevicePrices, sumDevicePrices, validateQuoteDevices } from './quote-devices.js'
 import crypto from 'node:crypto'
 import { query, getClient } from '../../config/database.js'
 import { razorpay, getRazorpayKeyId, getRazorpayKeySecret } from '../../config/razorpay.js'
@@ -12,6 +13,21 @@ const err = (statusCode, message, code = 'B2B_ERROR', extra = {}) => Object.assi
 const round2 = (n) => Math.round(Number(n) * 100) / 100
 const SELLER_ELIGIBLE = ['ACTIVE', 'VERIFIED']
 const paise = (n) => Math.round(round2(n) * 100)
+const quoteWithTotal = (quote) => ({
+  ...quote,
+  total: quote.device_prices ? sumDevicePrices(quote.device_prices) : round2(Number(quote.unit_price) * quote.quantity_offered),
+})
+
+const orderAmount = (order, quantity, fromEnd = false) => {
+  if (quantity === 0) return 0
+  if (quantity === order.quantity) return Number(order.subtotal)
+  if (!order.device_prices) return round2(Number(order.unit_price) * quantity)
+  return sumDevicePrices(fromEnd ? order.device_prices.slice(-quantity) : order.device_prices.slice(0, quantity))
+}
+
+// Cancelled orders keep their price snapshots for history and free their selections for any later award.
+const awardedDeviceNos = `ARRAY(SELECT (d->>'unit_no')::int FROM b2b_orders o
+  CROSS JOIN LATERAL jsonb_array_elements(o.device_prices) d WHERE o.quote_id=q.id AND o.status<>'CANCELLED')`
 export const onlinePaymentsReady = () => Boolean(razorpay && getRazorpayKeyId() && getRazorpayKeySecret())
 const safeEqual = (a, b) => {
   const x = Buffer.from(String(a)); const y = Buffer.from(String(b))
@@ -130,7 +146,7 @@ const lockSettlement = (client, vendorId) => client.query(`SELECT pg_advisory_xa
 
 /** Posts commission-split settlement entries into the seller's ledger (idempotent). */
 async function postSettlement(client, order, qty) {
-  const gross = round2(Number(order.unit_price) * qty)
+  const gross = orderAmount(order, qty)
   const comm = round2(gross * Number(order.commission_percent) / 100)
   await lockSettlement(client, order.seller_vendor_id)
   let balance = await ledgerBalance(client, order.seller_vendor_id)
@@ -150,7 +166,7 @@ async function postSettlement(client, order, qty) {
 async function refundBuyer(client, order, units, tag) {
   if (!order.payment_id || !order.buyer_vendor_id) return 0
   const p = (await client.query(`SELECT method, reference FROM b2b_payments WHERE id=$1`, [order.payment_id])).rows[0]
-  const amount = round2(Number(order.unit_price) * units)
+  const amount = orderAmount(order, units, true)
   if (!(amount > 0)) return 0
   const key = `b2b:${order.id}:REFUND:${tag}`
   if (p?.method === 'RAZORPAY') {
@@ -650,7 +666,7 @@ export const b2b = {
     if (search) { params.push(`%${search}%`); where.push(`(r.product_name ILIKE $${params.length} OR r.title ILIKE $${params.length})`) }
     const w = `WHERE ${where.join(' AND ')}`
     const extra = `, (v.first_seen_at IS NOT NULL) AS viewed, v.dismissed_at,
-      (SELECT row_to_json(mq) FROM (SELECT id, quantity_offered, unit_price, status, quantity_awarded, buyer_viewed_at, condition, delivery_days, note, updated_at
+      (SELECT row_to_json(mq) FROM (SELECT id, quantity_offered, unit_price, status, quantity_awarded, buyer_viewed_at, condition, delivery_days, note, updated_at, listing_id, unit_nos, device_prices
                                       FROM b2b_quotes WHERE requirement_id = r.id AND seller_vendor_id = $1) mq) AS my_quote,
       (SELECT COALESCE(json_agg(json_build_object('id', o.id, 'order_number', o.order_number, 'status', o.status, 'quantity', o.quantity, 'payment_status', o.payment_status)
                                 ORDER BY o.created_at), '[]'::json)
@@ -661,6 +677,7 @@ export const b2b = {
     const mapRow = (r, inv) => {
       const out = num(r)
       out.offer_state = offerState(r.my_quote)
+      if (r.my_quote) out.my_quote = quoteWithTotal(r.my_quote)
       if (inv) {
         const m = matchInventory(r, inv)
         out.my_match = { level: m.level, stock: m.stock, listing_id: m.listings[0]?.id ?? null }
@@ -738,7 +755,7 @@ export const b2b = {
     const exact = m.listings.filter((l) => l.level === 'EXACT')
     const lead = exact[0] || m.listings[0] || null
     const my = (await query(
-      `SELECT id, quantity_offered, unit_price, status, quantity_awarded, condition, delivery_days, note, buyer_viewed_at, listing_id
+      `SELECT id, quantity_offered, unit_price, status, quantity_awarded, condition, delivery_days, note, buyer_viewed_at, listing_id, unit_nos, device_prices
          FROM b2b_quotes WHERE requirement_id=$1 AND seller_vendor_id=$2`, [requirementId, vendorId])).rows[0] || null
     const remaining = Math.max(0, r.quantity_needed - r.quantity_awarded)
     return {
@@ -753,7 +770,7 @@ export const b2b = {
       })),
       suggested: lead ? { listingId: lead.id, unitPrice: suggestedUnitPrice(lead), quantity: Math.min(lead.stock, remaining), condition: lead.condition } : null,
       commissionPercent: await commissionFor(vendorId),
-      myQuote: my ? { ...my, unit_price: Number(my.unit_price), offer_state: offerState(my) } : null,
+      myQuote: my ? { ...quoteWithTotal(my), unit_price: Number(my.unit_price), offer_state: offerState(my) } : null,
     }
   },
 
@@ -782,7 +799,7 @@ export const b2b = {
     }
     if (isBuyer) await query(`UPDATE b2b_quotes SET buyer_viewed_at = NOW() WHERE requirement_id = $1 AND buyer_viewed_at IS NULL AND status <> 'WITHDRAWN'`, [id])
     const qrows = (await query(
-      `SELECT q.*, v.name AS seller_name, s.seller_rating, s.city AS seller_city,
+      `SELECT q.*, ${awardedDeviceNos} AS awarded_unit_nos, v.name AS seller_name, s.seller_rating, s.city AS seller_city,
               (SELECT COUNT(*)::int FROM b2b_orders o WHERE o.seller_vendor_id = q.seller_vendor_id AND o.status = 'COMPLETED') AS seller_completed_orders
          FROM b2b_quotes q JOIN vendors v ON v.id=q.seller_vendor_id
          LEFT JOIN LATERAL (SELECT seller_rating, city FROM shops WHERE vendor_id = v.id ORDER BY created_at LIMIT 1) s ON true
@@ -799,7 +816,7 @@ export const b2b = {
       seller_payable: o.seller_payable != null ? Number(o.seller_payable) : undefined, commission_percent: o.commission_percent != null ? Number(o.commission_percent) : undefined, released_amount: o.released_amount != null ? Number(o.released_amount) : null })
     const mine = viewer.vendorId && !isBuyer && !isAdmin ? qrows.find((q) => q.seller_vendor_id === viewer.vendorId) : null
     return {
-      requirement: out, quotes: qrows.map((q) => ({ ...toNum(q), offer_state: offerState(q) })), orders: orows.map(toNum), events,
+      requirement: out, quotes: qrows.map((q) => ({ ...quoteWithTotal(toNum(q)), offer_state: offerState(q) })), orders: orows.map(toNum), events,
       payment: payment ? { ...payment, amount: Number(payment.amount) } : null,
       viewer: { isBuyer: Boolean(isBuyer), isAdmin, myQuoteId: mine?.id ?? null },
     }
@@ -832,8 +849,11 @@ export const b2b = {
     if (!r) throw err(404, 'Requirement not found', 'NOT_FOUND')
     if (r.buyer_vendor_id === vendorId) throw err(400, 'You cannot quote on your own requirement', 'OWN_REQUIREMENT')
     if (r.status !== 'OPEN' || new Date(r.response_deadline) <= new Date()) throw err(409, 'This requirement is no longer accepting quotes', 'CLOSED')
-    const qty = Number(input.quantity); const price = Number(input.unitPrice)
-    if (!(qty > 0) || !(price > 0)) throw err(400, 'Quantity and price must be greater than 0', 'VALIDATION_ERROR')
+    const qty = Number(input.quantity)
+    if (!Number.isInteger(qty) || qty < 1) throw err(400, 'Quantity must be greater than 0', 'VALIDATION_ERROR')
+    const devicePrices = quoteDevicePrices(input.unitNos, input.devicePrices)
+    const total = sumDevicePrices(devicePrices)
+    const price = round2(total / qty)
     if (qty > r.quantity_needed - r.quantity_awarded) throw err(400, `You can offer at most ${r.quantity_needed - r.quantity_awarded} units`, 'VALIDATION_ERROR')
     if (input.condition && !COND.includes(input.condition)) throw err(400, 'Invalid condition', 'VALIDATION_ERROR')
     if (input.listingId) {
@@ -845,19 +865,25 @@ export const b2b = {
     const client = await getClient()
     try {
       await client.query('BEGIN')
+      const lockedRequirement = (await client.query(`SELECT status, response_deadline, quantity_needed, quantity_awarded FROM b2b_requirements WHERE id=$1 FOR UPDATE`, [requirementId])).rows[0]
+      if (!lockedRequirement || lockedRequirement.status !== 'OPEN' || new Date(lockedRequirement.response_deadline) <= new Date()) throw err(409, 'This requirement is no longer accepting quotes', 'CLOSED')
+      if (qty > lockedRequirement.quantity_needed - lockedRequirement.quantity_awarded) throw err(400, 'The quantity needed has changed', 'VALIDATION_ERROR')
+      const lockedQuote = (await client.query(`SELECT quantity_awarded FROM b2b_quotes WHERE requirement_id=$1 AND seller_vendor_id=$2 FOR UPDATE`, [requirementId, vendorId])).rows[0]
+      if (lockedQuote?.quantity_awarded > 0) throw err(409, 'This quote has already been selected and cannot be changed', 'LOCKED')
+      await validateQuoteDevices(client, input.listingId, vendorId, qty, input.unitNos)
       const { rows } = await client.query(
-        `INSERT INTO b2b_quotes (requirement_id, seller_vendor_id, quantity_offered, unit_price, condition, delivery_days, note, photos, listing_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        `INSERT INTO b2b_quotes (requirement_id, seller_vendor_id, quantity_offered, unit_price, condition, delivery_days, note, photos, listing_id, unit_nos, device_prices)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
          ON CONFLICT (requirement_id, seller_vendor_id) DO UPDATE SET quantity_offered=EXCLUDED.quantity_offered, unit_price=EXCLUDED.unit_price, condition=EXCLUDED.condition,
-           delivery_days=EXCLUDED.delivery_days, note=EXCLUDED.note, photos=EXCLUDED.photos, listing_id=COALESCE(EXCLUDED.listing_id, b2b_quotes.listing_id),
-           status='SUBMITTED', buyer_viewed_at = CASE WHEN b2b_quotes.unit_price IS DISTINCT FROM EXCLUDED.unit_price OR b2b_quotes.quantity_offered IS DISTINCT FROM EXCLUDED.quantity_offered THEN NULL ELSE b2b_quotes.buyer_viewed_at END,
+           delivery_days=EXCLUDED.delivery_days, note=EXCLUDED.note, photos=EXCLUDED.photos, listing_id=COALESCE(EXCLUDED.listing_id, b2b_quotes.listing_id), unit_nos=EXCLUDED.unit_nos, device_prices=EXCLUDED.device_prices,
+           status='SUBMITTED', buyer_viewed_at = CASE WHEN b2b_quotes.unit_price IS DISTINCT FROM EXCLUDED.unit_price OR b2b_quotes.quantity_offered IS DISTINCT FROM EXCLUDED.quantity_offered OR b2b_quotes.device_prices IS DISTINCT FROM EXCLUDED.device_prices OR b2b_quotes.listing_id IS DISTINCT FROM EXCLUDED.listing_id THEN NULL ELSE b2b_quotes.buyer_viewed_at END,
            updated_at=NOW() RETURNING *`,
-        [requirementId, vendorId, qty, price, input.condition || 'NEW', input.deliveryDays ?? 3, input.note || null, JSON.stringify(input.photos || []), input.listingId || null])
+        [requirementId, vendorId, qty, price, input.condition || 'NEW', input.deliveryDays ?? 3, input.note || null, JSON.stringify(input.photos || []), input.listingId, input.unitNos, JSON.stringify(devicePrices)])
       await client.query(`UPDATE b2b_requirement_views SET dismissed_at = NULL WHERE requirement_id=$1 AND vendor_id=$2`, [requirementId, vendorId])
-      await event(client, requirementId, null, cur ? 'QUOTE_UPDATED' : 'QUOTE_SUBMITTED', { ...actor, label: v.name }, `${qty} @ ₹${price}`)
-      if (!cur && r.buyer_vendor_id) await notifyVendors(client, [r.buyer_vendor_id], 'New offer received', `${v.name} offers ${qty} × ${r.product_name} at ${inr(price)}/pc`, { requirementId, kind: 'B2B_QUOTE' })
+      await event(client, requirementId, null, cur ? 'QUOTE_UPDATED' : 'QUOTE_SUBMITTED', { ...actor, label: v.name }, `${qty} for ${inr(total)}`)
+      if (!cur && r.buyer_vendor_id) await notifyVendors(client, [r.buyer_vendor_id], 'New offer received', `${v.name} offers ${qty} × ${r.product_name} for ${inr(total)}`, { requirementId, kind: 'B2B_QUOTE' })
       await commit(client)
-      return rows[0]
+      return quoteWithTotal(rows[0])
     } catch (x) { await client.query('ROLLBACK').catch(() => {}); throw x } finally { client.release() }
   },
 
@@ -885,20 +911,35 @@ export const b2b = {
       const created = []
       for (const sel of selections) {
         const qty = Number(sel.quantity)
-        if (!(qty > 0)) throw err(400, 'Quantity must be at least 1', 'VALIDATION_ERROR')
+        if (!Number.isInteger(qty) || qty < 1) throw err(400, 'Quantity must be a whole number of at least 1', 'VALIDATION_ERROR')
         const q = (await client.query(`SELECT q.*, v.name AS seller_name FROM b2b_quotes q JOIN vendors v ON v.id=q.seller_vendor_id WHERE q.id=$1 AND q.requirement_id=$2 FOR UPDATE`, [sel.quoteId, requirementId])).rows[0]
         if (!q || ['WITHDRAWN', 'EXPIRED', 'NOT_SELECTED'].includes(q.status)) throw err(400, 'A selected quote is no longer available', 'VALIDATION_ERROR')
         if (qty > q.quantity_offered - q.quantity_awarded) throw err(400, `${q.seller_name} only has ${q.quantity_offered - q.quantity_awarded} units left on this quote`, 'VALIDATION_ERROR')
         const pct = await commissionFor(q.seller_vendor_id, client)
-        const subtotal = round2(Number(q.unit_price) * qty); const comm = round2(subtotal * pct / 100)
+        let devices = null
+        if (q.device_prices) {
+          const used = (await client.query(`SELECT ${awardedDeviceNos} AS nos FROM b2b_quotes q WHERE q.id=$1`, [q.id])).rows[0].nos
+          const usedNos = new Set(used)
+          devices = q.device_prices.filter((device) => !usedNos.has(device.unit_no)).slice(0, qty)
+        }
+        const subtotal = devices ? sumDevicePrices(devices) : round2(Number(q.unit_price) * qty)
+        const unitPrice = devices ? round2(subtotal / qty) : q.unit_price
+        const comm = round2(subtotal * pct / 100)
         const on = (await client.query(`SELECT nextval('b2b_order_seq') n`)).rows[0].n
         const o = (await client.query(
-          `INSERT INTO b2b_orders (order_number, requirement_id, quote_id, buyer_vendor_id, seller_vendor_id, quantity, unit_price, subtotal, commission_percent, commission_amount, seller_payable)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-          [`B2BO-${on}`, requirementId, q.id, r.buyer_vendor_id, q.seller_vendor_id, qty, q.unit_price, subtotal, pct, comm, round2(subtotal - comm)])).rows[0]
+          `INSERT INTO b2b_orders (order_number, requirement_id, quote_id, buyer_vendor_id, seller_vendor_id, quantity, unit_price, subtotal, commission_percent, commission_amount, seller_payable, device_prices)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+          [`B2BO-${on}`, requirementId, q.id, r.buyer_vendor_id, q.seller_vendor_id, qty, unitPrice, subtotal, pct, comm, round2(subtotal - comm), devices && JSON.stringify(devices)])).rows[0]
+        if (q.unit_nos) {
+          const selected = devices ? devices.map((device) => device.unit_no) : q.unit_nos.slice(q.quantity_awarded, q.quantity_awarded + qty)
+          await validateQuoteDevices(client, q.listing_id, q.seller_vendor_id, qty, selected)
+          const stock = await client.query(`UPDATE shop_products SET stock_quantity=stock_quantity-$2, updated_at=NOW() WHERE id=$1 AND stock_quantity >= $2 RETURNING id`, [q.listing_id, qty])
+          if (!stock.rowCount) throw err(409, 'The quoted devices are no longer available', 'DEVICES_TAKEN')
+          await client.query(`UPDATE listing_units SET status='RESERVED', reserved_at=NOW(), b2b_order_id=$3 WHERE shop_product_id=$1 AND unit_no=ANY($2)`, [q.listing_id, selected, o.id])
+        }
         const awarded = q.quantity_awarded + qty
         await client.query(`UPDATE b2b_quotes SET quantity_awarded=$2, status=$3, updated_at=NOW() WHERE id=$1`, [q.id, awarded, awarded >= q.quantity_offered ? 'SELECTED' : 'PARTIALLY_SELECTED'])
-        await event(client, requirementId, o.id, 'AWARDED', actor, `${qty} × from ${q.seller_name} @ ₹${q.unit_price}`)
+        await event(client, requirementId, o.id, 'AWARDED', actor, `${qty} × from ${q.seller_name} for ${inr(subtotal)}`)
         await notifyVendors(client, [q.seller_vendor_id], 'Offer accepted', `${qty} × ${r.product_name} — waiting for the buyer's payment`, { requirementId, orderId: o.id, kind: 'B2B_AWARDED' })
         created.push(o)
       }
@@ -1119,7 +1160,11 @@ export const b2b = {
         WHERE requirement_id=$1 AND (order_id=$2 OR (order_id IS NULL AND type IN ('POSTED','PAID'))) ORDER BY created_at`, [o.requirement_id, orderId])).rows
     const payment = o.payment_id ? (await query(`SELECT amount, method, reference, status, paid_at FROM b2b_payments WHERE id=$1`, [o.payment_id])).rows[0] : null
     const n = (x) => (x == null ? x : Number(x))
-    const devices = await orderUnits(orderId)
+    const prices = new Map(o.device_prices?.map((device) => [device.unit_no, device.unit_price]))
+    const devices = (await orderUnits(orderId)).map((device) => ({
+      ...device,
+      unit_price: prices.get(device.unit_no) ?? Number(o.unit_price),
+    }))
     return {
       devices,
       order: { ...stripInvoicePath(o), unit_price: n(o.unit_price), subtotal: n(o.subtotal), commission_percent: n(o.commission_percent), commission_amount: n(o.commission_amount), seller_payable: n(o.seller_payable), released_amount: n(o.released_amount) },

@@ -1,0 +1,1 @@
+ALTER TABLE listing_units ADD COLUMN IF NOT EXISTS qc_photos JSONB NOT NULL DEFAULT '[]'::jsonb;

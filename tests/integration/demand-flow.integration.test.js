@@ -11,7 +11,11 @@ import jwt from 'jsonwebtoken'
 const d = process.env.DEMAND_TEST_DB ? describe : describe.skip
 
 d('vendor demand flow (real database)', () => {
-  let app, q, listings
+  let app, q, listings, defaultQc
+  const deviceOffer = (listing, quantity, unitPrice) => {
+    const unitNos = Array.from({ length: quantity }, (_, i) => i + 1)
+    return { listingId: listing.id, quantity, unitNos, devicePrices: unitNos.map((unitNo) => ({ unitNo, unitPrice })) }
+  }
   const V = {}
   const rand = () => String(Math.floor(Math.random() * 1e9)).padStart(9, '0')
   const letters = () => Array.from({ length: 5 }, () => 'abcdefghij'[Math.floor(Math.random() * 10)]).join('')
@@ -39,17 +43,20 @@ d('vendor demand flow (real database)', () => {
   }
   const mkListing = async (v, over = {}) => {
     const cat = (await q(`SELECT id FROM categories LIMIT 1`)).rows[0] ?? (await q(`INSERT INTO categories (name, slug) VALUES ($1,$2) RETURNING id`, [`C${rand()}`, `c-${rand()}`])).rows[0]
+    const stock = over.stock ?? 6
     const l = await listings.create({
-      name: model, brand, categoryId: cat.id, condition: 'REFURBISHED', stock: 6, specifications: { storage: '128GB' },
+      name: model, brand, categoryId: cat.id, condition: 'REFURBISHED', stock, unitQc: Array.from({ length: stock }, () => defaultQc({ condition: 'REFURBISHED', productType: 'mobile' })), unitImeis: Array.from({ length: stock }, () => '35' + rand() + rand().slice(0, 4)), specifications: { storage: '128GB' },
       images: ['https://x.test/1.jpg', 'https://x.test/2.jpg', 'https://x.test/3.jpg'], sellB2c: false, sellB2b: true, wholesalePrice: 29500, moq: 2, ...over,
     }, { vendorId: v.id, actorId: v.userId })
     await q(`UPDATE shop_products SET approval_status='APPROVED', listing_status='ACTIVE' WHERE id=$1`, [l.id])
+    await q(`UPDATE listing_units SET qc_photos='["https://x.test/front.jpg", "https://x.test/back.jpg"]' WHERE shop_product_id=$1`, [l.id])
     return l
   }
 
   beforeAll(async () => {
     Object.assign(process.env, { JWT_ACCESS_SECRET: 'x'.repeat(64), JWT_REFRESH_SECRET: 'y'.repeat(64), NODE_ENV: 'test', CORS_ORIGINS: 'http://localhost:3000' })
     q = (await import('../../src/config/database.js')).query
+    defaultQc = (await import('../../src/modules/listing-units/units.service.js')).defaultQc
     listings = (await import('../../src/modules/listings/listings.service.js')).listingsService
     const { buildApp } = await import('../../src/app.js')
     app = await buildApp()
@@ -124,19 +131,20 @@ d('vendor demand flow (real database)', () => {
   })
 
   it('an offer goes Pending → Viewed when the buyer opens it, and counts under the right tab', async () => {
-    const bad = await call(V.sellerA, 'POST', `/requirements/${V.req.id}/quote`, { quantity: 99, unitPrice: 29500 })
+    const bad = await call(V.sellerA, 'POST', `/requirements/${V.req.id}/quote`, deviceOffer(V.listingA, 99, 29500))
     expect(bad.status).toBe(400)
-    const stranger = await call(V.sellerA, 'POST', `/requirements/${V.req.id}/quote`, { quantity: 6, unitPrice: 29500, listingId: V.listingC.id })
+    const stranger = await call(V.sellerA, 'POST', `/requirements/${V.req.id}/quote`, deviceOffer(V.listingC, 6, 29500))
     expect(stranger.status).toBe(400)
 
-    const ok = await call(V.sellerA, 'POST', `/requirements/${V.req.id}/quote`, { quantity: 6, unitPrice: 29500, condition: 'REFURBISHED', deliveryDays: 2, listingId: V.listingA.id, note: 'Box packed' })
+    const ok = await call(V.sellerA, 'POST', `/requirements/${V.req.id}/quote`, { ...deviceOffer(V.listingA, 6, 29500), condition: 'REFURBISHED', deliveryDays: 2, note: 'Box packed' })
     expect(ok.status).toBe(200)
     V.quoteA = ok.body.data
     expect((await call(V.sellerA, 'GET', '/requirements?scope=quoted&tab=pending')).body.data[0]).toMatchObject({ offer_state: 'PENDING', id: V.req.id })
     expect((await call(V.sellerA, 'GET', '/demand/summary')).body.data.offers).toMatchObject({ active: 1, pending: 1, closed: 0 })
     expect((await call(V.sellerA, 'GET', `/requirements?scope=new&search=${brand}`)).body.data).toEqual([]) // already quoted
 
-    const sellerB = await call(V.sellerB, 'POST', `/requirements/${V.req.id}/quote`, { quantity: 20, unitPrice: 29800, condition: 'REFURBISHED' })
+    V.listingB = await mkListing(V.sellerB, { stock: 20 })
+    const sellerB = await call(V.sellerB, 'POST', `/requirements/${V.req.id}/quote`, { ...deviceOffer(V.listingB, 20, 29800), condition: 'REFURBISHED' })
     expect(sellerB.status).toBe(200)
     V.quoteB = sellerB.body.data
 
@@ -145,7 +153,7 @@ d('vendor demand flow (real database)', () => {
     expect(detail.quotes[0]).toMatchObject({ seller_city: 'Delhi', quantity_offered: 6 })
     expect((await call(V.sellerA, 'GET', '/requirements?scope=quoted&tab=active')).body.data[0].offer_state).toBe('VIEWED')
     // Changing the price makes the buyer look again.
-    await call(V.sellerA, 'POST', `/requirements/${V.req.id}/quote`, { quantity: 6, unitPrice: 29400, condition: 'REFURBISHED' })
+    await call(V.sellerA, 'POST', `/requirements/${V.req.id}/quote`, { ...deviceOffer(V.listingA, 6, 29400), condition: 'REFURBISHED' })
     expect((await call(V.sellerA, 'GET', '/requirements?scope=quoted&tab=active')).body.data[0].offer_state).toBe('PENDING')
     await call(V.buyer, 'GET', `/requirements/${V.req.id}`)
   })
@@ -184,6 +192,7 @@ d('vendor demand flow (real database)', () => {
   it('fulfilment: pickup needs a slot, courier needs an AWB; order tracking reveals the other side only after payment', async () => {
     const orderA = V.orders.find((o) => o.seller_vendor_id === V.sellerA.id)
     const orderB = V.orders.find((o) => o.seller_vendor_id === V.sellerB.id)
+    await q(`UPDATE b2b_orders SET invoice_file_path='test-invoice.pdf' WHERE id=ANY($1)`, [[orderA.id, orderB.id]])
     expect((await call(V.sellerA, 'POST', `/orders/${orderA.id}/status`, { status: 'DISPATCHED', fulfilmentType: 'PICKUP' })).body.message).toMatch(/pickup date/)
     expect((await call(V.sellerB, 'POST', `/orders/${orderB.id}/status`, { status: 'DISPATCHED' })).body.message).toMatch(/Courier name/)
     expect((await call(V.sellerA, 'POST', `/orders/${orderB.id}/status`, { status: 'PACKED' })).status).toBe(404) // not their order
@@ -239,7 +248,8 @@ d('vendor demand flow (real database)', () => {
 
   it('a seller who cannot deliver cancels a paid order: buyer is refunded in full and the units are open for offers again', async () => {
     const r2 = (await post({ isUrgent: false, quantity: 10 })).body.data
-    const q1 = (await call(V.sellerA, 'POST', `/requirements/${r2.id}/quote`, { quantity: 10, unitPrice: 30000, condition: 'REFURBISHED' })).body.data
+    const replacementStock = await mkListing(V.sellerA, { stock: 10 })
+    const q1 = (await call(V.sellerA, 'POST', `/requirements/${r2.id}/quote`, { ...deviceOffer(replacementStock, 10, 30000), condition: 'REFURBISHED' })).body.data
     const [o] = (await call(V.buyer, 'POST', `/requirements/${r2.id}/award`, { selections: [{ quoteId: q1.id, quantity: 10 }] })).body.data
     await credit(V.buyer, 400000)
     const before = await balance(V.buyer)
@@ -266,7 +276,7 @@ d('vendor demand flow (real database)', () => {
     const { b2b } = await import('../../src/modules/b2b/b2b.service.js')
     const ins = await b2b.demandInsights({ days: 30 })
     expect(ins.funnel.posted).toBeGreaterThanOrEqual(3)
-    expect(ins.funnel.quoted).toBeGreaterThanOrEqual(2)
+    expect(ins.funnel.quoted).toBeGreaterThanOrEqual(1) // Cancelled sale withdrew the other quote.
     expect(ins.funnel.paid).toBeGreaterThanOrEqual(2)
     expect(ins.funnel.fill_rate).toBeGreaterThan(0)
     const top = ins.topModels.find((t) => t.model === V.req.model_key)

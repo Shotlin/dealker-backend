@@ -29,12 +29,17 @@ const requirementBody = {
   }, additionalProperties: false,
 }
 const quoteBody = {
-  type: 'object', required: ['quantity', 'unitPrice'],
+  type: 'object', required: ['quantity', 'listingId', 'unitNos', 'devicePrices'],
   properties: {
     quantity: { type: 'integer', minimum: 1 }, unitPrice: { type: 'number', minimum: 0 },
     condition: { enum: ['NEW', 'OPEN_BOX', 'REFURBISHED', 'USED_LIKE_NEW', 'USED_GOOD', 'USED_FAIR'] },
     deliveryDays: { type: 'integer', minimum: 0, maximum: 60 }, note: { type: 'string', maxLength: 1000 }, photos: { type: 'array', items: { type: 'string' }, maxItems: 6 },
     listingId: uuid,
+    unitNos: { type: 'array', minItems: 1, maxItems: 2000, uniqueItems: true, items: { type: 'integer', minimum: 1 } },
+    devicePrices: { type: 'array', minItems: 1, maxItems: 2000, items: {
+      type: 'object', required: ['unitNo', 'unitPrice'], additionalProperties: false,
+      properties: { unitNo: { type: 'integer', minimum: 1 }, unitPrice: { type: 'number', minimum: 0.01 } },
+    } },
   }, additionalProperties: false,
 }
 
@@ -154,7 +159,7 @@ export async function adminB2bRoutes(fastify) {
   }))
   fastify.post('/requirements/:id/quote', {
     preHandler: pre,
-    schema: { body: { ...quoteBody, required: ['sellerVendorId', 'quantity', 'unitPrice'], properties: { ...quoteBody.properties, sellerVendorId: uuid } } },
+    schema: { body: { ...quoteBody, required: ['sellerVendorId', 'quantity', 'listingId', 'unitNos', 'devicePrices'], properties: { ...quoteBody.properties, sellerVendorId: uuid } } },
   }, wrap(async (req) => {
     const { sellerVendorId, ...input } = req.body
     return { success: true, data: await b2b.upsertQuote(req.params.id, sellerVendorId, input, actor(req)) }

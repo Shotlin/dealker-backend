@@ -89,6 +89,7 @@ d('auction workflow B2C + B2B (real database)', () => {
     const so = await one('SELECT id, vendor_id FROM seller_orders WHERE order_id = $1', [orderId])
     expect(so.vendor_id).toBe(U.seller.id)
     await svc.sellerOrders.updateStatus(so.id, U.seller.id, 'CONFIRMED', U.seller.userId)
+    await q(`UPDATE seller_orders SET invoice_file_path='test-invoice.pdf' WHERE id=$1`, [so.id])
     await svc.sellerOrders.updateStatus(so.id, U.seller.id, 'PACKED', U.seller.userId)
     await svc.track.shipmentTracking.createManual(so.id, { provider: 'SELF', courierName: 'Own delivery' }, U.seller.userId)
     const sh = await one('SELECT id FROM shipments WHERE seller_order_id = $1', [so.id])

@@ -1,5 +1,6 @@
 import { query, getClient } from '../../config/database.js'
 import { QcError, chipsOf, defectsOf, normalizeQc, reportOf, scoreOf } from './units.qc.js'
+import { isValidImei } from '../qc/qc.engine.js'
 
 export { QcError }
 const err = (status, message, code) => Object.assign(new Error(message), { statusCode: status, code })
@@ -21,7 +22,7 @@ export async function createUnits(client, shopProductId, qcList, { imeis = [], a
 /** All devices of a listing in order, with their state. */
 export async function unitsOf(shopProductId) {
   const { rows } = await query(
-    `SELECT u.unit_no, u.imei, u.qc, u.qc_score, u.battery_health, u.defects, u.checked_at, u.auto_filled, u.status, u.b2b_order_id, u.packed_at
+    `SELECT u.unit_no, u.imei, u.qc, u.qc_photos, u.qc_score, u.battery_health, u.defects, u.checked_by, u.checked_at, u.auto_filled, u.status, u.b2b_order_id, u.packed_at
        FROM listing_units u WHERE u.shop_product_id = $1 ORDER BY u.unit_no`, [shopProductId])
   return rows.map((r) => ({ ...r, sold: r.status !== 'AVAILABLE' }))
 }
@@ -33,8 +34,14 @@ const brief = (u) => ({
 
 /** Vendor view of their own listing's devices (every state). */
 export async function vendorUnits(shopProductId) {
-  await ensureUnits(shopProductId)
-  return (await unitsOf(shopProductId)).map((u) => ({ ...brief(u), imei: u.imei }))
+  await ensureUnits(shopProductId, { includeNew: true })
+  return (await unitsOf(shopProductId)).map((u) => ({ ...brief(u), imei: u.imei, qc_photos: u.qc_photos, inspected: !u.auto_filled && !!u.checked_by }))
+}
+
+export async function setUnitPhotos(shopProductId, unitNo, photos) {
+  const { rowCount } = await query(`UPDATE listing_units SET qc_photos=$3 WHERE shop_product_id=$1 AND unit_no=$2 AND status='AVAILABLE'`, [shopProductId, unitNo, JSON.stringify(photos)])
+  if (!rowCount) throw err(404, 'Device not found', 'NOT_FOUND')
+  return { ok: true }
 }
 
 /** Replace the QC of one device (vendor edits it). */
@@ -42,10 +49,29 @@ export async function updateUnit(shopProductId, unitNo, rawQc, actorId) {
   let qc
   try { qc = normalizeQc(rawQc, unitNo) } catch (e) { if (e instanceof QcError) throw err(400, e.message, 'QC_INCOMPLETE'); throw e }
   const { rowCount } = await query(
-    `UPDATE listing_units SET qc = $3, qc_score = $4, battery_health = $5, defects = $6, checked_by = $7, checked_at = NOW(), auto_filled = FALSE WHERE shop_product_id = $1 AND unit_no = $2`,
+    `UPDATE listing_units SET qc = $3, qc_score = $4, battery_health = $5, defects = $6, checked_by = $7, checked_at = NOW(), auto_filled = FALSE WHERE shop_product_id = $1 AND unit_no = $2 AND status = 'AVAILABLE'`,
     [shopProductId, unitNo, JSON.stringify(qc), scoreOf(qc), qc.battery.health, defectsOf(qc), actorId])
   if (!rowCount) throw err(404, 'Device not found', 'NOT_FOUND')
   return { ok: true }
+}
+
+/** Record a device identifier before its individual inspection. */
+export async function setUnitImei(shopProductId, unitNo, imei) {
+  if (!isValidImei(imei)) throw err(400, 'Enter a valid 15-digit IMEI', 'INVALID_IMEI')
+  const client = await getClient()
+  try {
+    await client.query('BEGIN')
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [imei])
+    const duplicate = await client.query('SELECT 1 FROM listing_units WHERE imei=$1 AND NOT (shop_product_id=$2 AND unit_no=$3) LIMIT 1', [imei, shopProductId, unitNo])
+    if (duplicate.rowCount) throw err(409, 'This IMEI is already in inventory', 'DUPLICATE_IMEI')
+    const result = await client.query(`UPDATE listing_units SET imei=$3, auto_filled=TRUE, checked_by=NULL WHERE shop_product_id=$1 AND unit_no=$2 AND status='AVAILABLE'`, [shopProductId, unitNo, imei])
+    if (!result.rowCount) throw err(404, 'Device not found', 'NOT_FOUND')
+    await client.query('COMMIT')
+    return { ok: true }
+  } catch (e) {
+    await client.query('ROLLBACK')
+    throw e
+  } finally { client.release() }
 }
 
 async function listingOf(productId) {
@@ -142,14 +168,14 @@ export function defaultQc({ condition, batteryHealth, vendorQc, productType }) {
  * Keeps the devices of a non-new listing in step with its stock: more stock than AVAILABLE devices → add default devices
  * (flagged auto_filled); less stock (units sold through other channels) → the lowest available devices become SOLD.
  */
-export async function ensureUnits(shopProductId) {
+export async function ensureUnits(shopProductId, { includeNew = false } = {}) {
   const { rows } = await query(
     `SELECT sp.stock_quantity AS stock, p.condition, p.battery_health, sp.vendor_qc, p.specifications->>'product_type' AS product_type,
             (SELECT COALESCE(MAX(unit_no), 0) FROM listing_units u WHERE u.shop_product_id = sp.id) AS maxno,
             (SELECT COUNT(*) FROM listing_units u WHERE u.shop_product_id = sp.id AND u.status = 'AVAILABLE') AS avail
        FROM shop_products sp JOIN products p ON p.id = sp.product_id WHERE sp.id = $1 AND sp.deleted_at IS NULL`, [shopProductId])
   const r = rows[0]
-  if (!r || r.condition === 'NEW' || !r.condition) return 0
+  if (!r || (!includeNew && r.condition === 'NEW') || !r.condition) return 0
   const stock = Math.min(Number(r.stock), 2000), avail = Number(r.avail)
   if (stock < avail) {
     await query(
@@ -251,12 +277,17 @@ export async function releaseStale() {
   try {
     await client.query('BEGIN')
     const { rows } = await client.query(
-      `SELECT DISTINCT o.id, o.requirement_id FROM listing_units u JOIN b2b_orders o ON o.id = u.b2b_order_id
-        WHERE u.status = 'RESERVED' AND u.reserved_at < NOW() - INTERVAL '45 minutes' AND o.status = 'PENDING_PAYMENT'`)
+      `SELECT o.id, o.requirement_id, o.quote_id, o.quantity, q.unit_nos FROM b2b_orders o JOIN b2b_quotes q ON q.id=o.quote_id
+        WHERE o.status = 'PENDING_PAYMENT' AND EXISTS (SELECT 1 FROM listing_units u WHERE u.b2b_order_id=o.id AND u.status='RESERVED' AND u.reserved_at < NOW() - INTERVAL '45 minutes') FOR UPDATE OF o`)
     for (const o of rows) {
       await releaseForOrder(client, o.id)
       await client.query(`UPDATE b2b_orders SET status = 'CANCELLED', cancel_reason = 'Payment not completed in time', updated_at = NOW() WHERE id = $1`, [o.id])
-      await client.query(`UPDATE b2b_requirements SET status = 'CANCELLED', cancel_reason = 'Payment not completed in time', updated_at = NOW() WHERE id = $1 AND status IN ('OPEN','AWARDED')`, [o.requirement_id])
+      if (o.unit_nos) {
+        await client.query(`UPDATE b2b_quotes SET status='WITHDRAWN', quantity_awarded=GREATEST(0, quantity_awarded-$2), updated_at=NOW() WHERE id=$1`, [o.quote_id, o.quantity])
+        await client.query(`UPDATE b2b_requirements SET quantity_awarded=GREATEST(0, quantity_awarded-$2), status='OPEN', response_deadline=GREATEST(response_deadline, NOW() + interval '48 hours'), updated_at=NOW() WHERE id=$1 AND status IN ('OPEN','AWARDED','IN_FULFILMENT')`, [o.requirement_id, o.quantity])
+      } else {
+        await client.query(`UPDATE b2b_requirements SET status = 'CANCELLED', cancel_reason = 'Payment not completed in time', updated_at = NOW() WHERE id = $1 AND status IN ('OPEN','AWARDED')`, [o.requirement_id])
+      }
     }
     await client.query('COMMIT')
   } catch { await client.query('ROLLBACK').catch(() => {}) } finally { client.release() }

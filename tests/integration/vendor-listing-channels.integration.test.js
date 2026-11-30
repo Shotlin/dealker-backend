@@ -9,7 +9,8 @@ import { beforeAll, describe, expect, it } from 'vitest'
 const d = process.env.LISTING_TEST_DB ? describe : describe.skip
 
 d('vendor listings — sales channels (real database)', () => {
-  let q, listings
+  let q, listings, defaultQc
+  const unitQc = (condition, stock) => Array.from({ length: stock }, () => defaultQc({ condition, productType: 'mobile' }))
   const F = {}
   const rand = () => String(Math.floor(Math.random() * 1e9)).padStart(9, '0')
   const photos = ['https://x.test/1.jpg', 'https://x.test/2.jpg', 'https://x.test/3.jpg']
@@ -19,6 +20,7 @@ d('vendor listings — sales channels (real database)', () => {
   beforeAll(async () => {
     Object.assign(process.env, { JWT_ACCESS_SECRET: 'x'.repeat(64), JWT_REFRESH_SECRET: 'y'.repeat(64), NODE_ENV: 'test', CORS_ORIGINS: 'http://localhost:3000' })
     q = (await import('../../src/config/database.js')).query
+    defaultQc = (await import('../../src/modules/listing-units/units.service.js')).defaultQc
     listings = (await import('../../src/modules/listings/listings.service.js')).listingsService
     const one = async (sql, p) => (await q(sql, p)).rows[0]
     F.user = await one(`INSERT INTO users (phone, name, role) VALUES ($1,'Channel Vendor','ADMIN') RETURNING id`, ['8' + rand()])
@@ -64,9 +66,10 @@ d('vendor listings — sales channels (real database)', () => {
     await expect(listings.create(base({ sellB2c: true, sellB2b: true, wholesalePrice: 900, moq: 2 }), scope())).rejects.toMatchObject({ message: /Selling price is required/ })
   })
 
-  it('a used lot may hold several units only when it is not sold to customers', async () => {
-    const used = { condition: 'USED_GOOD', conditionNotes: 'Light scratches on the frame', stock: 12 }
-    await expect(listings.create(base({ ...used, price: 20000 }), scope())).rejects.toMatchObject({ message: /single-unit/ })
+  it('a used lot with per-device QC may be listed retail or wholesale', async () => {
+    const used = { condition: 'USED_GOOD', conditionNotes: 'Light scratches on the frame', stock: 12, unitQc: unitQc('USED_GOOD', 12) }
+    const retail = await listings.create(base({ ...used, price: 20000 }), scope())
+    expect(retail).toMatchObject({ stock_quantity: 12, sell_b2c: true })
     const lot = await listings.create(base({ ...used, sellB2c: false, sellB2b: true, wholesalePrice: 18000, moq: 4 }), scope())
     expect(lot.stock_quantity).toBe(12)
   })
@@ -85,7 +88,7 @@ d('vendor listings — sales channels (real database)', () => {
   it('approving a vendor listing approves the QC report it came with, and fills the customer page', async () => {
     const { getCondition } = await import('../../src/modules/product-page/product-page.service.js')
     const l = await listings.create(base({
-      condition: 'USED_GOOD', conditionNotes: 'Minor scuffs on frame', price: 17000, mrp: 24900, stock: 1,
+      condition: 'USED_GOOD', conditionNotes: 'Minor scuffs on frame', price: 17000, mrp: 24900, stock: 1, unitQc: [{ ...unitQc('USED_GOOD', 1)[0], functional: { ...unitQc('USED_GOOD', 1)[0].functional, cameras: 'FAIL' } }],
       usageDuration: '11 months', batteryHealth: 89, warrantyInfo: '3 Months', accessoriesIncluded: 'Charging case, Cable, GST invoice', hasInvoice: true,
       vendorQc: { checklist: { Charging: 'Working', 'Ear tips': 'New tips included', 'Body Condition': 'Good', Camera: 'Minor issue' }, photoAngles: [{ url: 'a', angle: 'front' }, { url: 'b', angle: 'back' }] },
     }), scope())
@@ -96,12 +99,12 @@ d('vendor listings — sales channels (real database)', () => {
     expect(ap.qc_status).toBe('QC_PASSED')
     expect(ap.qc_score).toBeGreaterThan(70)
     const c = await getCondition(l.product_id)
-    expect(c.qc.checks.map((x) => x.label)).toEqual(expect.arrayContaining(['Charging', 'Camera', 'Photos', 'Battery']))
-    expect(c.qc.checks.find((x) => x.label === 'Camera').ok).toBe(false) // imperfect answers stay honest
+    expect(c.qc.checks.map((x) => x.label)).toEqual(expect.arrayContaining(['Charging Port', 'Cameras', 'Battery']))
+    expect(c.qc.checks.find((x) => x.label === 'Cameras').ok).toBe(false) // imperfect answers stay honest
     expect(c.accessories).toEqual(['Charging case', 'Cable', 'GST invoice'])
     expect(c.usageDuration).toBe('11 months')
     const h = (await q(`SELECT highlights FROM products WHERE id = $1`, [l.product_id])).rows[0].highlights
-    expect(Object.values(h)).toEqual(expect.arrayContaining(['Dealker QC verified — every function tested', 'Battery health 89%']))
+    expect(Object.values(h)).toEqual(expect.arrayContaining(['Dealkr QC verified — every function tested', 'Battery health 89%']))
   })
 
   it('a listing without a seller self-check gets no invented QC report on approval', async () => {
@@ -112,7 +115,7 @@ d('vendor listings — sales channels (real database)', () => {
 
   it('a refurbished listing shows as its own grade', async () => {
     const { getCondition } = await import('../../src/modules/product-page/product-page.service.js')
-    const l = await listings.create(base({ condition: 'REFURBISHED', price: 41999, mrp: 79900, stock: 1 }), scope())
+    const l = await listings.create(base({ condition: 'REFURBISHED', price: 41999, mrp: 79900, stock: 1, unitQc: unitQc('REFURBISHED', 1) }), scope())
     expect((await getCondition(l.product_id)).grades).toEqual([{ key: 'REFURBISHED', label: 'Refurbished' }])
   })
 })

@@ -82,6 +82,14 @@ export async function vendorListingRoutes(fastify) {
     await svc.detail(req.params.id, scope(req))
     return { success: true, data: await units.updateUnit(req.params.id, Number(req.params.unitNo), req.body.qc, scope(req).actorId) }
   }))
+  fastify.put('/:id/units/:unitNo/imei', { preHandler: pre, schema: { params: { type: 'object', required: ['id', 'unitNo'], properties: { id: { type: 'string', format: 'uuid' }, unitNo: { type: 'integer', minimum: 1 } } }, body: { type: 'object', required: ['imei'], additionalProperties: false, properties: { imei: { type: 'string', pattern: '^[0-9]{15}$' } } } } }, wrap(async (req) => {
+    await svc.detail(req.params.id, scope(req))
+    return { success: true, data: await units.setUnitImei(req.params.id, Number(req.params.unitNo), req.body.imei) }
+  }))
+  fastify.put('/:id/units/:unitNo/photos', { preHandler: pre, schema: { params: { type: 'object', required: ['id', 'unitNo'], properties: { id: { type: 'string', format: 'uuid' }, unitNo: { type: 'integer', minimum: 1 } } }, body: { type: 'object', required: ['photos'], additionalProperties: false, properties: { photos: { type: 'array', minItems: 2, maxItems: 8, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 2048, pattern: '^https?://' } } } } } }, wrap(async (req) => {
+    await svc.detail(req.params.id, scope(req))
+    return { success: true, data: await units.setUnitPhotos(req.params.id, Number(req.params.unitNo), req.body.photos) }
+  }))
   fastify.patch('/:id/status', { preHandler: pre, schema: { body: { type: 'object', required: ['listingStatus'], properties: { listingStatus: { enum: ['ACTIVE', 'PAUSED'] } } } } },
     wrap(async (req) => ({ success: true, data: await svc.setStatus(req.params.id, req.body.listingStatus, scope(req)) })))
   fastify.delete('/:id', { preHandler: pre }, wrap(async (req) => { await svc.remove(req.params.id, scope(req)); return { success: true } }))
