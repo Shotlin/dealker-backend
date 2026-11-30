@@ -25,14 +25,14 @@ const MAX_STAMPS = 20000
 const lastStamped = new Map() // userId -> ms of the last last_active_at UPDATE issued by this process
 
 const SQL_WITH_SESSION = `
-  SELECT (u.id IS NOT NULL) AS found, u.is_blocked, u.session_version, u.platform_role,
+  SELECT (u.id IS NOT NULL) AS found, u.is_blocked, u.session_version, u.platform_role, u.deleted_at,
          EXISTS (SELECT 1 FROM user_device_sessions s
-                  WHERE s.id = $2 AND s.is_revoked = false AND s.expires_at > NOW()) AS session_active
+                  WHERE s.id = $2 AND s.user_id = u.id AND s.is_revoked = false AND s.expires_at > NOW()) AS session_active
     FROM (SELECT 1) AS one
     LEFT JOIN users u ON u.id = $1`
 
 const SQL_NO_SESSION = `
-  SELECT (u.id IS NOT NULL) AS found, u.is_blocked, u.session_version, u.platform_role,
+  SELECT (u.id IS NOT NULL) AS found, u.is_blocked, u.session_version, u.platform_role, u.deleted_at,
          NULL::boolean AS session_active
     FROM (SELECT 1) AS one
     LEFT JOIN users u ON u.id = $1`
@@ -72,7 +72,8 @@ export function stampLastActive(userId) {
     Promise.resolve(
       query(
         `UPDATE users SET last_active_at = NOW()
-          WHERE id = $1 AND (last_active_at IS NULL OR last_active_at < NOW() - INTERVAL '10 minutes')`,
+          WHERE id = $1 AND deleted_at IS NULL
+            AND (last_active_at IS NULL OR last_active_at < NOW() - INTERVAL '10 minutes')`,
         [userId]
       )
     ).catch((err) => {

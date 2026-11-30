@@ -1,3 +1,4 @@
+import { registerAuthenticatedDeletion } from './account-deletion.routes.js'
 import { AuthController } from './auth.controller.js'
 import { AuthService } from './auth.service.js'
 import { AuthRepository } from './auth.repository.js'
@@ -9,7 +10,6 @@ import {
   selectShopSchema,
   refreshTokenSchema,
   logoutSchema,
-  deleteAccountSchema,
   myShopsSchema,
 } from './auth.schema.js'
 
@@ -91,15 +91,5 @@ export default async function authRoutes(fastify) {
     },
   }, controller.myShops.bind(controller))
 
-  // DELETE /account — Delete user account [AUTH]
-  fastify.delete('/account', {
-    schema: deleteAccountSchema,
-    preHandler: [fastify.authenticate],
-    config: {
-      rateLimit: {
-        max: 5,
-        timeWindow: '1 hour',
-      },
-    },
-  }, controller.deleteAccount.bind(controller))
+  registerAuthenticatedDeletion(fastify)
 }

@@ -6,6 +6,7 @@ import { orderQueue } from '../../config/bullmq.js'
 import { redis } from '../../config/redis.js'
 import { env } from '../../config/env.js'
 import { logger } from '../../config/logger.js'
+import { deletionPhoneHash, normalizePhoneForOtp } from './account-deletion-phone.js'
 
 const REFRESH_TOKEN_PREFIX = 'refresh:'
 const SMS_SESSION_PREFIX = 'sms:session:'
@@ -42,12 +43,6 @@ export function refreshKeyFor(userId, role) {
   return role === 'RIDER'
     ? `${REFRESH_TOKEN_PREFIX}${userId}:RIDER`
     : `${REFRESH_TOKEN_PREFIX}${userId}`
-}
-
-function normalizePhoneForOtp(phone) {
-  const digits = `${phone || ''}`.replace(/\D/g, '')
-  if (digits.startsWith('91') && digits.length === 12) return digits.slice(2)
-  return digits
 }
 
 /**
@@ -94,9 +89,10 @@ export class AuthService {
    * Production: sends via 2Factor.in SMS
    * Development: returns OTP in response for testing
    */
-  async sendOtp(phone) {
+  async sendOtp(phone, { namespace } = {}) {
+    const otpKey = namespace ? `${namespace}:${phone}` : phone
     if (this._isDemoOtpPhone(phone)) {
-      await redis.del(`${SMS_SESSION_PREFIX}${phone}`)
+      await redis.del(`${SMS_SESSION_PREFIX}${otpKey}`)
       logger.info({ phone: phone.slice(-4) }, 'Demo OTP bypass used')
       return {
         otp: env.DEMO_OTP_CODE,
@@ -114,7 +110,7 @@ export class AuthService {
       } else {
         // Store session ID for verification
         await redis.set(
-          `${SMS_SESSION_PREFIX}${phone}`,
+          `${SMS_SESSION_PREFIX}${otpKey}`,
           smsResult.sessionId,
           'EX',
           env.OTP_EXPIRY_SECONDS
@@ -130,7 +126,7 @@ export class AuthService {
 
       if (smsResult.success) {
         await redis.set(
-          `${SMS_SESSION_PREFIX}${phone}`,
+          `${SMS_SESSION_PREFIX}${otpKey}`,
           smsResult.sessionId,
           'EX',
           env.OTP_EXPIRY_SECONDS
@@ -142,7 +138,7 @@ export class AuthService {
 
     // Fallback: generate local OTP (dev testing)
     const otp = generateOTP()
-    await storeOTP(phone, otp)
+    await storeOTP(otpKey, otp)
 
     logger.info({ phone: phone.slice(-4) }, 'OTP generated (local)')
 
@@ -185,7 +181,8 @@ export class AuthService {
    * Verify OTP and return JWT tokens
    * Tries 2Factor.in verification first, then falls back to local Redis OTP
    */
-  async verifyOtp(phone, otp, role) {
+  async verifyPhoneOtp(phone, otp, { namespace } = {}) {
+    const otpKey = namespace ? `${namespace}:${phone}` : phone
     let otpValid = false
 
     if (this._isDemoOtpPhone(phone)) {
@@ -193,18 +190,18 @@ export class AuthService {
         return { success: false, message: 'Invalid OTP' }
       }
       otpValid = true
-      await redis.del(`${SMS_SESSION_PREFIX}${phone}`)
+      await redis.del(`${SMS_SESSION_PREFIX}${otpKey}`)
       logger.info({ phone: phone.slice(-4) }, 'Demo OTP verified')
     }
 
     // Try 2Factor.in verification first
-    const sessionId = otpValid ? null : await redis.get(`${SMS_SESSION_PREFIX}${phone}`)
+    const sessionId = otpValid ? null : await redis.get(`${SMS_SESSION_PREFIX}${otpKey}`)
 
     if (sessionId) {
       const smsResult = await verifySmsOtp(sessionId, otp)
       if (smsResult.success) {
         otpValid = true
-        await redis.del(`${SMS_SESSION_PREFIX}${phone}`)
+        await redis.del(`${SMS_SESSION_PREFIX}${otpKey}`)
       } else {
         return { success: false, message: smsResult.message || 'Invalid OTP' }
       }
@@ -212,11 +209,18 @@ export class AuthService {
 
     // Fallback: local Redis OTP verification
     if (!otpValid) {
-      const result = await verifyOTP(phone, otp)
+      const result = await verifyOTP(otpKey, otp)
       if (!result.valid) {
         return { success: false, message: result.message }
       }
     }
+
+    return { success: true }
+  }
+
+  async verifyOtp(phone, otp, role) {
+    const verification = await this.verifyPhoneOtp(phone, otp)
+    if (!verification.success) return verification
 
     // Normalize role: RIDER, DELIVERY → 'RIDER' (canonical value)
     const requestedRole = (role === 'RIDER' || role === 'DELIVERY') ? 'RIDER' : null
@@ -230,6 +234,10 @@ export class AuthService {
     let isNewUser = false
 
     if (!user) {
+      const hash = deletionPhoneHash(phone)
+      if (hash && await this.repo.hasBlockedDeletedPhone(hash)) {
+        return { success: false, message: 'Your account has been blocked. Contact support.' }
+      }
       // Base identity is always CUSTOMER; the rider app acts as RIDER by app
       // (resolveActingRole), it does not store a different role.
       user = await this.repo.createUser(phone, 'CUSTOMER')
@@ -252,7 +260,7 @@ export class AuthService {
     user.role = resolveActingRole(user.role, requestedRole)
 
     // Check if user is blocked
-    if (!user.is_active) {
+    if (!user.is_active || user.is_blocked) {
       return { success: false, message: 'Your account has been blocked. Contact support.' }
     }
 
@@ -532,15 +540,6 @@ export class AuthService {
     // Only this app's session ends; the same account's other apps stay signed in.
     await redis.del(refreshKeyFor(userId, role))
     logger.info({ userId }, 'User logged out')
-  }
-
-  /**
-   * Delete user account (GDPR compliance)
-   */
-  async deleteAccount(userId) {
-    await this.repo.deleteUser(userId)
-    await redis.del(refreshKeyFor(userId, 'CUSTOMER'), refreshKeyFor(userId, 'RIDER'))
-    logger.info({ userId }, 'User account deleted')
   }
 
   /**

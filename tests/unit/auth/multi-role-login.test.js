@@ -23,6 +23,7 @@ import { AuthService, resolveActingRole, refreshKeyFor } from '../../../src/modu
 const repoFor = (user) => ({
   findByPhone: vi.fn(async () => ({ ...user })),
   createUser: vi.fn(),
+  hasBlockedDeletedPhone: vi.fn(async () => false),
   updateRole: vi.fn(),
   ensureRiderProfile: vi.fn(),
   getRiderProfile: vi.fn(async () => ({ is_approved: true })),
@@ -73,6 +74,14 @@ describe('multi-role accounts', () => {
     await new AuthService(repo).verifyOtp('9111111111', '123456', 'RIDER')
     expect(repo.createUser).toHaveBeenCalledWith('9111111111', 'CUSTOMER')
     expect(repo.ensureRiderProfile).toHaveBeenCalled()
+  })
+
+  it('refuses to register a phone associated with a blocked tombstone', async () => {
+    const repo = repoFor(customer)
+    repo.findByPhone.mockResolvedValueOnce(null)
+    repo.hasBlockedDeletedPhone.mockResolvedValueOnce(true)
+    expect(await new AuthService(repo).verifyOtp(customer.phone, '123456')).toMatchObject({ success: false })
+    expect(repo.createUser).not.toHaveBeenCalled()
   })
 
   it('a rider refresh token refreshes as RIDER and does not touch the customer key', async () => {

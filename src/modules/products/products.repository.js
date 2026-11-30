@@ -743,7 +743,7 @@ export class ProductsRepository {
     const { rows } = await query(
       `SELECT p.id, p.name, p.slug, p.description, ${shopPrice.priceExpr} AS price, ${shopPrice.salePriceExpr} AS sale_price,
               p.cost_price, p.wholesale_price, p.category_id, ${shopPrice.stockExpr} AS stock_quantity, p.unit,
-              p.thumbnail_url, p.images, p.tags, p.is_active,
+              p.thumbnail_url, p.images, p.video_url, p.tags, p.is_active,
               p.is_featured, p.total_sold,
               p.sku, p.barcode, p.low_stock_threshold, p.max_order_qty,
               p.ingredients, p.allergen_info, p.shelf_life, p.storage_instructions,
@@ -793,7 +793,7 @@ export class ProductsRepository {
     const { rows } = await query(
       `SELECT p.id, p.name, p.slug, p.description, ${shopPrice.priceExpr} AS price, ${shopPrice.salePriceExpr} AS sale_price,
               p.cost_price, p.wholesale_price, p.category_id, ${shopPrice.stockExpr} AS stock_quantity, p.unit,
-              p.thumbnail_url, p.images, p.tags, p.is_active,
+              p.thumbnail_url, p.images, p.video_url, p.tags, p.is_active,
               p.is_featured, p.total_sold,
               p.sku, p.barcode, p.low_stock_threshold, p.max_order_qty,
               p.ingredients, p.allergen_info, p.shelf_life, p.storage_instructions,

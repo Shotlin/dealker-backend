@@ -12,8 +12,8 @@ export class AuthRepository {
    */
   async findByPhone(phone) {
     const { rows } = await query(
-      `SELECT id, phone, email, name, role, avatar_url, is_active, created_at
-       FROM users WHERE phone = $1`,
+      `SELECT id, phone, email, name, role, avatar_url, is_active, is_blocked, created_at
+       FROM users WHERE phone = $1 AND deleted_at IS NULL`,
       [phone]
     )
     return rows[0] || null
@@ -116,22 +116,12 @@ export class AuthRepository {
     )
   }
 
-  /**
-   * Soft-delete user account (set is_active = false, clear PII)
-   * @param {string} userId
-   */
-  async deleteUser(userId) {
-    await query(
-      `UPDATE users
-       SET is_active = false,
-           name = NULL,
-           email = NULL,
-           avatar_url = NULL,
-           fcm_token = NULL,
-           updated_at = NOW()
-       WHERE id = $1`,
-      [userId]
+  async hasBlockedDeletedPhone(phoneHash) {
+    const { rowCount } = await query(
+      'SELECT 1 FROM users WHERE phone_hash = $1 AND deleted_at IS NOT NULL AND is_blocked LIMIT 1',
+      [phoneHash]
     )
+    return rowCount > 0
   }
 
   /**

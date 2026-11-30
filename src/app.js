@@ -98,6 +98,9 @@ export const buildApp = async () => {
   await app.register(import("./modules/auth/auth.routes.js"), {
     prefix: "/api/v1/auth",
   });
+  await app.register(import("./modules/auth/account-deletion.routes.js"), {
+    prefix: "/api/v1/public/account-deletion",
+  });
 
   // Users — fully implemented
   await app.register(import("./modules/users/users.routes.js"), {

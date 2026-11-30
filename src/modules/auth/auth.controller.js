@@ -158,17 +158,6 @@ export class AuthController {
   }
 
   /**
-   * DELETE /account
-   */
-  async deleteAccount(request, reply) {
-    await this.service.deleteAccount(request.user.id)
-
-    reply.clearCookie('refreshToken', { path: '/api/v1/auth' })
-
-    return reply.code(200).send(success(null, 'Account deleted successfully'))
-  }
-
-  /**
    * GET /my-shops — paginated active staff assignments for the requester.
    * Requirements: R19.5
    * Design: §5.4

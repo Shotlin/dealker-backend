@@ -140,21 +140,6 @@ export const logoutSchema = {
   },
 }
 
-export const deleteAccountSchema = {
-  tags: ['Auth'],
-  summary: 'Delete user account (GDPR)',
-  security: [{ bearerAuth: [] }],
-  response: {
-    200: {
-      type: 'object',
-      properties: {
-        success: { type: 'boolean' },
-        message: { type: 'string' },
-      },
-    },
-  },
-}
-
 // GET /my-shops — paginated active staff assignments for the requester
 // Requirements: R19.5
 // Design: §5.4

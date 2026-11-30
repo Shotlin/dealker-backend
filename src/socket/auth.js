@@ -52,7 +52,7 @@ export async function socketAuthMiddleware(socket, next) {
 
     // 1. Single DB query checking blocked account & session_version
     const { rows } = await query(
-      'SELECT is_blocked, session_version, platform_role FROM users WHERE id = $1 LIMIT 1',
+      'SELECT is_blocked, session_version, platform_role, deleted_at FROM users WHERE id = $1 LIMIT 1',
       [userId]
     )
 
@@ -61,6 +61,8 @@ export async function socketAuthMiddleware(socket, next) {
     }
 
     const userRow = rows[0]
+
+    if (userRow.deleted_at) return next(new Error('SESSION_INVALID'))
 
     // Blocked Account Check
     if (userRow.is_blocked) {

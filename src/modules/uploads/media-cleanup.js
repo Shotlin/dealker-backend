@@ -15,6 +15,7 @@ import { logger } from '../../config/logger.js'
 import { getClient, query } from '../../config/database.js'
 import { cloudinary, extractCloudinaryAssetInfo } from '../../config/cloudinary.js'
 import { UPLOAD_DIR, PUBLIC_BASE } from './local-uploads.routes.js'
+import { evidencePath } from '../sell-requests/evidence-storage.js'
 
 const EVERY_MS = 60_000
 const BATCH = 50
@@ -93,6 +94,22 @@ async function removeOne(url) {
   return 'not-found'
 }
 
+async function removePrivateEvidence(key, source) {
+  if (!['sell_request_media.storage_key', 'repair_media.storage_key'].includes(source)) {
+    throw new Error('Unsupported private media source')
+  }
+  const { rowCount } = await query(`
+    SELECT 1 FROM sell_request_media WHERE storage_key = $1
+    UNION ALL
+    SELECT 1 FROM repair_media WHERE storage_key = $1 LIMIT 1
+  `, [key])
+  if (rowCount) return 'in-use'
+  await fs.promises.unlink(evidencePath(key)).catch(error => {
+    if (error.code !== 'ENOENT') throw error
+  })
+  return 'deleted'
+}
+
 export async function sweepMediaQueue() {
   if (running) return 0
   running = true
@@ -101,19 +118,21 @@ export async function sweepMediaQueue() {
   try {
     await client.query('BEGIN')
     const { rows } = await client.query(
-      `SELECT id, url, attempts FROM media_deletion_queue
+      `SELECT id, url, source, private_storage, attempts FROM media_deletion_queue
         WHERE run_after <= NOW() ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED`,
       [BATCH]
     )
     for (const row of rows) {
       try {
-        const outcome = await removeOne(row.url)
-        if (outcome === 'deleted') logger.info({ action: 'media_cleanup', url: row.url }, 'Deleted replaced media')
+        const outcome = row.private_storage
+          ? await removePrivateEvidence(row.url, row.source)
+          : await removeOne(row.url)
+        if (outcome === 'deleted') logger.info({ action: 'media_cleanup', source: row.source }, 'Deleted replaced media')
         await client.query('DELETE FROM media_deletion_queue WHERE id = $1', [row.id])
         processed++
       } catch (err) {
         const msg = String(err?.error?.message || err?.message || err).slice(0, 300)
-        logger.warn({ url: row.url, err: msg }, 'Media cleanup failed')
+        logger.warn({ source: row.source, err: msg }, 'Media cleanup failed')
         if (row.attempts + 1 >= MAX_ATTEMPTS) {
           await client.query('DELETE FROM media_deletion_queue WHERE id = $1', [row.id])
         } else {

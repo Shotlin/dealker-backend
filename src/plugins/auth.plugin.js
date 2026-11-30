@@ -52,11 +52,20 @@ async function authPlugin(fastify) {
       const ctx = await loadAuthContext(userId, sessionId)
       const rows = ctx && ctx.found !== false ? [ctx] : [] // found === false only when the user row is missing
 
+      if (ctx?.deleted_at) {
+        if (request.routeOptions?.config?.allowDeletedAccountReplay) return
+        return reply.code(401).send({
+          success: false,
+          message: 'Session has been revoked',
+          code: ERROR_CODES.SESSION_INVALID,
+        })
+      }
+
       // Daily-active-customer stamp — fire-and-forget, at most once per 10 min per user
       stampLastActive(userId)
 
       // ── 1. Blocked-account gate ─────────────────────────────────
-      if (rows.length > 0 && rows[0].is_blocked) {
+      if (rows.length > 0 && rows[0].is_blocked && !request.routeOptions?.config?.accountDeletion) {
         return reply.code(403).send({
           success: false,
           message: 'Account is blocked. Contact support.',

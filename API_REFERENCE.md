@@ -1,4 +1,4 @@
-# 🛒 Bakaloo Grocery Backend — API Reference
+# Dealkr Backend API Reference
 
 > **Base URL:** `http://localhost:3000`  
 > **Framework:** Fastify (Node.js)  
@@ -63,7 +63,45 @@
 | `POST` | `/verify-otp` | 🔓 | Verify OTP → returns JWT access + refresh tokens | 10 / 5min |
 | `POST` | `/refresh-token` | 🔓 | Get new access token using refresh token | — |
 | `POST` | `/logout` | 🔐 | Invalidate refresh token | — |
-| `DELETE` | `/account` | 🔐 | Delete user account permanently | — |
+| `GET` | `/account/deletion-check` | 🔐 | Check account deletion eligibility | Global limit |
+| `DELETE` | `/account` | 🔐 | Delete the account and revoke sessions | 5 / hour |
+
+### Account deletion
+
+`GET /api/v1/auth/account/deletion-check` returns `200` with
+`{ "can_delete": true, "blockers": [] }` when the account can be deleted. An
+ineligible account with unresolved obligations has `can_delete: false` and
+blockers with a `type`, a `message`, and a `count` or an `amount`.
+
+| Blocker type | What to resolve |
+|---|---|
+| `ACTIVE_ORDERS` | Active and scheduled orders |
+| `OPEN_RETURNS_OR_DISPUTES` | Open returns, investigations, or disputes |
+| `WALLET_BALANCE` | Use or withdraw the balance before deletion |
+| `OPEN_AUCTION_BID_OR_WIN` | Open bids, paid entries, or unpaid wins |
+| `PENDING_PAYOUT` | Unfinished payouts or withdrawals |
+| `OPEN_SELL_OR_REPAIR` | Open sell, exchange, or repair requests |
+| `VENDOR_ACTIVE_LISTINGS_ORDERS` | Active vendor listings, orders, or auctions |
+
+`DELETE /api/v1/auth/account` accepts an optional JSON body with a `reason`
+of up to 500 characters. Success returns `200` with `deleted: true` and
+`scheduled_purge_at` (an ISO timestamp or `null` when retention periods have
+not been configured). The response also includes `success: true` and `message`
+for the current customer app. Retries for the same account return the same
+deletion result. Unresolved obligations return `409 DELETION_BLOCKED` with
+the same blocker objects as the eligibility check. Protected accounts return
+`403 ACCOUNT_DELETION_NOT_ALLOWED`.
+
+The public prefix is `/api/v1/public/account-deletion`.
+
+| Method | Endpoint | Request | Response |
+|---|---|---|---|
+| `POST` | `/request` | `{ "phone": "…" }` | Every valid request within the OTP rate limit returns the same `200` message. |
+| `POST` | `/confirm` | `{ "phone": "…", "otp": "…" }` | `200 { "deleted": true }`, `400 INVALID_OTP`, `403 ACCOUNT_DELETION_NOT_ALLOWED`, or `409 DELETION_BLOCKED` with blockers. |
+
+Both public endpoints use the same OTP rate-limit policy as sign-in. Request
+and confirm use separate limits of 5 and 10 requests per five minutes for
+normal traffic. Confirm requires a code issued for this deletion flow.
 
 ### Request/Response Examples
 
