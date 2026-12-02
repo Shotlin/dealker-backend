@@ -112,4 +112,21 @@ d('partial payment (real database)', () => {
     expect(r.status).toBe(403)
     expect(r.body.code).toBe('PARTIAL_LOCKED')
   })
+
+  it('vendor turns COD off: bill hides COD, COD and PARTIAL orders are refused, online still works', async () => {
+    await q('UPDATE shop_products SET partial_admin_locked = FALSE, partial_payment_enabled = TRUE, partial_type = $2, partial_value = 10 WHERE id = $1', [F.sp, 'PERCENT'])
+    const r = await call('PATCH', `/vendor/listings/${F.sp}`, F.tVendor, { codEligible: false })
+    expect(r.status).toBe(200)
+    await fill(1)
+    const b = (await bill()).data
+    expect(b.paymentMethods.cod.available).toBe(false)
+    expect(b.paymentMethods.cod.reason).toMatch(/seller/)
+    expect(b.partialPayment.available).toBe(false)
+    const cod = await call('POST', '/orders', F.tCustomer, { addressId: F.address, paymentMethod: 'COD', clientOrderRef: crypto.randomUUID() })
+    expect(cod.body.code).toBe('COD_NOT_OFFERED')
+    const part = await call('POST', '/orders', F.tCustomer, { addressId: F.address, paymentMethod: 'PARTIAL', clientOrderRef: crypto.randomUUID() })
+    expect(part.body.code).toBe('COD_NOT_OFFERED')
+    const online = await call('POST', '/orders', F.tCustomer, { addressId: F.address, paymentMethod: 'ONLINE', clientOrderRef: crypto.randomUUID() })
+    expect(online.status).toBeLessThan(300)
+  })
 })

@@ -20,11 +20,13 @@ export async function resolvePartial(items, payable, { db = query } = {}) {
   const rules = new Map()
   if (ids.length) {
     const { rows } = await db(
-      `SELECT id, partial_payment_enabled, partial_type, partial_value FROM shop_products WHERE id = ANY($1::uuid[])`, [ids])
-    for (const x of rows) rules.set(x.id, { enabled: x.partial_payment_enabled, type: x.partial_type, value: Number(x.partial_value) })
+      `SELECT id, cod_eligible, partial_payment_enabled, partial_type, partial_value FROM shop_products WHERE id = ANY($1::uuid[])`, [ids])
+    for (const x of rows) rules.set(x.id, { codOk: x.cod_eligible !== false, enabled: x.partial_payment_enabled, type: x.partial_type, value: Number(x.partial_value) })
   }
   let advance = 0
   let anyRule = false
+  // Products whose vendor switched Cash on Delivery off: no COD, and no partial (the balance is cash on delivery).
+  const codBlocked = [...new Set(items.filter((i) => rules.get(i.shopProductId)?.codOk === false).map((i) => i.name))]
   const lines = items.map((it) => {
     const rule = rules.get(it.shopProductId)
     const adv = lineAdvance(rule, Number(it.total), Number(it.quantity))
@@ -35,6 +37,6 @@ export async function resolvePartial(items, payable, { db = query } = {}) {
       type: adv > 0 ? rule.type : null, value: adv > 0 ? rule.value : null }
   })
   advance = r2(advance)
-  const available = anyRule && advance > 0 && advance < payable
-  return { available, payNow: available ? advance : 0, payOnDelivery: available ? r2(payable - advance) : 0, items: lines }
+  const available = anyRule && advance > 0 && advance < payable && codBlocked.length === 0
+  return { codBlocked, available, payNow: available ? advance : 0, payOnDelivery: available ? r2(payable - advance) : 0, items: lines }
 }

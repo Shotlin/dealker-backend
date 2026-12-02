@@ -254,6 +254,7 @@ export class BillSummaryService {
     }
 
     // Per-product partial payment (advance online, rest on delivery). Best-effort: never breaks the bill.
+    let codBlockedItems = []
     let partialPayment = { available: false, payNow: 0, payOnDelivery: 0, items: [] }
     try {
       const lines = shopGroups.flatMap((g) => g.items || []).map((l) => ({
@@ -261,6 +262,7 @@ export class BillSummaryService {
         total: Number(l.lineTotal ?? Number(l.effectivePrice) * Number(l.quantity)),
       }))
       partialPayment = await resolvePartial(lines, toPayFinal)
+      codBlockedItems = partialPayment.codBlocked || []
     } catch (err) {
       logger.warn({ userId, err: err.message }, 'Partial payment resolve failed')
     }
@@ -346,7 +348,7 @@ export class BillSummaryService {
       totalPayable: toPayFinal,
       // Trade-in credit deducted from totalPayable (null when none). Items say which old device on which product.
       exchange: orderExchanges.billBlock(exchangeResolved),
-      paymentMethods: this._buildPaymentMethods(paymentConfig, toPayFinal),
+      paymentMethods: this._buildPaymentMethods(paymentConfig, toPayFinal, codBlockedItems),
       partialPayment,
       cartMilestone,
       firstTimeOffer: firstTimeOfferMeta
@@ -375,13 +377,16 @@ export class BillSummaryService {
   }
 
   /** Build the cod/razorpay/wallet availability block from the resolved config + bill total. */
-  _buildPaymentMethods(config, totalPayable) {
+  _buildPaymentMethods(config, totalPayable, codBlockedItems = []) {
     const { codEnabled, codMinOrderAmount, codMaxOrderAmount, razorpayEnabled, walletEnabled } = config
 
     let codReason = null
     let codAvailable = codEnabled
     if (!codEnabled) {
       codReason = 'Cash on Delivery is currently unavailable.'
+      codAvailable = false
+    } else if (codBlockedItems.length > 0) {
+      codReason = `Cash on Delivery isn't offered by the seller for ${codBlockedItems[0]}${codBlockedItems.length > 1 ? ` and ${codBlockedItems.length - 1} more` : ''} — please pay online.`
       codAvailable = false
     } else if (totalPayable < codMinOrderAmount) {
       const shortfall = this._round(codMinOrderAmount - totalPayable)

@@ -140,6 +140,17 @@ export class OrdersService {
     // actually validated or subtracted from the total.
     let couponResult = null
     const allCartItems = groups.flatMap(([, items]) => items)
+
+    // A vendor can switch Cash on Delivery off per product: COD and partial payment (balance in cash) are refused for it.
+    if (rawPayload.paymentMethod === 'COD' || isPartial) {
+      const chk = await resolvePartial(allCartItems.map((l) => ({ shopProductId: l.shopProductId, name: l.name, total: Number(l.lineTotal), quantity: Number(l.quantity) })), Number.MAX_SAFE_INTEGER)
+      if (chk.codBlocked.length) {
+        const err = new Error(`Cash on Delivery is not available for ${chk.codBlocked[0]}`)
+        err.statusCode = 400
+        err.code = 'COD_NOT_OFFERED'
+        throw err
+      }
+    }
     const combinedSubtotal = Number(
       allCartItems.reduce((sum, item) => sum + Number(item.lineTotal), 0).toFixed(2)
     )

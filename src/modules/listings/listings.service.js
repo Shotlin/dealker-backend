@@ -285,7 +285,8 @@ export const listingsService = {
       if (input.images !== undefined) { set('images', JSON.stringify(input.images)); set('thumbnail_url', input.images[0]) }
       if (input.specifications !== undefined) set('specifications', JSON.stringify(input.specifications))
       if (input.price !== undefined) { set('sale_price', input.price); if (input.mrp === undefined && cur.mrp == null) set('price', input.price) }
-      if (input.mrp !== undefined) set('price', input.mrp)
+      // MRP cleared (null): products.price is NOT NULL, so it falls back to the selling price.
+      if (input.mrp !== undefined) set('price', input.mrp ?? input.price ?? cur.selling_price)
       if (input.stock !== undefined) set('stock_quantity', input.stock)
       if (input.videoUrl !== undefined) set('video_url', input.videoUrl || null)
       if (input.highlights !== undefined) set('highlights', JSON.stringify(cleanHighlights(input.highlights) || {}))
