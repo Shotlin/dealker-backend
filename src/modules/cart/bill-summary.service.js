@@ -8,6 +8,7 @@ import { haversineKm } from '../../utils/distance.js'
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import * as orderExchanges from '../order-exchanges/order-exchanges.service.js'
+import { resolvePartial } from '../partial-payment/partial-payment.service.js'
 
 /**
  * Bill summary service — computes the complete cart bill breakdown for
@@ -252,6 +253,18 @@ export class BillSummaryService {
       logger.warn({ userId, err: err.message, action: 'bill_summary_milestone' }, 'Cart milestone progress failed')
     }
 
+    // Per-product partial payment (advance online, rest on delivery). Best-effort: never breaks the bill.
+    let partialPayment = { available: false, payNow: 0, payOnDelivery: 0, items: [] }
+    try {
+      const lines = shopGroups.flatMap((g) => g.items || []).map((l) => ({
+        shopProductId: l.shopProductId, name: l.name, quantity: Number(l.quantity),
+        total: Number(l.lineTotal ?? Number(l.effectivePrice) * Number(l.quantity)),
+      }))
+      partialPayment = await resolvePartial(lines, toPayFinal)
+    } catch (err) {
+      logger.warn({ userId, err: err.message }, 'Partial payment resolve failed')
+    }
+
     // ── Legacy-compatible shape + new canonical fields ──────────
     return {
       // legacy keys (current Flutter)
@@ -334,6 +347,7 @@ export class BillSummaryService {
       // Trade-in credit deducted from totalPayable (null when none). Items say which old device on which product.
       exchange: orderExchanges.billBlock(exchangeResolved),
       paymentMethods: this._buildPaymentMethods(paymentConfig, toPayFinal),
+      partialPayment,
       cartMilestone,
       firstTimeOffer: firstTimeOfferMeta
         ? {

@@ -5,6 +5,7 @@
  * @module modules/orders/orders.service
  */
 
+import { resolvePartial } from '../partial-payment/partial-payment.service.js'
 import crypto from 'node:crypto'
 import { logger } from '../../config/logger.js'
 import { publishOrderStatus } from './order-events.js'
@@ -254,17 +255,18 @@ export class OrdersService {
     let advanceAmount = 0
     if (isPartial) {
       const cfg = this.paymentSettingsService?.getConfig ? await this.paymentSettingsService.getConfig() : {}
-      const minPct = Number(cfg.partialMinAdvancePercent ?? 10)
-      advanceAmount = Number(Number(rawPayload.advanceAmount || 0).toFixed(2))
-      const minAdvance = Number(((combinedPayable * minPct) / 100).toFixed(2))
-      if (!(advanceAmount > 0) || advanceAmount >= combinedPayable || advanceAmount < minAdvance) {
-        const err = new Error(
-          `Advance must be at least ${minPct}% (₹${minAdvance}) and less than the payable amount (₹${combinedPayable})`
-        )
+      // The server computes the advance from each product's own rule; the client amount is ignored.
+      const partial = await resolvePartial(
+        groupCharges.flatMap((g) => g.items).map((i) => ({ shopProductId: i.shopProductId, name: i.name, total: i.total, quantity: i.quantity })),
+        combinedPayable
+      )
+      if (!partial.available) {
+        const err = new Error('Partial payment is not available for these items')
         err.statusCode = 400
         err.code = 'PARTIAL_ADVANCE_INVALID'
         throw err
       }
+      advanceAmount = partial.payNow
       paymentPlan = 'PARTIAL'
     }
 

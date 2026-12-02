@@ -16,6 +16,7 @@ export function isLiveShipment(shipment) {
 export function assessEligibility({ order, shop, shipment }) {
   if (!order) return 'Order not found'
   if (order.payment_method === 'COD') return 'COD orders are not available on Shiprocket — only prepaid orders'
+  if (order.payment_plan === 'PARTIAL') return 'Partial-payment orders collect the balance on delivery — assign to your own rider, not Shiprocket (prepaid only)'
   if (order.payment_status !== 'PAID') return 'Payment is not completed yet — only paid (prepaid) orders can be assigned'
   if (TERMINAL_ORDER_STATUSES.includes(order.status)) return `Order is already ${order.status}`
   // A row without a Shiprocket shipment id never reached Shiprocket — it must stay retryable.

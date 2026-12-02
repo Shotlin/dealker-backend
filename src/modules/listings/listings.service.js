@@ -116,6 +116,7 @@ export const listingsService = {
     const { rows } = await query(
       `SELECT sp.id, sp.shop_id, sp.product_id, sp.approval_status, sp.listing_status, sp.rejection_reason, sp.approved_at,
               sp.price AS selling_price, sp.mrp, sp.stock_quantity, sp.handling_time_days, sp.cod_eligible,
+              sp.partial_payment_enabled, sp.partial_type, sp.partial_value, sp.partial_admin_locked,
               sp.nationwide_shipping_enabled, sp.local_delivery_enabled, sp.weight_grams, sp.seller_sku, sp.sold_count, sp.created_at,
               p.name, p.brand, p.description, p.category_id, c.name AS category_name, p.exchange_enabled, c.exchange_enabled AS category_exchange_enabled, p.images, p.thumbnail_url, p.condition, p.condition_notes,
               p.usage_duration, p.warranty_info, p.accessories_included, p.battery_health, p.serial_number, p.imei, p.has_invoice, p.hsn_code,
@@ -230,14 +231,15 @@ export const listingsService = {
       const spId = (await client.query(
         `INSERT INTO shop_products (shop_id, product_id, price, sale_price, mrp, stock_quantity, low_stock_threshold, max_order_qty, is_available, approval_status,
            approved_at, approved_by, seller_sku, min_order_qty, handling_time_days, weight_grams, cod_eligible, nationwide_shipping_enabled, local_delivery_enabled, listing_status,
-           sell_b2c, sell_b2b, wholesale_price, b2b_discount_pct, b2b_notes, vendor_qc)
-         VALUES ($1,$2,$3,$3,$4,$5,2,$6,$7,$8,$9,$10,$11,$18,$12,$13,$14,$15,$16,$17,$19,$20,$21,$22,$23,$24) RETURNING id`,
+           sell_b2c, sell_b2b, wholesale_price, b2b_discount_pct, b2b_notes, vendor_qc, partial_payment_enabled, partial_type, partial_value)
+         VALUES ($1,$2,$3,$3,$4,$5,2,$6,$7,$8,$9,$10,$11,$18,$12,$13,$14,$15,$16,$17,$19,$20,$21,$22,$23,$24,$25,$26,$27) RETURNING id`,
         [shopId, pid, price, mrp, input.stock, singleUnit ? 1 : 10, Number(input.stock) > 0, approval,
           approval === 'APPROVED' ? new Date() : null, approval === 'APPROVED' ? scope.actorId : null, input.sku || null, input.handlingTimeDays ?? 2,
           input.weightGrams ?? null, input.codEligible ?? true, input.nationwide ?? true, input.localDelivery ?? true,
           Number(input.stock) > 0 ? 'ACTIVE' : 'OUT_OF_STOCK',
           b2b ? Number(input.moq ?? 1) : 1, b2c, b2b, b2b ? Number(input.wholesalePrice) : null, b2b ? (input.b2bDiscountPct ?? null) : null,
-          b2b ? (input.b2bNotes || null) : null, input.vendorQc ? JSON.stringify(input.vendorQc) : null])).rows[0].id
+          b2b ? (input.b2bNotes || null) : null, input.vendorQc ? JSON.stringify(input.vendorQc) : null,
+          !!input.partialPaymentEnabled, input.partialType || 'PERCENT', Number(input.partialValue || 0)])).rows[0].id
       if (input.condition !== 'NEW') await createUnits(client, spId, input.unitQc, { imeis: input.unitImeis || [], actorId: scope.actorId })
       await client.query('COMMIT')
       await qc.autoIfEnabled(spId)
@@ -306,6 +308,17 @@ export const listingsService = {
       }
       if (input.handlingTimeDays !== undefined) sset('handling_time_days', input.handlingTimeDays)
       if (input.codEligible !== undefined) sset('cod_eligible', input.codEligible)
+      if (input.partialPaymentEnabled !== undefined || input.partialType !== undefined || input.partialValue !== undefined || input.partialAdminLocked !== undefined) {
+        const enabled = input.partialPaymentEnabled ?? cur.partial_payment_enabled
+        const type = input.partialType ?? cur.partial_type
+        const value = Number(input.partialValue ?? cur.partial_value)
+        if (scope.vendorId && cur.partial_admin_locked) throw err(403, 'Partial payment on this listing is set by Dealkr admin', 'PARTIAL_LOCKED')
+        if (enabled && !(value > 0)) throw err(422, 'Enter the partial payment amount or percentage', 'PARTIAL_VALUE_REQUIRED')
+        if (type === 'PERCENT' && value > 100) throw err(422, 'Percentage cannot exceed 100', 'PARTIAL_VALUE_INVALID')
+        if (enabled && type === 'FLAT' && value >= Number(input.price ?? cur.selling_price)) throw err(422, 'Flat advance must be less than the price', 'PARTIAL_VALUE_INVALID')
+        sset('partial_payment_enabled', !!enabled); sset('partial_type', type); sset('partial_value', value)
+        if (!scope.vendorId && input.partialAdminLocked !== undefined) sset('partial_admin_locked', input.partialAdminLocked)
+      }
       if (input.nationwide !== undefined) sset('nationwide_shipping_enabled', input.nationwide)
       if (input.localDelivery !== undefined) sset('local_delivery_enabled', input.localDelivery)
       if (input.weightGrams !== undefined) sset('weight_grams', input.weightGrams)

@@ -6,6 +6,7 @@ const KEYS = [
   'wallet_enabled',
   'cod_min_order_amount',
   'cod_max_amount',
+  'partial_payment_enabled',
 ]
 
 const DEFAULTS = {
@@ -14,6 +15,7 @@ const DEFAULTS = {
   walletEnabled: true,
   codMinOrderAmount: 99,
   codMaxOrderAmount: 2000,
+  partialPaymentEnabled: true,
 }
 
 /**
@@ -39,6 +41,7 @@ export class PaymentSettingsService {
       walletEnabled: this._toBoolean(raw.wallet_enabled, DEFAULTS.walletEnabled),
       codMinOrderAmount: this._toNumber(raw.cod_min_order_amount, DEFAULTS.codMinOrderAmount),
       codMaxOrderAmount: this._toNumber(raw.cod_max_amount, DEFAULTS.codMaxOrderAmount),
+      partialPaymentEnabled: this._toBoolean(raw.partial_payment_enabled, DEFAULTS.partialPaymentEnabled),
     }
   }
 

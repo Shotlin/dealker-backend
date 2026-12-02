@@ -1,0 +1,40 @@
+import { query } from '../../config/database.js'
+
+const r2 = (n) => Number(Number(n).toFixed(2))
+
+/** Advance for one cart line. PERCENT: pct of the line total. FLAT: amount per unit. Never above the line total. */
+export function lineAdvance(rule, lineTotal, quantity) {
+  if (!rule?.enabled || !(rule.value > 0)) return 0
+  const raw = rule.type === 'FLAT' ? rule.value * quantity : (lineTotal * rule.value) / 100
+  return r2(Math.min(lineTotal, raw))
+}
+
+/**
+ * Resolve partial payment for a cart. Single source of truth for the bill summary AND placeOrder,
+ * so the amount shown is always the amount charged.
+ * Lines with no rule are paid in full upfront; delivery/platform fees are collected on delivery.
+ * items: [{ shopProductId, name, total, quantity }]; payable: the bill total after discounts/wallet.
+ */
+export async function resolvePartial(items, payable, { db = query } = {}) {
+  const ids = [...new Set(items.map((i) => i.shopProductId).filter(Boolean))]
+  const rules = new Map()
+  if (ids.length) {
+    const { rows } = await db(
+      `SELECT id, partial_payment_enabled, partial_type, partial_value FROM shop_products WHERE id = ANY($1::uuid[])`, [ids])
+    for (const x of rows) rules.set(x.id, { enabled: x.partial_payment_enabled, type: x.partial_type, value: Number(x.partial_value) })
+  }
+  let advance = 0
+  let anyRule = false
+  const lines = items.map((it) => {
+    const rule = rules.get(it.shopProductId)
+    const adv = lineAdvance(rule, Number(it.total), Number(it.quantity))
+    if (adv > 0) anyRule = true
+    const payNow = adv > 0 ? adv : Number(it.total)
+    advance += payNow
+    return { shopProductId: it.shopProductId, name: it.name, total: r2(it.total), payNow: r2(payNow), payOnDelivery: r2(it.total - payNow),
+      type: adv > 0 ? rule.type : null, value: adv > 0 ? rule.value : null }
+  })
+  advance = r2(advance)
+  const available = anyRule && advance > 0 && advance < payable
+  return { available, payNow: available ? advance : 0, payOnDelivery: available ? r2(payable - advance) : 0, items: lines }
+}
