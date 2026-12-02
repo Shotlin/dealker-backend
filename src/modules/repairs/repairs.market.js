@@ -570,6 +570,38 @@ export const schedulePickup = (actor, id, { slot, note } = {}) => tx(async (clie
   await addEvent(client, id, 'PICKUP_SCHEDULED', 'Pickup scheduled', actor, { meta: { slot: d.toISOString(), note: text(note, 200) || undefined } })
 }).then(() => getManage(actor, id))
 
+/**
+ * The shop books a courier (Porter, own rider...) to collect the device. Stores who is coming, the booking / order id and an
+ * optional tracking link on a PICKUP_CREATED event — status only, never a live position. Can be corrected until pickup.
+ */
+const PICKUP_PARTNERS = { PORTER: 'Porter', SELF: 'Own rider', OTHER: 'Other courier' }
+export const createPickup = (actor, id, { partner, partnerName, bookingId, trackingUrl, riderName, riderPhone, slot, note } = {}) => tx(async (client) => {
+  const r = await stepGuard(client, actor, id)
+  if (r.fulfilment !== 'PICKUP_DELIVERY' || r.status !== 'ACCEPTED') throw new RepairError('INVALID_STATE', 'A pickup can only be created for an accepted pickup & delivery repair', 409)
+  const { rows: pk } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'PICKED_UP'`, [id])
+  if (pk[0]) throw new RepairError('INVALID_STATE', 'The device is already picked up', 409)
+  const key = String(partner || 'PORTER').toUpperCase()
+  if (!PICKUP_PARTNERS[key]) throw new RepairError('VALIDATION', 'Choose Porter, your own rider or another courier', 422)
+  const booking = text(bookingId, 80)
+  if (key !== 'SELF' && booking.length < 3) throw new RepairError('VALIDATION', `Enter the ${key === 'PORTER' ? 'Porter' : 'courier'} booking ID`, 422)
+  let url = null
+  if (trackingUrl && String(trackingUrl).trim()) {
+    try { const u = new URL(String(trackingUrl).trim()); if (!['http:', 'https:'].includes(u.protocol)) throw new Error('scheme'); url = u.toString() } catch { throw new RepairError('VALIDATION', 'Tracking link must be a web address', 422) }
+  }
+  const phone = text(riderPhone, 20).replace(/[^\d+]/g, '')
+  if (phone && !/^\+?\d{10,13}$/.test(phone)) throw new RepairError('VALIDATION', 'Enter a valid rider phone number', 422)
+  let when = null
+  if (slot) {
+    when = new Date(slot)
+    if (Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 300_000) throw new RepairError('VALIDATION', 'Pickup time must be in the future', 422)
+    await patch(client, id, { pickup_slot: when })
+  }
+  const courier = key === 'OTHER' ? (text(partnerName, 60) || PICKUP_PARTNERS.OTHER) : PICKUP_PARTNERS[key]
+  const meta = { partner: key, courier, trackingId: booking || undefined, trackingUrl: url || undefined, riderName: text(riderName, 80) || undefined, riderPhone: phone || undefined, slot: when?.toISOString(), note: text(note, 200) || undefined }
+  await addEvent(client, id, 'PICKUP_CREATED', 'Pickup created', actor, { meta })
+  await patch(client, id, {})
+}).then(() => { notifyRepair('PICKUP_CREATED', id); return getManage(actor, id) })
+
 /** The device has been collected from the customer. */
 export const markPickedUp = (actor, id, { note } = {}) => tx(async (client) => {
   const r = await stepGuard(client, actor, id)
@@ -634,7 +666,7 @@ export const rate = (actor, id, { stars, review } = {}) => tx(async (client) => 
 
 const FLOWS = {
   PICKUP_DELIVERY: [
-    ['Request Accepted', 'ACCEPTED'], ['Pickup Scheduled', 'PICKUP_SCHEDULED'], ['Device Picked Up', 'PICKED_UP'], ['At Repair Shop', 'INSPECTION'],
+    ['Request Accepted', 'ACCEPTED'], ['Pickup Scheduled', 'PICKUP_SCHEDULED'], ['Pickup Booked', 'PICKUP_CREATED'], ['Device Picked Up', 'PICKED_UP'], ['At Repair Shop', 'INSPECTION'],
     ['Repair in Progress', 'IN_REPAIR'], ['Quality Check', 'QC_PENDING'], ['Out for Delivery', 'OUT_FOR_DELIVERY'], ['Delivered', 'COMPLETED'],
   ],
   SHOP_VISIT: [
@@ -649,13 +681,16 @@ export async function tracking(actor, requestId) {
   const r = await getManage(actor, requestId)
   const { rows: ev } = await query('SELECT kind, created_at, meta FROM repair_events WHERE request_id = $1 ORDER BY id', [requestId])
   const first = new Map()
-  for (const e of ev) if (!first.has(e.kind)) first.set(e.kind, e)
+  const last = new Map()
+  for (const e of ev) { if (!first.has(e.kind)) first.set(e.kind, e); last.set(e.kind, e) }
   const defs = r.fulfilment ? FLOWS[r.fulfilment] : PRE_SELECTION
   const rework = r.status === 'IN_REPAIR' && r.reworkCount > 0
   const steps = defs.map(([label, kind]) => {
-    const e = first.get(kind)
-    const done = !!e && !(rework && kind === 'QC_PENDING')
-    return { key: kind, label, done, at: done ? e.created_at.toISOString() : null, meta: done && kind === 'OUT_FOR_DELIVERY' ? e.meta : undefined }
+    // pickup booking can be corrected, so show the latest details; skipped optional steps count as done once the device is picked up
+    const e = kind === 'PICKUP_CREATED' ? last.get(kind) : first.get(kind)
+    const skipped = !e && (kind === 'PICKUP_SCHEDULED' || kind === 'PICKUP_CREATED') && first.has('PICKED_UP')
+    const done = (!!e && !(rework && kind === 'QC_PENDING')) || skipped
+    return { key: kind, label, done, at: done && e ? e.created_at.toISOString() : null, meta: done && e && (kind === 'OUT_FOR_DELIVERY' || kind === 'PICKUP_CREATED') ? e.meta : undefined }
   })
   const current = steps.findIndex((s) => !s.done)
   steps.forEach((s, i) => { s.current = i === current })

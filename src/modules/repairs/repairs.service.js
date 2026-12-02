@@ -320,6 +320,7 @@ function serialize(r, { actor, items = [], quotes = [], payments = [], events = 
           const { stage, issue, issueStatus, itemId, part, checks, photos, title, note } = e.meta
           t.progress = { stage: stage ?? null, issue: issue ?? null, issueStatus: issueStatus ?? null, itemId: itemId ?? null, part: part ?? null, checks: checks ?? null, photos: photos ?? null, title: title ?? null, note: note ?? null }
         }
+        if (e.kind === 'PICKUP_CREATED' && e.meta) t.pickup = e.meta
         if (e.kind === 'QC_MISMATCH_RESPONSE' && e.meta) t.response = { mismatchId: Number(e.meta.mismatchId), choice: e.meta.choice }
         return t
       }),

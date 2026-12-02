@@ -22,6 +22,7 @@ const COPY = {
   ESTIMATE_SENT: (r, x) => ({ title: 'Your repair estimate is ready', body: `${r.code}: estimate ${x.total != null ? inr(x.total) : ''}. Review and approve it to start the repair.` }),
   IN_REPAIR: (r) => ({ title: 'Repair started', body: `${r.code}: work has started on your device.` }),
   REPAIRED: (r) => ({ title: 'Your device is repaired', body: `${r.code}: repair and quality check are complete.` }),
+  PICKUP_CREATED: (r) => ({ title: 'Pickup booked', body: `${r.code}: a courier is booked to collect your device. Open the app for the booking details.` }),
   READY_FOR_DELIVERY: (r) => ({ title: 'Ready for delivery', body: `${r.code}: your device is ready${r.service_mode === 'PICKUP' ? ' to be delivered' : ' for pickup'}.` }),
   COMPLETED: (r) => ({ title: 'Repair completed', body: `${r.code} is complete.${r.warranty_until ? ` Warranty valid until ${r.warranty_until.toLocaleDateString('en-IN')}.` : ''}` }),
   FAILED: (r, x) => ({ title: 'We could not repair your device', body: `${r.code}: ${x.reason || 'the device could not be repaired'}. We'll arrange its return.` }),

@@ -174,6 +174,7 @@ export async function repairsManageRoutes(fastify) {
   fastify.get('/:id/offers', { preHandler: pre(platform('repairs.view')), schema: { params: idParams } }, wrap(async (request) => ok(await market.listOffers(actorOf(request), request.params.id, request.query || {}))))
   fastify.get('/:id/tracking', { preHandler: pre(view), schema: { params: idParams } }, wrap(async (request) => ok(await market.tracking(actorOf(request), request.params.id))))
   act('schedule-pickup', doStaff, (a, id, b) => market.schedulePickup(a, id, b))
+  act('create-pickup', doStaff, (a, id, b) => market.createPickup(a, id, b))
   act('picked-up', doStaff, (a, id, b) => market.markPickedUp(a, id, b))
   act('out-for-delivery', doStaff, (a, id, b) => market.markOutForDelivery(a, id, b))
   fastify.get('/market/profile', { preHandler: pre(view) }, wrap(async (request) => ok(await market.getProfile(actorOf(request), request.query?.vendorId))))

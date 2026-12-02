@@ -96,9 +96,9 @@ export async function autoBookPickup(requestId) {
         body: {
           order_id: `${r.code}-R`, order_date: new Date().toISOString().slice(0, 10),
           pickup_customer_name: text(r.customer_name, 60) || 'Seller', pickup_address: a.line, pickup_city: a.city, pickup_state: a.state,
-          pickup_country: 'India', pickup_pincode: a.pin, pickup_email: r.customer_email || 'sell@dealker.in', pickup_phone: String(r.customer_phone || '').replace(/\D/g, '').slice(-10), pickup_isd_code: '91',
+          pickup_country: 'India', pickup_pincode: a.pin, pickup_email: r.customer_email || 'support@dealkr.in', pickup_phone: String(r.customer_phone || '').replace(/\D/g, '').slice(-10), pickup_isd_code: '91',
           shipping_customer_name: text(shop.name || r.vendor_name, 60), shipping_address: text(shop.address_line1, 220) || text(shop.name, 60), shipping_city: shop.city, shipping_country: 'India',
-          shipping_pincode: shop.pincode, shipping_state: shop.state || '', shipping_email: 'store@dealker.in', shipping_isd_code: '91', shipping_phone: String(r.vendor_phone || '').replace(/\D/g, '').slice(-10),
+          shipping_pincode: shop.pincode, shipping_state: shop.state || '', shipping_email: 'support@dealkr.in', shipping_isd_code: '91', shipping_phone: String(r.vendor_phone || '').replace(/\D/g, '').slice(-10),
           order_items: [{ name: `${r.model_name} ${r.variant}`.slice(0, 80), sku: r.code, units: 1, selling_price: Number(r.final_price), discount: 0, qc_enable: false }],
           payment_method: 'PREPAID', total_discount: '0', sub_total: Number(r.final_price), length: 20, breadth: 12, height: 8, weight: 0.5,
         },
