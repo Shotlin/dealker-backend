@@ -76,8 +76,14 @@ d('sell journey', () => {
     T.winner = best.vendorId === T.buyA.vendorId ? T.buyA : T.buyB
     return { ...l, offer: best }
   }
+  /**
+   * Requests booked before 2026-12-02 were funded in advance (money held by Dealkr). New pickups/drop-offs are direct deals with no advance,
+   * so the held-money paths are exercised by putting the request in the legacy state: SUBMITTED payment, then finance confirms.
+   */
   const fund = async (id, who = T.winner) => {
-    expect((await call('POST', `${M}/${id}/vendor-payment`, who, { method: 'UPI', reference: 'UTR123456789', idempotencyKey: key() })).status).toBe(200)
+    const { rows: [r] } = await q('SELECT final_price FROM sell_requests WHERE id = $1', [id])
+    await q(`INSERT INTO sell_payments (request_id, kind, method, amount, status, reference, idempotency_key, actor_role) VALUES ($1,'VENDOR_FUNDING','UPI',$2,'SUBMITTED','UTR123456789',$3,'VENDOR')`, [id, r.final_price, key()])
+    await q(`UPDATE sell_requests SET vendor_payment_status = 'SUBMITTED' WHERE id = $1`, [id])
     return call('POST', `${M}/${id}/vendor-payment/confirm`, T.admin)
   }
   const bookPickup = (id) => call('POST', `${S}/${id}/fulfilment`, T.cust, { fulfilment: 'PICKUP', address: 'A-101, Green Valley Apt, Sector 45, Noida', pincode: '201301', date: tomorrow(), window: '9 AM - 12 PM' })
@@ -240,18 +246,23 @@ d('sell journey', () => {
       expect((await call('POST', `${S}/${a.id}/fulfilment`, T.other, { fulfilment: 'DROP_OFF' })).status).toBe(404)
       const ok = await bookPickup(a.id)
       expect(ok.status, JSON.stringify(ok.body)).toBe(200)
-      expect(ok.data).toMatchObject({ stage: 'PICKUP_REQUESTED', nextAction: 'WAIT_FOR_BUYER_PAYMENT' })
+      expect(ok.data).toMatchObject({ stage: 'PICKUP_REQUESTED', nextAction: 'WAIT_FOR_PICKUP_SLOT' })
+      expect(ok.data.vendorPayment.status).toBe('NONE')   // no advance for a courier pickup any more
     })
 
-    it('no courier and no receipt until the buyer has paid; only the assigned buyer acts', async () => {
+    it('no advance for a pickup: the buyer asks for no payment, creates the pickup freely; only the assigned buyer acts', async () => {
       const loser = T.winner === T.buyA ? T.buyB : T.buyA
-      expect((await call('POST', `${M}/${a.id}/pickup`, T.winner, { provider: 'PORTER' })).body.code).toBe('VENDOR_NOT_FUNDED')
-      expect((await call('POST', `${M}/${a.id}/received`, T.winner)).body.code).toBe('VENDOR_NOT_FUNDED')
+      expect((await call('POST', `${M}/${a.id}/vendor-payment`, T.winner, { method: 'UPI', reference: 'UTR000111222', idempotencyKey: key() })).body.code).toBe('NO_ADVANCE_PAYMENT')
       expect((await call('POST', `${M}/${a.id}/vendor-payment`, loser, { method: 'UPI', reference: 'UTR000111222', idempotencyKey: key() })).status).toBe(404)
       expect((await call('POST', `${M}/${a.id}/vendor-payment/confirm`, T.winner, {})).status).toBe(403)   // finance only
+      expect((await call('POST', `${M}/${a.id}/pickup`, loser, { provider: 'PORTER', awb: 'PORTER12345' })).status).toBe(404)
+      expect((await call('POST', `${M}/${a.id}/pickup`, T.winner, { provider: 'PORTER' })).status).toBe(200)   // no payment needed first
     })
 
-    it('the buyer pays exactly the accepted amount (idempotent); finance confirms and the amount is held', async () => {
+    it('legacy: a request the buyer already started paying through Dealkr — exact amount, idempotent, finance confirms, amount held', async () => {
+      a = await accepted()
+      await bookPickup(a.id)
+      await q(`UPDATE sell_requests SET vendor_payment_status = 'SUBMITTED' WHERE id = $1`, [a.id])
       const k = key()
       const pay = (b) => call('POST', `${M}/${a.id}/vendor-payment`, T.winner, { method: 'UPI', reference: 'UTR123456789', idempotencyKey: k, ...b })
       expect((await pay({ amount: 1 })).body.code).toBe('AMOUNT_MISMATCH')
@@ -277,7 +288,7 @@ d('sell journey', () => {
       expect((await call('POST', `${M}/${a.id}/pickup`, T.winner, { provider: 'SHIPROCKET', trackingUrl: 'javascript:alert(1)' })).status).toBe(422)
       expect((await call('POST', `${M}/${a.id}/received`, T.winner)).data.stage).toBe('RECEIVED')   // allowed (self handover) — but we continue the courier path on a fresh request below
       const j = (await call('GET', `${S}/${a.id}/journey`, T.cust)).data
-      expect(j.steps.map((s) => s.label)).toEqual(['Offer Accepted', 'Buyer Paid', 'Pickup Scheduled', 'Device Picked Up', 'In Transit', 'Received by Buyer', 'Inspection', 'Final Price Approved', 'Payment Sent'])
+      expect(j.steps.map((s) => s.label)).toEqual(['Offer Accepted', 'Buyer Paid', 'Pickup Scheduled', 'Device Picked Up', 'In Transit', 'Received by Buyer', 'Inspection', 'Final Price Approved', 'Payment Sent'])   // the legacy (already funded) steps
       expect(j.pickup).toMatchObject({ provider: 'SHIPROCKET', courier: 'Delhivery', trackingUrl: 'https://track.example.com/x', awb })
       expect(JSON.stringify(j)).not.toMatch(/"lat"|"lng"|rider/i)
     })
@@ -324,7 +335,7 @@ d('sell journey', () => {
       j = (await call('GET', `${S}/${r.id}/journey`, T.cust)).data
       expect(j).toMatchObject({ stage: 'PAID', status: 'COMPLETED', nextAction: 'DONE' })
       expect(j.payout).toMatchObject({ status: 'PAID', amount: r.offer.amount, receiptRef: 'UTR998877665544' })
-      expect(j.steps.every((s) => s.done)).toBe(true)
+      expect(j.steps.filter((x) => !x.done).map((x) => x.label), JSON.stringify(j.vendorPayment)).toEqual([])
       // paying twice is impossible
       expect((await call('POST', `${M}/${r.id}/payout/paid`, T.admin, { reference: 'UTR998877665544' })).status).toBe(409)
       const { rows } = await q(`SELECT kind, status, amount FROM sell_payments WHERE request_id = $1 ORDER BY created_at`, [r.id])
@@ -393,7 +404,7 @@ d('sell journey', () => {
       expect((await call('POST', `${S}/${r.id}/cancel`, T.cust, { reason: 'changed my mind' })).status).toBe(200)
       const j = (await call('GET', `${S}/${r.id}/journey`, T.cust)).data
       expect(j).toMatchObject({ stage: 'CLOSED', nextAction: 'CLOSED' })
-      expect(j.vendorPayment.status).toBe('PENDING')
+      expect(j.vendorPayment.status).toBe('NONE')
     })
 
     it('a wallet payout is instant when it fits the wallet cap', async () => {
@@ -606,6 +617,34 @@ d('sell journey', () => {
       const a = await accepted()
       expect((await bookPickup(a.id)).body.code).toBe('FULFILMENT_UNAVAILABLE')
       await call('PUT', `${M}/settings`, T.admin, { ...u.data, offerWindowMinutes: 60, pickupEnabled: true })
+    })
+  })
+
+  describe('courier pickup (direct deal, no advance)', () => {
+    it('the buyer creates the pickup (Porter id + link) with no payment, receives, inspects, and pays the seller by UPI with the UTR — no selfie', async () => {
+      const a = await accepted()
+      const b = await bookPickup(a.id)
+      expect(b.data).toMatchObject({ nextAction: 'WAIT_FOR_PICKUP_SLOT' })
+      expect(b.data.vendorPayment.status).toBe('NONE')
+      expect(b.data.deal).toMatchObject({ mode: 'PICKUP', direct: true })
+      expect(b.data.steps.map((s) => s.label)).toEqual(['Offer Accepted', 'Pickup Booked', 'Device Picked Up', 'In Transit', 'Received by Buyer', 'Inspection', 'Final Price Approved', 'Paid by Buyer'])
+      // no auto-booked courier in front of the buyer's own booking
+      expect((await q('SELECT 1 FROM sell_pickups WHERE request_id = $1', [a.id])).rows).toHaveLength(0)
+      const p = await call('POST', `${M}/${a.id}/pickup`, T.winner, { provider: 'PORTER', awb: 'PORTER-7788991', trackingUrl: 'https://porter.in/track/7788991', courierName: 'Porter' })
+      expect(p.status, JSON.stringify(p.body)).toBe(200)
+      expect((await call('GET', `${S}/${a.id}/journey`, T.cust)).data.pickup).toMatchObject({ provider: 'PORTER', awb: 'PORTER-7788991', trackingUrl: 'https://porter.in/track/7788991' })
+      for (const status of ['PICKED_UP', 'IN_TRANSIT', 'RECEIVED']) expect((await call('POST', `${M}/${a.id}/pickup/status`, T.winner, { status })).status).toBe(200)
+      expect((await inspect(a.id)).status).toBe(200)
+      const j = (await call('GET', `${S}/${a.id}/journey`, T.cust)).data
+      expect(j).toMatchObject({ stage: 'PAYOUT_PENDING', nextAction: 'GET_PAID_DIRECT' })
+      expect(j.payoutOptions).toBeUndefined()
+      expect((await call('POST', `${S}/${a.id}/payout`, T.cust, { method: 'UPI', upiId: 'ab@okhdfc' })).status).toBe(409)   // no Dealkr payout
+      expect((await call('POST', `${S}/${a.id}/deal/upi`, T.cust, { upiId: 'seller.name@okaxis' })).status).toBe(200)
+      const done = (b2) => call('POST', `${M}/${a.id}/deal/complete`, T.winner, b2)
+      expect((await done({ method: 'UPI' })).body.code).toBe('REFERENCE_REQUIRED')
+      const ok = await done({ method: 'UPI', reference: 'UTR556677889900' })
+      expect(ok.status, JSON.stringify(ok.body)).toBe(200)
+      expect((await call('GET', `${S}/${a.id}/journey`, T.cust)).data).toMatchObject({ stage: 'PAID', status: 'COMPLETED', nextAction: 'DONE' })
     })
   })
 })

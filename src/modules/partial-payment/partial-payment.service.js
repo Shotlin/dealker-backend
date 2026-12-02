@@ -19,9 +19,9 @@ export async function resolvePartial(items, payable, { db = query } = {}) {
   const ids = [...new Set(items.map((i) => i.shopProductId).filter(Boolean))]
   const rules = new Map()
   if (ids.length) {
-    const { rows } = await db(
+    const res = await db(
       `SELECT id, cod_eligible, partial_payment_enabled, partial_type, partial_value FROM shop_products WHERE id = ANY($1::uuid[])`, [ids])
-    for (const x of rows) rules.set(x.id, { codOk: x.cod_eligible !== false, enabled: x.partial_payment_enabled, type: x.partial_type, value: Number(x.partial_value) })
+    for (const x of res?.rows ?? []) rules.set(x.id, { codOk: x.cod_eligible !== false, enabled: x.partial_payment_enabled, type: x.partial_type, value: Number(x.partial_value) })
   }
   let advance = 0
   let anyRule = false

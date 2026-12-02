@@ -82,7 +82,12 @@ d('sell razorpay', () => {
     expect((await call('POST', `${M}/${id}/vendor-payment`, who, { method: 'UPI', reference: 'UTR123456789', idempotencyKey: key() })).status).toBe(200)
     return call('POST', `${M}/${id}/vendor-payment/confirm`, T.admin)
   }
-  const bookPickup = (id) => call('POST', `${S}/${id}/fulfilment`, T.cust, { fulfilment: 'PICKUP', address: 'A-101, Green Valley Apt, Sector 45, Noida', pincode: '201301', date: tomorrow(), window: '9 AM - 12 PM' })
+  // New pickups need no advance (vendor_payment_status stays NONE). These tests cover the legacy awaiting-advance state, so put the request back in it.
+  const bookPickup = async (id) => {
+    const res = await call('POST', `${S}/${id}/fulfilment`, T.cust, { fulfilment: 'PICKUP', address: 'A-101, Green Valley Apt, Sector 45, Noida', pincode: '201301', date: tomorrow(), window: '9 AM - 12 PM' })
+    await q(`UPDATE sell_requests SET vendor_payment_status = 'PENDING' WHERE id = $1 AND vendor_payment_status = 'NONE'`, [id])
+    return res
+  }
   /** Drive a funded, booked request to "phone received". */
   async function received(opts) {
     const a = await accepted(opts)
@@ -256,10 +261,13 @@ d('sell razorpay', () => {
       expect((await mgmt(a.id)).vendorPayment.status).not.toBe('HELD')
     })
 
-    it('the manual UTR route still works when online payment is not used', async () => {
+    it('a new request has no advance: manual funding is refused (the buyer pays the seller directly)', async () => {
       const a = await accepted()
-      expect((await fund(a.id)).status).toBe(200)
-      expect((await mgmt(a.id)).vendorPayment.status).toBe('HELD')
+      await bookPickup(a.id)
+      await q(`UPDATE sell_requests SET vendor_payment_status = 'NONE' WHERE id = $1`, [a.id])
+      const r = await call('POST', `${M}/${a.id}/vendor-payment`, T.winner, { method: 'UPI', reference: 'UTR123456789', idempotencyKey: key() })
+      expect(r.status).toBe(409)
+      expect(r.body.code).toBe('NO_ADVANCE_PAYMENT')
     })
 
     it('shows a clear error when Razorpay is down', async () => {

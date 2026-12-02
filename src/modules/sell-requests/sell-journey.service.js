@@ -51,11 +51,11 @@ export const IN_PERSON_MODES = ['IN_STORE', 'MEET_UP']
 export const DEAL_METHODS = ['UPI', 'CASH']
 const isInPerson = (r) => IN_PERSON_MODES.includes(r.fulfilment)
 /**
- * Drop-off at the buyer's store is a direct deal: no advance to Dealkr. The buyer receives the phone, inspects it
+ * Drop-off at the buyer's store AND courier pickup are direct deals (no advance, since 2026-12-02): no advance to Dealkr. The buyer receives the phone, inspects it
  * (and may re-price), then pays the seller at the store by UPI or cash and takes a selfie. Old drop-offs whose buyer
- * already paid through Dealkr (SUBMITTED / HELD / refunds) keep the held-money flow and the platform payout.
+ * already paid through Dealkr (SUBMITTED / HELD / refunds, or paid out by Dealkr: payout_method set) keep the held-money flow and the platform payout.
  */
-export const isStoreDeal = (r) => r.fulfilment === 'DROP_OFF' && ['NONE', 'PENDING'].includes(r.vendor_payment_status)
+export const isStoreDeal = (r) => ['DROP_OFF', 'PICKUP'].includes(r.fulfilment) && ['NONE', 'PENDING'].includes(r.vendor_payment_status) && !r.payout_method
 const isDirect = (r) => isInPerson(r) || isStoreDeal(r)
 const DIRECT_NO_ADVANCE = 'No advance payment for this deal: you pay the seller directly'
 
@@ -286,11 +286,10 @@ export const bookFulfilment = (userId, id, input = {}) => tx(async (client) => {
   await client.query(
     `UPDATE sell_requests SET fulfilment = $2, pickup_address = $3, pickup_pincode = $4, pickup_lat = COALESCE($5, pickup_lat), pickup_lng = COALESCE($6, pickup_lng),
             pickup_date = $7, pickup_window = $8, pickup_note = $9, stage = 'PICKUP_REQUESTED',
-            vendor_payment_status = CASE WHEN $10 AND vendor_payment_status IN ('NONE','PENDING') THEN 'NONE'
-                                         WHEN $11 AND vendor_payment_status = 'NONE' THEN 'PENDING' ELSE vendor_payment_status END,
+            vendor_payment_status = CASE WHEN $10 AND vendor_payment_status IN ('NONE','PENDING') THEN 'NONE' ELSE vendor_payment_status END,
             updated_at = NOW() WHERE id = $1`,
-    // Only a courier pickup needs the buyer's advance (seller and buyer never meet); drop-off and face-to-face are paid directly.
-    [id, mode, address, pincode, lat, lng, date, win, text(input.note, 300) || null, inPerson || mode === 'DROP_OFF', mode === 'PICKUP' && Boolean(s.require_vendor_funding)])
+    // No advance for any mode: the buyer receives the phone, inspects it, and pays the seller directly after the seller agrees the final price.
+    [id, mode, address, pincode, lat, lng, date, win, text(input.note, 300) || null, true])
   await addEvent(client, id, 'FULFILMENT_BOOKED', { PICKUP: 'Pickup requested', DROP_OFF: 'Drop-off chosen', IN_STORE: 'Store visit chosen', MEET_UP: 'Meet in person chosen' }[mode], actor, { mode, date, window: win })
 }).then(async () => { notifySellEvent('FULFILMENT_BOOKED', id, { skipCustomer: true }); await autoBookPickup(id).catch(() => {}); return getJourney(userId, id) })
 
@@ -373,7 +372,7 @@ export const savePickup = (actor, id, input = {}) => tx(async (client) => {
   const r = await lock(client, id, actor)
   assignedVendorOnly(actor, r)
   if (r.fulfilment !== 'PICKUP' || !['PICKUP_REQUESTED', 'PICKUP_SCHEDULED'].includes(r.stage)) throw new SellError('INVALID_STATE', 'This request is not waiting for a pickup to be arranged', 409)
-  if (!(await fundedOrNotRequired(client, r))) throw new SellError('VENDOR_NOT_FUNDED', 'The buyer must pay before the pickup is arranged', 409)
+  if (!isStoreDeal(r) && !(await fundedOrNotRequired(client, r))) throw new SellError('VENDOR_NOT_FUNDED', 'The buyer must pay before the pickup is arranged', 409)
   if (!PICKUP_PROVIDERS.includes(input.provider)) throw new SellError('VALIDATION', 'Choose Shiprocket, Porter, Blue Dart or Self', 422)
   let url = null
   if (input.trackingUrl) { try { const u = new URL(input.trackingUrl); if (!['http:', 'https:'].includes(u.protocol)) throw new Error('x'); url = u.toString() } catch { throw new SellError('VALIDATION', 'Tracking link must be a web address', 422) } }
@@ -487,15 +486,17 @@ export const completeInPersonDeal = (actor, id, input = {}) => tx(async (client)
   if (!r.accepted_offer_id || !(amount > 0)) throw new SellError('INVALID_STATE', 'There is no agreed price for this request', 409)
   const uuid = (v) => (typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v) ? v : null)
   const selfieId = uuid(input.selfieMediaId), proofId = uuid(input.paymentProofMediaId)
-  if (!selfieId) throw new SellError('SELFIE_REQUIRED', 'Add a selfie of you and the seller holding the phone', 422)
+  const courier = r.fulfilment === 'PICKUP'   // the seller was never met: no handover selfie, the UPI reference is the proof
+  if (!selfieId && !courier) throw new SellError('SELFIE_REQUIRED', 'Add a selfie of you and the seller holding the phone', 422)
+  if (courier && method === 'UPI' && text(input.reference, 80).length < 6) throw new SellError('REFERENCE_REQUIRED', 'Enter the UPI reference (UTR) of the payment', 422)
   // Store deals pay from the buyer's UPI app straight from Dealkr (UTR + selfie are the proof), so the screenshot is optional there.
   if (method === 'UPI' && !proofId && !store) throw new SellError('PAYMENT_PROOF_REQUIRED', 'Add a screenshot of the UPI payment', 422)
-  const ids = method === 'UPI' && proofId ? [selfieId, proofId] : [selfieId]
+  const ids = [selfieId, ...(method === 'UPI' && proofId ? [proofId] : [])].filter(Boolean)
   if (new Set(ids).size !== ids.length) throw new SellError('VALIDATION', 'The selfie and the payment screenshot must be two different photos', 422)
   const { rows: files } = await client.query('SELECT id, media_type FROM sell_request_media WHERE id = ANY($1) AND uploaded_by = $2 AND entity_id IS NULL', [ids, actor.userId])
   if (files.length !== ids.length) throw new SellError('NOT_FOUND', 'One or more uploads were not found — please upload again', 404)
   if (files.some((f) => f.media_type !== 'IMAGE')) throw new SellError('VALIDATION', 'The selfie and the payment screenshot must be photos', 422)
-  await claimMedia(client, r, actor, [selfieId], 'HANDOVER_SELFIE')
+  if (selfieId) await claimMedia(client, r, actor, [selfieId], 'HANDOVER_SELFIE')
   if (method === 'UPI' && proofId) await claimMedia(client, r, actor, [proofId], 'PAYMENT_PROOF')
   const reference = text(input.reference, 80) || null
   await client.query(`INSERT INTO sell_payments (request_id, kind, method, amount, status, reference, idempotency_key, actor_id, actor_role)
@@ -788,6 +789,10 @@ const CUSTOMER_STEPS = {
   ],
   IN_STORE: [['Offer Accepted', 'OFFER_ACCEPTED'], ['Store Visit Planned', 'FULFILMENT_BOOKED'], ['Deal Done', 'DEAL_COMPLETED']],
   MEET_UP: [['Offer Accepted', 'OFFER_ACCEPTED'], ['Meet-up Planned', 'FULFILMENT_BOOKED'], ['Deal Done', 'DEAL_COMPLETED']],
+  PICKUP_DEAL: [
+    ['Offer Accepted', 'OFFER_ACCEPTED'], ['Pickup Booked', 'PICKUP_SCHEDULED'], ['Device Picked Up', 'PICKED_UP'], ['In Transit', 'IN_TRANSIT'],
+    ['Received by Buyer', 'RECEIVED'], ['Inspection', 'INSPECTING'], ['Final Price Approved', 'FINAL_PRICE_APPROVED'], ['Paid by Buyer', 'DEAL_COMPLETED'],
+  ],
   STORE_DEAL: [
     ['Offer Accepted', 'OFFER_ACCEPTED'], ['Drop-off Chosen', 'FULFILMENT_BOOKED'], ['Received at Store', 'RECEIVED'], ['Inspection', 'INSPECTING'],
     ['Final Price Approved', 'FINAL_PRICE_APPROVED'], ['Paid at Store', 'DEAL_COMPLETED'],
@@ -805,8 +810,8 @@ function nextAction(r, qc, pickup) {
   if (r.stage === 'LISTED') return offerOpen(r) ? 'WAIT_FOR_OFFERS' : 'REFRESH_OFFERS'
   if (r.stage === 'OFFER_ACCEPTED') return 'CHOOSE_FULFILMENT'
   if (isInPerson(r) && r.stage === 'PICKUP_REQUESTED') return r.fulfilment === 'IN_STORE' ? 'VISIT_STORE' : 'MEET_BUYER'
-  if (isStoreDeal(r) && r.stage === 'PICKUP_REQUESTED') return 'DROP_OFF_DEVICE'
-  if (isStoreDeal(r) && r.stage === 'PAYOUT_PENDING') return 'GET_PAID_AT_STORE'
+  if (isStoreDeal(r) && r.stage === 'PICKUP_REQUESTED' && r.fulfilment === 'DROP_OFF') return 'DROP_OFF_DEVICE'
+  if (isStoreDeal(r) && r.stage === 'PAYOUT_PENDING') return r.fulfilment === 'PICKUP' ? 'GET_PAID_DIRECT' : 'GET_PAID_AT_STORE'
   if (['PICKUP_REQUESTED', 'PICKUP_SCHEDULED'].includes(r.stage)) {
     if (r.vendor_payment_status === 'PENDING' || r.vendor_payment_status === 'SUBMITTED') return 'WAIT_FOR_BUYER_PAYMENT'
     return r.stage === 'PICKUP_REQUESTED' ? (r.fulfilment === 'DROP_OFF' ? 'DROP_OFF_DEVICE' : 'WAIT_FOR_PICKUP_SLOT') : 'WAIT_FOR_PICKUP'
@@ -832,7 +837,7 @@ async function build(r, { forCustomer }) {
   ])
   const first = new Map()
   for (const e of ev) if (!first.has(e.kind)) first.set(e.kind, e)
-  const defs = r.fulfilment ? CUSTOMER_STEPS[isStoreDeal(r) ? 'STORE_DEAL' : r.fulfilment] : BEFORE_CHOICE
+  const defs = r.fulfilment ? CUSTOMER_STEPS[isStoreDeal(r) ? (r.fulfilment === 'PICKUP' ? 'PICKUP_DEAL' : 'STORE_DEAL') : r.fulfilment] : BEFORE_CHOICE
   const ended = ['CANCELLED', 'REJECTED'].includes(r.status)
   const steps = defs.map(([label, kind]) => ({ key: kind, label, done: first.has(kind), at: iso(first.get(kind)?.created_at) }))
   // A step the courier never reported (picked up → received, skipping "in transit") must not stay open behind later ones.

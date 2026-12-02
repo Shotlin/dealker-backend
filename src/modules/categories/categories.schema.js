@@ -97,6 +97,7 @@ export const createCategorySchema = {
       is_active: { type: 'boolean' },
       exchange_enabled: { type: 'boolean' },
       category_type: { type: 'string', enum: ['STANDARD', 'BUNDLE'], default: 'STANDARD' },
+      bundle_rules: { anyOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }] },
     },
   },
 }
@@ -123,6 +124,7 @@ export const updateCategorySchema = {
       is_active: { type: 'boolean' },
       exchange_enabled: { type: 'boolean' },
       category_type: { type: 'string', enum: ['STANDARD', 'BUNDLE'] },
+      bundle_rules: { anyOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }] },
     },
   },
 }

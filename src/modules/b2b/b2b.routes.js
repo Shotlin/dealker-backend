@@ -134,6 +134,16 @@ export async function vendorB2bRoutes(fastify) {
     preHandler: pre,
     schema: { body: { type: 'object', required: ['reason'], properties: { reason: { type: 'string', minLength: 3, maxLength: 500 } } } },
   }, wrap(async (req) => ({ success: true, data: await b2b.cancelPaidOrder(req.params.id, req.vendorId, req.body.reason, actor(req)) })))
+  // Direct deals: the buyer checks every device, the seller answers lowered prices, the buyer pays the seller directly.
+  fastify.get('/orders/:id/devices', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2b.orderDevicesFor(req.params.id, { vendorId: req.vendorId }) })))
+  fastify.post('/orders/:id/qc', { preHandler: pre, schema: { body: { type: 'object', required: ['devices'], properties: { devices: { type: 'array', maxItems: 500, items: { type: 'object' } } } } } },
+    wrap(async (req) => { await b2b.submitQc(req.params.id, req.body, actor(req)); return { success: true, data: await b2b.orderDevicesFor(req.params.id, { vendorId: req.vendorId }) } }))
+  fastify.post('/orders/:id/qc/decision', { preHandler: pre, schema: { body: { type: 'object', required: ['decisions'], properties: { decisions: { type: 'array', maxItems: 500, items: { type: 'object' } } } } } },
+    wrap(async (req) => { await b2b.decideQc(req.params.id, req.vendorId, req.body, actor(req)); return { success: true, data: await b2b.orderDevicesFor(req.params.id, { vendorId: req.vendorId }) } }))
+  fastify.put('/orders/:id/upi', { preHandler: pre, schema: { body: { type: 'object', required: ['upiId'], properties: { upiId: { type: 'string', maxLength: 80 } } } } },
+    wrap(async (req) => { await b2b.setSellerUpi(req.params.id, req.vendorId, req.body.upiId, actor(req)); return { success: true } }))
+  fastify.post('/orders/:id/pay-direct', { preHandler: pre, schema: { body: { type: 'object', required: ['method'], properties: { method: { enum: ['UPI', 'CASH'] }, reference: { type: 'string', maxLength: 80 } } } } },
+    wrap(async (req) => { await b2b.payDirect(req.params.id, req.body, actor(req)); return { success: true } }))
   fastify.post('/orders/:id/receive', {
     preHandler: pre,
     schema: { body: { type: 'object', properties: { receivedQuantity: { type: 'integer', minimum: 0 }, ok: { type: 'boolean' }, note: { type: 'string', maxLength: 1000 } } } },

@@ -71,6 +71,8 @@ export async function autoBookPickup(requestId) {
   const { rows: [r] } = await query(
     `SELECT r.*, v.name AS vendor_name, v.phone AS vendor_phone FROM sell_requests r LEFT JOIN vendors v ON v.id = r.assigned_vendor_id WHERE r.id = $1 AND r.kind = 'SELL'`, [requestId])
   if (!r || r.fulfilment !== 'PICKUP' || r.stage !== 'PICKUP_REQUESTED' || ['CANCELLED', 'REJECTED', 'COMPLETED'].includes(r.status)) return 'SKIPPED'
+  // Direct deals (no advance): the buyer books the courier himself with "Create pickup" — never auto-book one.
+  if (['NONE', 'PENDING'].includes(r.vendor_payment_status)) return 'SKIPPED'
   const s = await getSettings()
   if (s.require_vendor_funding && r.vendor_payment_status !== 'HELD') return 'SKIPPED'
   const { rows: [have] } = await query('SELECT 1 FROM sell_pickups WHERE request_id = $1', [requestId])

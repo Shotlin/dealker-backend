@@ -52,6 +52,8 @@ suite('B2B inspected device quotations', () => {
     unitNos: entries.map(([no]) => no),
     devicePrices: entries.map(([unitNo, unitPrice]) => ({ unitNo, unitPrice })),
   })
+  // Demand awards are direct deals now; these tests cover the older escrow path, so put the order back into its unpaid-escrow state.
+  const asEscrow = (requirementId) => q(`UPDATE b2b_orders SET direct=false, status='PENDING_PAYMENT', paid_at=NULL, commission_percent=10, commission_amount=ROUND(subtotal*0.10,2), seller_payable=subtotal-ROUND(subtotal*0.10,2) WHERE requirement_id=$1 AND status='PAID'`, [requirementId])
   it('accepts one inspected phone and rejects an auto-filled phone', async () => {
     const body = { listingId: listing.id, ...priced([1, 10000]) }
     const withoutDevices = await call(seller, 'POST', `/vendor/b2b/requirements/${requirement}/quote`, { quantity: 1, unitPrice: 10000 })
@@ -102,6 +104,7 @@ suite('B2B inspected device quotations', () => {
     const quote = detail.json().data.quotes[0]
     const res = await call(buyer, 'POST', `/vendor/b2b/requirements/${requirement}/award`, { selections: [{ quoteId: quote.id, quantity: 1 }] })
     expect(res.statusCode, res.body).toBe(200)
+    await asEscrow(requirement)
     const device = (await q(`SELECT status, b2b_order_id FROM listing_units WHERE shop_product_id=$1 AND unit_no=2`, [listing.id])).rows[0]
     expect(device).toMatchObject({ status: 'RESERVED', b2b_order_id: res.json().data[0].id })
   })
@@ -126,11 +129,13 @@ suite('B2B inspected device quotations', () => {
     const selections = [{ quoteId: quote.id, quantity: 1 }]
     const first = await call(buyer, 'POST', `${path}/award`, { selections })
     expect(first.statusCode, first.body).toBe(200)
+    await asEscrow(created.json().data.id)
     expect(first.json().data[0]).toMatchObject({ subtotal: '10000.01', device_prices: [quote.device_prices[0]] })
     const detail = await call(buyer, 'GET', path)
     expect(detail.json().data.quotes[0].awarded_unit_nos).toEqual([2])
     const second = await call(buyer, 'POST', `${path}/award`, { selections })
     expect(second.statusCode, second.body).toBe(200)
+    await asEscrow(created.json().data.id)
     expect(second.json().data[0]).toMatchObject({ subtotal: '9000.02', device_prices: [quote.device_prices[1]] })
     const cancelled = await call(buyer, 'POST', `${path}/cancel`, { reason: 'Release both unpaid devices' })
     expect(cancelled.statusCode, cancelled.body).toBe(200)
@@ -167,6 +172,7 @@ suite('B2B inspected device quotations', () => {
     expect((await call(other, 'POST', `${path}/award`, { selections })).statusCode).toBe(403)
     const award = await call(buyer, 'POST', `${path}/award`, { selections })
     expect(award.statusCode, award.body).toBe(200)
+    await asEscrow(created.json().data.id)
     const [order] = award.json().data
     expect(Number(order.subtotal)).toBe(19000.03)
     expect(order.device_prices).toEqual(quote.device_prices)

@@ -19,6 +19,7 @@
 
 import { query } from '../../config/database.js'
 import { creditInfo } from '../sell-requests/exchange-programs.service.js'
+import { assertExchangeNearby, resolveCoords } from '../sell-requests/exchange-radius.js'
 import { SellError, tx, addEvent as addRequestEvent } from '../sell-requests/sell-requests.service.js'
 import { serializeMedia } from '../sell-requests/evidence.service.js'
 import { getQc } from '../sell-requests/request-qc.service.js'
@@ -41,6 +42,8 @@ const ORDER = EXCHANGE_STEPS.map((s) => s.key)
 
 /** The credit one saved exchange gives on one product. Never trusts anything the client or the request stored about price. */
 async function evaluate(request, productId, unitPrice) {
+  // Exchange on a vendor's product only holds while that vendor is within the radius of the customer (re-checked at checkout).
+  await assertExchangeNearby(productId, await resolveCoords({ user: { id: request.user_id } }))
   const info = await creditInfo(productId, request.category)
   const credit = Math.max(0, Math.floor(Math.min(num(request.quote), info.limit, unitPrice)))
   return { credit, programId: info.programId, programName: info.programName, limit: info.limit }

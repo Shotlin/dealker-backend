@@ -58,7 +58,7 @@ const forType = (r, m) => {
 }
 
 /** Store drop-off paid directly at the store (same rule as sell-journey isStoreDeal; kept here to avoid an import cycle). */
-const storeDeal = (r) => r.fulfilment === 'DROP_OFF' && ['NONE', 'PENDING'].includes(r.vendor_payment_status)
+const storeDeal = (r) => ['DROP_OFF', 'PICKUP'].includes(r.fulfilment) && ['NONE', 'PENDING'].includes(r.vendor_payment_status) && !r.payout_method
 const rupees = (n) => `₹${Number(n).toLocaleString('en-IN')}`
 const MAX_BROADCAST_VENDORS = 500
 
@@ -94,9 +94,9 @@ const COPY = {
   PRICE_REVISED: { c: (r) => ({ title: 'Price changed after inspection', body: `${r.code}: please review the new price in the app.` }) },
   FINAL_PRICE_APPROVED: {
     c: (r) => ({ title: 'Final price approved', body: storeDeal(r)
-      ? `${r.code}: the buyer will pay you ${rupees(r.payout_amount ?? r.final_price)} at the store, by UPI or cash.${r.deal_upi ? '' : ' Add your UPI ID in the app to be paid by UPI.'}`
+      ? `${r.code}: the buyer will pay you ${rupees(r.payout_amount ?? r.final_price)} ${r.fulfilment === 'PICKUP' ? 'directly by UPI' : 'at the store, by UPI or cash'}.${r.deal_upi ? '' : ' Add your UPI ID in the app to be paid by UPI.'}`
       : `${r.code}: ${rupees(r.payout_amount ?? r.final_price)} is ready. Choose how you want to be paid.` }),
-    v: (r) => (storeDeal(r) ? { to: 'ASSIGNED', title: 'Final price agreed', body: `${r.code} · pay the seller ${rupees(r.payout_amount ?? r.final_price)} by UPI or cash, then take the selfie.` } : null),
+    v: (r) => (storeDeal(r) ? { to: 'ASSIGNED', title: 'Final price agreed', body: `${r.code} · pay the seller ${rupees(r.payout_amount ?? r.final_price)} ${r.fulfilment === 'PICKUP' ? 'by UPI and enter the UPI reference in the app.' : 'by UPI or cash, then take the selfie.'}` } : null),
   },
   DEAL_UPI_ADDED: { v: (r) => ({ to: 'ASSIGNED', title: 'Seller added their UPI ID', body: `${r.code} · ${r.model_name}: pay ${rupees(r.final_price)} to ${r.deal_upi}.` }) },
   PAYOUT_PROCESSING: { c: (r) => ({ title: 'Payment is on its way', body: `${r.code}: we are sending ${rupees(r.payout_amount)} to ${r.payout_display || 'your account'}.` }) },

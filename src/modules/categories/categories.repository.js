@@ -1,5 +1,6 @@
 import { query, getClient } from '../../config/database.js'
 import { buildShopPriceJoin } from '../products/products.repository.js'
+import { normalizeRules } from '../themes/merch-rules.js'
 
 /**
  * Product count for a category, counting BOTH a product's primary
@@ -51,7 +52,7 @@ export class CategoriesRepository {
    */
   async findById(id) {
     const { rows } = await query(
-      `SELECT id, name, slug, description, image_url, parent_id, sort_order, is_active, category_type, exchange_enabled, created_at, updated_at
+      `SELECT id, name, slug, description, image_url, parent_id, sort_order, is_active, category_type, bundle_rules, exchange_enabled, created_at, updated_at
        FROM categories WHERE id = $1`,
       [id]
     )
@@ -90,7 +91,7 @@ export class CategoriesRepository {
   async findBundles(productId = null) {
     if (productId) {
       const { rows } = await query(
-        `SELECT c.id, c.name, c.slug, c.description, c.image_url, c.sort_order, c.is_active, c.category_type, c.exchange_enabled, c.created_at,
+        `SELECT c.id, c.name, c.slug, c.description, c.image_url, c.sort_order, c.is_active, c.category_type, c.bundle_rules, c.exchange_enabled, c.created_at,
                 (SELECT COUNT(*)::int FROM category_products cp2 WHERE cp2.category_id = c.id) AS product_count,
                 EXISTS (
                   SELECT 1 FROM category_products cp
@@ -104,7 +105,7 @@ export class CategoriesRepository {
       return rows
     }
     const { rows } = await query(
-      `SELECT c.id, c.name, c.slug, c.description, c.image_url, c.sort_order, c.is_active, c.category_type, c.exchange_enabled, c.created_at,
+      `SELECT c.id, c.name, c.slug, c.description, c.image_url, c.sort_order, c.is_active, c.category_type, c.bundle_rules, c.exchange_enabled, c.created_at,
               (SELECT COUNT(*)::int FROM category_products cp WHERE cp.category_id = c.id) AS product_count
        FROM categories c
        WHERE c.deleted_at IS NULL AND c.category_type = 'BUNDLE'
@@ -192,11 +193,11 @@ export class CategoriesRepository {
   /**
    * Create a new category (or bundle, when category_type='BUNDLE')
    */
-  async create({ name, slug, description, image_url, parent_id, sort_order, is_active, category_type, exchange_enabled }) {
+  async create({ name, slug, description, image_url, parent_id, sort_order, is_active, category_type, exchange_enabled, bundle_rules }) {
     const { rows } = await query(
-      `INSERT INTO categories (name, slug, description, image_url, parent_id, sort_order, is_active, category_type, exchange_enabled)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-       RETURNING id, name, slug, description, image_url, parent_id, sort_order, is_active, category_type, exchange_enabled, created_at`,
+      `INSERT INTO categories (name, slug, description, image_url, parent_id, sort_order, is_active, category_type, exchange_enabled, bundle_rules)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       RETURNING id, name, slug, description, image_url, parent_id, sort_order, is_active, category_type, bundle_rules, exchange_enabled, created_at`,
       [
         name,
         slug,
@@ -207,6 +208,7 @@ export class CategoriesRepository {
         is_active !== false,
         category_type === 'BUNDLE' ? 'BUNDLE' : 'STANDARD',
         exchange_enabled === true,
+        category_type === 'BUNDLE' && normalizeRules(bundle_rules) ? JSON.stringify(normalizeRules(bundle_rules)) : null,
       ]
     )
     return rows[0]
@@ -227,6 +229,11 @@ export class CategoriesRepository {
         params.push(data[key])
       }
     }
+    if (data.bundle_rules !== undefined) {
+      const clean = normalizeRules(data.bundle_rules)
+      fields.push(`bundle_rules = $${idx++}::jsonb`)
+      params.push(clean ? JSON.stringify(clean) : null)
+    }
 
     if (fields.length === 0) return this.findById(id)
 
@@ -235,7 +242,7 @@ export class CategoriesRepository {
 
     const { rows } = await query(
       `UPDATE categories SET ${fields.join(', ')} WHERE id = $${idx}
-       RETURNING id, name, slug, description, image_url, parent_id, sort_order, is_active, category_type, exchange_enabled, created_at, updated_at`,
+       RETURNING id, name, slug, description, image_url, parent_id, sort_order, is_active, category_type, bundle_rules, exchange_enabled, created_at, updated_at`,
       params
     )
     return rows[0]
@@ -298,6 +305,7 @@ export class CategoriesRepository {
       allocatedShopIds = null,
       categoryType = 'STANDARD',
       priceMode = 'retail',
+      bundleRules = null,
     }
   ) {
     const isBundle = categoryType === 'BUNDLE'
@@ -343,6 +351,22 @@ export class CategoriesRepository {
     // fresh the fetch was. See buildShopPriceJoin()'s own docstring.
     const shopPrice = buildShopPriceJoin(allocatedShopIds, params, paramIdx, priceMode)
     paramIdx = shopPrice.nextIdx
+
+    // Offer bundle: products matching the bundle's live rules join the hand-picked ones.
+    const rules = isBundle ? normalizeRules(bundleRules) : null
+    if (rules) {
+      const sale = shopPrice.salePriceExpr
+      const price = shopPrice.priceExpr
+      const ruleSql = []
+      if (rules.category_ids.length) { params.push(rules.category_ids); ruleSql.push(`p.category_id = ANY($${paramIdx++}::uuid[])`) }
+      if (rules.brands.length) { params.push(rules.brands.map((b) => b.toLowerCase())); ruleSql.push(`LOWER(p.brand) = ANY($${paramIdx++}::text[])`) }
+      if (rules.tags.length) { params.push(rules.tags); ruleSql.push(`p.tags && $${paramIdx++}::text[]`) }
+      if (rules.min_discount != null) {
+        params.push(rules.min_discount)
+        ruleSql.push(`(COALESCE(${sale}, 0) > 0 AND ${price} > 0 AND (1 - ${sale}::numeric / ${price}::numeric) * 100 >= $${paramIdx++})`)
+      }
+      if (ruleSql.length) conditions[1] = `(cp.category_id IS NOT NULL OR (${ruleSql.join(' AND ')}))`
+    }
 
     // Matches findMany()'s own inStock handling: the customer's shop may
     // carry a different quantity than the master catalog row, so "in stock"

@@ -16,6 +16,7 @@ import { requireVendorScope, isPlatformUser } from '../../middlewares/vendor-sco
 import fs from 'node:fs'
 import * as svc from './sell-requests.service.js'
 import * as xp from './exchange-programs.service.js'
+import { assertExchangeNearby, resolveCoords, vendorExchangeNearby, radiusKm, productIsVendorOwned } from './exchange-radius.js'
 import * as evidence from './evidence.service.js'
 import * as qc from './request-qc.service.js'
 import * as journey from './sell-journey.service.js'
@@ -75,9 +76,23 @@ function customerRoutes(scopeKind) {
     if (scopeKind === 'EXCHANGE') {
       const prodParams = { type: 'object', properties: { productId: { type: 'string', format: 'uuid' } }, required: ['productId'] }
       // Public: is exchange offered on this product, which old devices count, and what they normally fetch.
-      fastify.get('/for-product/:productId', { schema: { params: prodParams } }, wrap(async (request) => ok(await xp.forProduct(request.params.productId))))
+      const tryAuth = async (request) => { try { await (fastify.optionalAuth ? fastify.optionalAuth(request) : request.jwtVerify()) } catch { /* guest */ } }
+      const coordQuery = { type: 'object', properties: { lat: { type: 'number', minimum: -90, maximum: 90 }, lng: { type: 'number', minimum: -180, maximum: 180 } } }
+      // Public: is an exchange offer live near this customer? (hides the home "Exchange" chip; radius is sell_settings.exchange_radius_km, default 5 km)
+      fastify.get('/nearby', { preHandler: tryAuth, schema: { querystring: coordQuery } }, wrap(async (request) => {
+        const coords = await resolveCoords(request)
+        return ok({ available: await vendorExchangeNearby(coords), radiusKm: await radiusKm() })
+      }))
+      fastify.get('/for-product/:productId', { preHandler: tryAuth, schema: { params: prodParams, querystring: coordQuery } }, wrap(async (request) => {
+        const info = await xp.forProduct(request.params.productId)
+        if (!info.eligible || !(await productIsVendorOwned(request.params.productId))) return ok(info)
+        // Vendor product: the exchange offer only shows within the radius of a seller of this product.
+        try { await assertExchangeNearby(request.params.productId, await resolveCoords(request)) } catch { return ok({ eligible: false, types: [], maxValue: 0 }) }
+        return ok(info)
+      }))
       // The exchange flow's data: accepted device types (with the questions each needs) and their models.
-      fastify.get('/options/:productId', { preHandler: auth, schema: { params: prodParams } }, wrap(async (request) => {
+      fastify.get('/options/:productId', { preHandler: auth, schema: { params: prodParams, querystring: coordQuery } }, wrap(async (request) => {
+        await assertExchangeNearby(request.params.productId, await resolveCoords(request))
         const o = await xp.optionsForProduct(request.params.productId)
         return ok({ eligible: true, price: o.price, maxValue: o.maxValue, types: o.types, models: o.models.map(svc.serializeModel) })
       }))
@@ -118,6 +133,7 @@ function customerRoutes(scopeKind) {
     }
 
     fastify.post('/quote', { preHandler: auth }, wrap(async (request) => {
+      if (scopeKind === 'EXCHANGE' && request.body?.productId) await assertExchangeNearby(request.body.productId, await resolveCoords(request))
       const q = await svc.quote(request.body || {})
       // With a productId the answer is also capped to what that product accepts as credit.
       const info = scopeKind === 'EXCHANGE' && request.body?.productId ? await xp.creditInfo(request.body.productId, q.model.category) : null
@@ -127,6 +143,8 @@ function customerRoutes(scopeKind) {
     }))
 
     fastify.post('/', { preHandler: auth }, wrap(async (request, reply) => {
+      const exProductId = request.body?.exchange?.productId
+      if (scopeKind === 'EXCHANGE' && exProductId) await assertExchangeNearby(exProductId, await resolveCoords(request))
       const created = await svc.createRequest(customer(request), { ...(request.body || {}), customer: undefined })
       return reply.code(201).send(ok(created))
     }))
