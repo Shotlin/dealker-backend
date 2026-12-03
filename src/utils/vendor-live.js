@@ -61,7 +61,7 @@ export function pingRepairVendors(evt) {
   setImmediate(async () => {
     try {
       const { rows } = await query(`SELECT DISTINCT vendor_id FROM repair_vendor_services WHERE is_active`)
-      pingVendors(rows.map((r) => r.vendor_id), { kind: 'repair', ...evt })
+      pingVendors(rows.map((r) => r.vendor_id), { kind: 'repair', push: true, ...evt })
     } catch (err) {
       logger.debug({ err: err.message }, 'repair vendor ping failed (non-critical)')
     }

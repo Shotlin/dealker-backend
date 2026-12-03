@@ -87,3 +87,13 @@ export const registerTokenSchema = {
     },
   },
 }
+
+export const unregisterTokenSchema = {
+  tags: ['Notifications'],
+  summary: 'Remove FCM/device token (logout)',
+  body: {
+    type: 'object',
+    required: ['token'],
+    properties: { token: { type: 'string' } },
+  },
+}

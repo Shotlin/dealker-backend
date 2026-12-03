@@ -126,6 +126,14 @@ export class NotificationsRepository {
     )
   }
 
+  async deactivateToken(token, userId = null) {
+    await query(
+      `UPDATE fcm_tokens SET is_active = false, updated_at = NOW()
+       WHERE token = $1 AND ($2::uuid IS NULL OR user_id = $2::uuid)`,
+      [token, userId]
+    )
+  }
+
   async getFcmTokens(userId, app = 'customer') {
     const { rows } = await query(
       'SELECT token, platform FROM fcm_tokens WHERE user_id = $1 AND app = $2 AND is_active = true',

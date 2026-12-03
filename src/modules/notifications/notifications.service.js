@@ -1,5 +1,6 @@
 import { sendPush } from '../../utils/pushNotification.js'
 import { logger } from '../../config/logger.js'
+import { resolveAlertProfile } from '../../utils/alert-profiles.js'
 
 /**
  * Notifications service — business logic for notifications
@@ -61,6 +62,10 @@ export class NotificationsService {
 
   async updatePreferences(userId, preferences) {
     return await this.repository.updatePreferences(userId, preferences)
+  }
+
+  async unregisterToken(userId, token) {
+    return await this.repository.deactivateToken(token, userId)
   }
 
   async registerToken(userId, token, platform, app = 'customer') {
@@ -138,11 +143,13 @@ export class NotificationsService {
       const tokens = await this.repository.getFcmTokens(userId, app)
       if (tokens.length > 0) {
         const tokenStrings = tokens.map(t => t.token)
-        const pushOptions = { title, body, data: { ...data, type, notificationId: notification.id } }
-        if (channelId) pushOptions.channelId = channelId
-        if (sound) pushOptions.sound = sound
+        // Channel + sound follow the app and the kind of event (a new repair request or sell lead rings loudly).
+        const profile = resolveAlertProfile({ app, type, data, channelId, sound })
+        const pushOptions = { title, body, data: { ...data, type, notificationId: notification.id }, ...profile }
         for (const token of tokenStrings) {
-          await sendPush(token, pushOptions)
+          const result = await sendPush(token, pushOptions)
+          // A token Google says is gone (app uninstalled) would otherwise block the "one active token" slot forever.
+          if (result?.tokenInvalid) await this.repository.deactivateToken(token).catch(() => {})
         }
       }
     } catch (err) {

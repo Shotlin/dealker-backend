@@ -112,7 +112,7 @@ async function pushVendors(items) {
       const { rows } = await query(
         `SELECT DISTINCT user_id FROM vendor_users WHERE vendor_id = ANY($1) AND is_active = true AND deleted_at IS NULL`, [vendorIds])
       for (const { user_id } of rows) {
-        for (const t of await repo.getFcmTokens(user_id, 'vendor')) await sendPush(t.token, { title, body, data })
+        for (const t of await repo.getFcmTokens(user_id, 'vendor')) await sendPush(t.token, { title, body, data, channelId: 'vendor_general' })
       }
     }
   } catch (e) { logger.warn({ err: e }, 'B2B push failed') } // never fail the business action over a push

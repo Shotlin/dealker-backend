@@ -81,4 +81,9 @@ export class NotificationsController {
     await this.service.registerToken(request.user.id, token, platform, app || 'customer')
     return reply.code(200).send(success(null, 'Token registered successfully'))
   }
+
+  async unregisterToken(request, reply) {
+    await this.service.unregisterToken(request.user.id, request.body.token)
+    return reply.code(200).send(success(null, 'Token removed'))
+  }
 }

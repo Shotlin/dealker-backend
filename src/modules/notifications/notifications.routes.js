@@ -10,6 +10,7 @@ import {
   getPreferencesSchema,
   updatePreferencesSchema,
   registerTokenSchema,
+  unregisterTokenSchema,
 } from './notifications.schema.js'
 
 /**
@@ -68,4 +69,10 @@ export default async function notificationsRoutes(fastify) {
     schema: registerTokenSchema,
     preHandler: [fastify.authenticate],
   }, controller.registerToken.bind(controller))
+
+  // DELETE /tokens — on logout, so the next person on this phone never gets this account's pushes
+  fastify.delete('/tokens', {
+    schema: unregisterTokenSchema,
+    preHandler: [fastify.authenticate],
+  }, controller.unregisterToken.bind(controller))
 }
