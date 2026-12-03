@@ -2,6 +2,23 @@
  * Categories module — JSON Schema definitions
  */
 
+// Declared property by property: the app's AJV runs with removeAdditional: 'all', which would otherwise strip every key of the rules.
+const BUNDLE_RULES_SCHEMA = {
+  type: 'object',
+  properties: {
+    category_ids: { type: 'array', items: { type: 'string' }, maxItems: 30 },
+    brands: { type: 'array', items: { type: 'string' }, maxItems: 30 },
+    tags: { type: 'array', items: { type: 'string' }, maxItems: 30 },
+    min_price: { type: ['number', 'null'] },
+    max_price: { type: ['number', 'null'] },
+    min_discount: { type: ['number', 'null'] },
+    min_rating: { type: ['number', 'null'] },
+    new_within_days: { type: ['number', 'null'] },
+    max_per_brand: { type: ['number', 'null'] },
+    sort: { type: ['string', 'null'] },
+  },
+}
+
 export const listCategoriesSchema = {
   tags: ['Categories'],
   summary: 'Get all categories (cached 30 min)',
@@ -97,7 +114,7 @@ export const createCategorySchema = {
       is_active: { type: 'boolean' },
       exchange_enabled: { type: 'boolean' },
       category_type: { type: 'string', enum: ['STANDARD', 'BUNDLE'], default: 'STANDARD' },
-      bundle_rules: { anyOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }] },
+      bundle_rules: { anyOf: [BUNDLE_RULES_SCHEMA, { type: 'null' }] },
     },
   },
 }
@@ -124,7 +141,7 @@ export const updateCategorySchema = {
       is_active: { type: 'boolean' },
       exchange_enabled: { type: 'boolean' },
       category_type: { type: 'string', enum: ['STANDARD', 'BUNDLE'] },
-      bundle_rules: { anyOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }] },
+      bundle_rules: { anyOf: [BUNDLE_RULES_SCHEMA, { type: 'null' }] },
     },
   },
 }
