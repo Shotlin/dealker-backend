@@ -16,11 +16,11 @@ export class ShopDirectoryService {
    * Active vendor shops that currently sell something, nearest first when the
    * caller sends coordinates (distance_km), best rated first otherwise.
    */
-  async list({ lat = null, lng = null, limit = 12, userId = null, addressId = null } = {}) {
+  async list({ lat = null, lng = null, limit = 12, userId = null, addressId = null, onlyFollowing = false } = {}) {
     const la = num(lat)
     const ln = num(lng)
     const hasGeo = la != null && ln != null
-    const params = [userId, hasGeo ? la : null, hasGeo ? ln : null, Math.min(30, Math.max(1, Number(limit) || 12))]
+    const params = [userId, hasGeo ? la : null, hasGeo ? ln : null, Math.min(onlyFollowing ? 100 : 30, Math.max(1, Number(limit) || 12)), !!(onlyFollowing && userId)]
     const { rows } = await query(
       `SELECT * FROM (
          SELECT
@@ -46,8 +46,9 @@ export class ShopDirectoryService {
          JOIN vendors v ON v.id = s.vendor_id
          WHERE s.is_active = true AND s.deleted_at IS NULL
            AND v.is_active = true AND v.deleted_at IS NULL AND v.status = 'ACTIVE'
+           AND ($5::boolean = false OR EXISTS (SELECT 1 FROM shop_follows ff WHERE ff.shop_id = s.id AND ff.user_id = $1::uuid))
        ) t
-       WHERE t.product_count > 0
+       WHERE ($5::boolean OR t.product_count > 0)
        ORDER BY t.distance_km ASC NULLS LAST, t.rating DESC, t.product_count DESC, t.name ASC
        LIMIT $4`,
       params

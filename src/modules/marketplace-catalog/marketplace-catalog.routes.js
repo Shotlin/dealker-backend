@@ -64,6 +64,15 @@ export const publicDiscoveryRoutes = async function discoveryRoutes(fastify) {
     try { await request.jwtVerify() } catch { /* anonymous */ }
   }
 
+  // The signed-in customer's followed shops (Account → Followed shops).
+  fastify.get('/shops/following', {
+    preHandler: [fastify.authenticate],
+    handler: async (request) => {
+      const { lat, lng, addressId } = request.query || {}
+      return shopDirectory.list({ lat, lng, limit: 100, userId: request.user.id, addressId: addressId || null, onlyFollowing: true })
+    },
+  })
+
   fastify.get('/shops/:id', {
     preHandler: optionalAuth,
     handler: async (request, reply) => {
