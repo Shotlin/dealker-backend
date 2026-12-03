@@ -8,6 +8,7 @@ import { NotificationsRepository } from '../notifications/notifications.reposito
 import { sendPush } from '../../utils/pushNotification.js'
 import { BULK_FROM, demandTags, matchInventory, modelKey, parseStorage } from './demand.match.js'
 import { assertInvoiceAttached, stripInvoicePath } from '../invoices/order-invoice.js'
+import { lineAdvance } from '../partial-payment/partial-payment.service.js'
 
 const err = (statusCode, message, code = 'B2B_ERROR', extra = {}) => Object.assign(new Error(message), { statusCode, code, ...extra })
 const round2 = (n) => Math.round(Number(n) * 100) / 100
@@ -23,6 +24,33 @@ const orderAmount = (order, quantity, fromEnd = false) => {
   if (quantity === order.quantity) return Number(order.subtotal)
   if (!order.device_prices) return round2(Number(order.unit_price) * quantity)
   return sumDevicePrices(fromEnd ? order.device_prices.slice(-quantity) : order.device_prices.slice(0, quantity))
+}
+
+/** What escrow actually holds for an order: the advance when it was paid partially, else the full amount. */
+const paidShare = (order, quantity, fromEnd = false) => {
+  const full = orderAmount(order, quantity, fromEnd)
+  const adv = order.advance_amount == null ? null : Number(order.advance_amount)
+  const sub = Number(order.subtotal)
+  return adv != null && adv > 0 && adv < sub ? round2(full * adv / sub) : full
+}
+
+/** Advance per PENDING order from the listing's partial rule (no rule = pay the full amount). Map<orderId, advance>. */
+async function advances(db, orders) {
+  const out = new Map()
+  const ids = orders.map((o) => o.quote_id).filter(Boolean)
+  const rules = new Map()
+  if (ids.length) {
+    const { rows } = await db.query(
+      `SELECT q.id, sp.partial_payment_enabled AS enabled, sp.partial_type AS type, sp.partial_value AS value
+         FROM b2b_quotes q JOIN shop_products sp ON sp.id = q.listing_id WHERE q.id = ANY($1::uuid[])`, [ids])
+    for (const r of rows) rules.set(r.id, { enabled: r.enabled, type: r.type, value: Number(r.value) })
+  }
+  for (const o of orders) {
+    const sub = Number(o.subtotal)
+    const adv = lineAdvance(rules.get(o.quote_id), sub, Number(o.quantity))
+    out.set(o.id, adv > 0 && adv < sub ? adv : sub)
+  }
+  return out
 }
 
 /** The offered devices of a quote with their QC, for the buyer (and admin) to compare before choosing. */
@@ -156,7 +184,7 @@ const lockSettlement = (client, vendorId) => client.query(`SELECT pg_advisory_xa
 
 /** Posts commission-split settlement entries into the seller's ledger (idempotent). */
 async function postSettlement(client, order, qty) {
-  const gross = orderAmount(order, qty)
+  const gross = paidShare(order, qty)
   const comm = round2(gross * Number(order.commission_percent) / 100)
   await lockSettlement(client, order.seller_vendor_id)
   let balance = await ledgerBalance(client, order.seller_vendor_id)
@@ -176,7 +204,7 @@ async function postSettlement(client, order, qty) {
 async function refundBuyer(client, order, units, tag) {
   if (!order.payment_id || !order.buyer_vendor_id) return 0
   const p = (await client.query(`SELECT method, reference FROM b2b_payments WHERE id=$1`, [order.payment_id])).rows[0]
-  const amount = orderAmount(order, units, true)
+  const amount = paidShare(order, units, true)
   if (!(amount > 0)) return 0
   const key = `b2b:${order.id}:REFUND:${tag}`
   if (p?.method === 'RAZORPAY') {
@@ -420,7 +448,7 @@ export const b2b = {
     const facetBase = `FROM shop_products sp JOIN products p ON p.id = sp.product_id JOIN vendors v ON v.id = p.owner_vendor_id WHERE ${facetWhere}`
     const [{ rows }, { rows: cnt }, { rows: fb }, { rows: fc }] = await Promise.all([
       query(`SELECT sp.id, p.id AS product_id, p.name, p.brand, p.condition, p.thumbnail_url, p.specifications->>'storage' AS storage, p.battery_health,
-                    sp.wholesale_price, sp.min_order_qty AS moq, sp.stock_quantity AS stock, sp.b2b_discount_pct, sp.price AS retail_price,
+                    sp.wholesale_price, sp.min_order_qty AS moq, sp.stock_quantity AS stock, sp.b2b_discount_pct, sp.price AS retail_price, sp.partial_payment_enabled, sp.partial_type, sp.partial_value,
                     v.id AS seller_id, v.name AS seller_name, vp.city AS seller_city, v.avg_rating AS seller_rating
                ${base} ORDER BY ${order} LIMIT ${lim} OFFSET ${off}`, params),
       query(`SELECT COUNT(*)::int AS n ${base}`, params),
@@ -434,6 +462,7 @@ export const b2b = {
         battery_health: r.battery_health != null ? Number(r.battery_health) : null, wholesale_price: Number(r.wholesale_price),
         retail_price: r.retail_price != null ? Number(r.retail_price) : null, moq: Number(r.moq || 1), stock: Number(r.stock),
         discount_pct: r.b2b_discount_pct != null ? Number(r.b2b_discount_pct) : null,
+        partial: r.partial_payment_enabled && Number(r.partial_value) > 0 ? { type: r.partial_type, value: Number(r.partial_value) } : null,
         seller: { id: r.seller_id, name: r.seller_name, city: r.seller_city || null, rating: r.seller_rating != null ? Number(r.seller_rating) : null },
       })),
       pagination: { page: Number(page) || 1, limit: lim, total: cnt[0].n },
@@ -469,7 +498,7 @@ export const b2b = {
   async wholesaleDetail(vendorId, listingId) {
     const { rows } = await query(
       `SELECT sp.id, p.id AS product_id, p.highlights, p.name, p.brand, p.condition, p.condition_notes, p.description, p.thumbnail_url, p.images, p.specifications, p.warranty_info, p.battery_health,
-              sp.wholesale_price, sp.min_order_qty AS moq, sp.stock_quantity AS stock, sp.b2b_discount_pct, sp.b2b_notes, sp.handling_time_days,
+              sp.wholesale_price, sp.min_order_qty AS moq, sp.stock_quantity AS stock, sp.b2b_discount_pct, sp.b2b_notes, sp.handling_time_days, sp.partial_payment_enabled, sp.partial_type, sp.partial_value,
               v.id AS seller_id, v.name AS seller_name, vp.city AS seller_city, vp.state AS seller_state, v.avg_rating AS seller_rating, v.review_count AS seller_reviews
          FROM shop_products sp JOIN products p ON p.id = sp.product_id JOIN vendors v ON v.id = p.owner_vendor_id LEFT JOIN vendor_profiles vp ON vp.vendor_id = v.id
         WHERE sp.id = $1 AND sp.sell_b2b = TRUE AND sp.wholesale_price > 0 AND sp.deleted_at IS NULL AND p.deleted_at IS NULL AND sp.approval_status = 'APPROVED'
@@ -482,6 +511,7 @@ export const b2b = {
       images: Array.isArray(r.images) ? r.images : [], specifications: r.specifications || {}, warranty_info: r.warranty_info, battery_health: r.battery_health != null ? Number(r.battery_health) : null,
       wholesale_price: Number(r.wholesale_price), moq: Number(r.moq || 1), stock: Number(r.stock), discount_pct: r.b2b_discount_pct != null ? Number(r.b2b_discount_pct) : null,
       notes: r.b2b_notes, handling_days: r.handling_time_days,
+      partial: r.partial_payment_enabled && Number(r.partial_value) > 0 ? { type: r.partial_type, value: Number(r.partial_value) } : null,
       seller: { id: r.seller_id, name: r.seller_name, city: r.seller_city, state: r.seller_state, rating: r.seller_rating != null ? Number(r.seller_rating) : null, reviews: Number(r.seller_reviews || 0) },
     }
   },
@@ -550,7 +580,7 @@ export const b2b = {
 
   // ── Razorpay Checkout for wholesale purchases ───────────────────────────
   /** Start (or resume) one Razorpay Checkout for the unpaid orders of the given requirements (all must be the caller's). */
-  async razorpayOrder(requirementIds, actor) {
+  async razorpayOrder(requirementIds, actor, { partial = false } = {}) {
     if (!onlinePaymentsReady()) throw err(503, 'Online payments are not available right now', 'PAYMENTS_UNAVAILABLE')
     const ids = [...new Set((requirementIds || []).map(String).filter((i) => UUID_RE.test(i)))]
     if (!ids.length || ids.length > 25) throw err(400, 'Choose the orders you want to pay for', 'VALIDATION_ERROR')
@@ -563,29 +593,34 @@ export const b2b = {
       if (r.buyer_vendor_id !== actor.vendorId) throw err(403, 'Only the buyer can pay', 'FORBIDDEN')
       if (!r.n) throw err(409, `Nothing to pay for ${r.requirement_number}`, 'NOTHING_TO_PAY')
     }
-    const amount = round2(rows.reduce((sum, r) => sum + Number(r.due), 0))
+    let amount = round2(rows.reduce((sum, r) => sum + Number(r.due), 0))
+    if (partial) {
+      const pend = (await query(`SELECT * FROM b2b_orders WHERE requirement_id = ANY($1) AND status = 'PENDING_PAYMENT'`, [ids])).rows
+      const adv = await advances({ query }, pend)
+      amount = round2([...adv.values()].reduce((a, b) => a + b, 0))
+    }
     const open = (await query(
-      `SELECT * FROM b2b_razorpay_orders WHERE vendor_id = $1 AND status = 'CREATED' AND amount = $2
-          AND requirement_ids @> $3::uuid[] AND requirement_ids <@ $3::uuid[] ORDER BY created_at DESC LIMIT 1`, [actor.vendorId, amount, ids])).rows[0]
+      `SELECT * FROM b2b_razorpay_orders WHERE vendor_id = $1 AND status = 'CREATED' AND partial = $4 AND amount = $2
+          AND requirement_ids @> $3::uuid[] AND requirement_ids <@ $3::uuid[] ORDER BY created_at DESC LIMIT 1`, [actor.vendorId, amount, ids, !!partial])).rows[0]
     let order = open
     if (!order) {
       let rzp
       try {
         rzp = await razorpay.orders.create({
           amount: paise(amount), currency: 'INR', receipt: `b2b-${Date.now()}`.slice(0, 40),
-          notes: { kind: 'B2B_PURCHASE', vendor_id: actor.vendorId, requirements: rows.map((r) => r.requirement_number).join(',').slice(0, 250) },
+          notes: { kind: partial ? 'B2B_ADVANCE' : 'B2B_PURCHASE', vendor_id: actor.vendorId, requirements: rows.map((r) => r.requirement_number).join(',').slice(0, 250) },
         })
       } catch (e) {
         logger.error({ err: e?.error || e?.message }, 'B2B Razorpay order creation failed')
         throw err(502, 'Could not start the payment. Please try again.', 'PAYMENTS_UNAVAILABLE')
       }
       order = (await query(
-        `INSERT INTO b2b_razorpay_orders (vendor_id, razorpay_order_id, amount, requirement_ids) VALUES ($1,$2,$3,$4) RETURNING *`,
-        [actor.vendorId, rzp.id, amount, ids])).rows[0]
+        `INSERT INTO b2b_razorpay_orders (vendor_id, razorpay_order_id, amount, requirement_ids, partial) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+        [actor.vendorId, rzp.id, amount, ids, !!partial])).rows[0]
     }
     return {
       keyId: getRazorpayKeyId(), orderId: order.razorpay_order_id, amount: paise(amount), amountRupees: amount, currency: 'INR',
-      name: 'Dealkr', description: `Wholesale order${rows.length === 1 ? ` ${rows[0].requirement_number}` : ` · ${rows.length} items`}`, requirementIds: ids,
+      name: 'Dealkr', partial, description: `${partial ? 'Advance for wholesale order' : 'Wholesale order'}${rows.length === 1 ? ` ${rows[0].requirement_number}` : ` · ${rows.length} items`}`, requirementIds: ids,
     }
   },
 
@@ -665,7 +700,9 @@ export const b2b = {
       const reqs = (await client.query(`SELECT * FROM b2b_requirements WHERE id = ANY($1) ORDER BY id FOR UPDATE`, [o.requirement_ids])).rows
       const due = (await client.query(
         `SELECT * FROM b2b_orders WHERE requirement_id = ANY($1) AND status = 'PENDING_PAYMENT' ORDER BY id FOR UPDATE`, [o.requirement_ids])).rows
-      const total = round2(due.reduce((sum, x) => sum + Number(x.subtotal), 0))
+      const adv = o.partial ? await advances(client, due) : null
+      const owe = (x) => (adv ? adv.get(x.id) : Number(x.subtotal))
+      const total = round2(due.reduce((sum, x) => sum + owe(x), 0))
       const sameBuyer = reqs.length === o.requirement_ids.length && reqs.every((r) => r.buyer_vendor_id === o.vendor_id)
       if (!sameBuyer || total !== round2(o.amount)) {
         // The orders changed after the Checkout started (cancelled, paid another way): hand the money straight back.
@@ -675,15 +712,18 @@ export const b2b = {
       } else {
         for (const r of reqs) {
           const mine = due.filter((x) => x.requirement_id === r.id)
-          const amount = round2(mine.reduce((sum, x) => sum + Number(x.subtotal), 0))
+          const amount = round2(mine.reduce((sum, x) => sum + owe(x), 0))
           const p = (await client.query(
             `INSERT INTO b2b_payments (requirement_id, payer_vendor_id, amount, method, reference) VALUES ($1,$2,$3,'RAZORPAY',$4) RETURNING *`,
             [r.id, o.vendor_id, amount, paymentId])).rows[0]
           await client.query(
             `UPDATE b2b_orders SET status='PAID', payment_status='ESCROW_HELD', payment_id=$2, payment_method='RAZORPAY', paid_at=NOW(), updated_at=NOW() WHERE id = ANY($1)`,
             [mine.map((x) => x.id), p.id])
+          if (o.partial) for (const x of mine) {
+            await client.query(`UPDATE b2b_orders SET advance_amount=$2, balance_due=$3 WHERE id=$1`, [x.id, owe(x), round2(Number(x.subtotal) - owe(x))])
+          }
           if (r.status === 'AWARDED') await client.query(`UPDATE b2b_requirements SET status='IN_FULFILMENT', updated_at=NOW() WHERE id=$1`, [r.id])
-          await event(client, r.id, null, 'PAID', actor, `${inr(amount)} paid with Razorpay and held in escrow for ${mine.length} order(s)`)
+          await event(client, r.id, null, 'PAID', actor, `${inr(amount)}${o.partial ? ' advance' : ''} paid with Razorpay and held in escrow for ${mine.length} order(s)`)
           await notifyVendors(client, mine.map((x) => x.seller_vendor_id), 'Payment received',
             `Payment for ${r.product_name} is secured in escrow — please pack and dispatch`, { requirementId: r.id, kind: 'B2B_PAID' })
         }
@@ -1075,7 +1115,7 @@ export const b2b = {
    * Vendors pay from the Dealkr wallet (their settlement balance): the money leaves their ledger now and is
    * held in escrow until the buyer confirms receipt. Admins can also record a payment taken outside the app.
    */
-  async pay(requirementId, { method, reference = null }, actor) {
+  async pay(requirementId, { method, reference = null, partial = false }, actor) {
     const m = String(method || (actor.isAdmin ? 'ONLINE' : 'WALLET')).toUpperCase()
     if (!actor.isAdmin && !PAY_METHODS_VENDOR.includes(m)) {
       throw err(400, 'Pay from your Dealkr wallet. Other payment methods are not available yet.', 'METHOD_UNAVAILABLE')
@@ -1088,7 +1128,9 @@ export const b2b = {
       if (!actor.isAdmin && r.buyer_vendor_id !== actor.vendorId) throw err(403, 'Only the buyer can pay', 'FORBIDDEN')
       const orders = (await client.query(`SELECT * FROM b2b_orders WHERE requirement_id=$1 AND status='PENDING_PAYMENT' FOR UPDATE`, [requirementId])).rows
       if (!orders.length) throw err(409, 'Nothing to pay for this requirement', 'NOTHING_TO_PAY')
-      const amount = round2(orders.reduce((s, o) => s + Number(o.subtotal), 0))
+      const adv = partial ? await advances(client, orders) : null
+      const owe = (o) => (adv ? adv.get(o.id) : Number(o.subtotal))
+      const amount = round2(orders.reduce((s, o) => s + owe(o), 0))
       if (m === 'WALLET') {
         if (!r.buyer_vendor_id) throw err(400, 'This requirement has no buyer wallet to pay from', 'METHOD_UNAVAILABLE')
         await lockSettlement(client, r.buyer_vendor_id)
@@ -1109,8 +1151,9 @@ export const b2b = {
         })
       }
       await client.query(`UPDATE b2b_orders SET status='PAID', payment_status='ESCROW_HELD', payment_id=$2, payment_method=$3, paid_at=NOW(), updated_at=NOW() WHERE id = ANY($1)`, [orders.map((o) => o.id), p.id, m])
+      if (partial) for (const o of orders) await client.query(`UPDATE b2b_orders SET advance_amount=$2, balance_due=$3 WHERE id=$1`, [o.id, owe(o), round2(Number(o.subtotal) - owe(o))])
       if (r.status === 'AWARDED') await client.query(`UPDATE b2b_requirements SET status='IN_FULFILMENT', updated_at=NOW() WHERE id=$1`, [requirementId])
-      await event(client, requirementId, null, 'PAID', actor, `${inr(amount)} held in escrow for ${orders.length} order(s)`)
+      await event(client, requirementId, null, 'PAID', actor, `${inr(amount)}${partial ? ' advance' : ''} held in escrow for ${orders.length} order(s)`)
       await notifyVendors(client, orders.map((o) => o.seller_vendor_id), 'Payment received', `Payment for ${r.product_name} is secured in escrow — please pack and dispatch`, { requirementId, kind: 'B2B_PAID' })
       await commit(client)
       return { ...p, amount, orders: orders.map((o) => o.id) }
@@ -1185,7 +1228,7 @@ export const b2b = {
   },
 
   // ── Buyer receipt → release or dispute ───────────────────────────────
-  async receive(orderId, { receivedQuantity, ok = true, note }, actor) {
+  async receive(orderId, { receivedQuantity, ok = true, note, balancePaid = false }, actor) {
     const client = await getClient()
     try {
       await client.query('BEGIN')
@@ -1195,6 +1238,11 @@ export const b2b = {
       if (!['DISPATCHED', 'DELIVERED'].includes(o.status)) throw err(409, 'This order has not been dispatched yet', 'INVALID_TRANSITION')
       const got = Number(receivedQuantity ?? o.quantity)
       if (got < 0 || got > o.quantity) throw err(400, 'Invalid received quantity', 'VALIDATION_ERROR')
+      const owes = Number(o.balance_due) > 0 && !o.balance_paid_at
+      if (owes && got === o.quantity && ok && !balancePaid) {
+        throw err(409, `Pay the seller the balance of ${inr(o.balance_due)} directly, then confirm — the advance is released after that.`, 'BALANCE_DUE', { balanceDue: Number(o.balance_due) })
+      }
+      if (owes && got === o.quantity && ok) await client.query(`UPDATE b2b_orders SET balance_paid_at=NOW() WHERE id=$1`, [orderId])
       await client.query(`UPDATE b2b_orders SET received_at=NOW(), received_quantity=$2, receipt_note=$3, updated_at=NOW() WHERE id=$1`, [orderId, got, note || null])
       if (got === o.quantity && ok) {
         const s = await postSettlement(client, o, o.quantity)

@@ -76,8 +76,8 @@ export async function vendorB2bRoutes(fastify) {
   // Razorpay Checkout for one or many wholesale orders (the cart pays once)
   fastify.post('/pay/razorpay/order', {
     preHandler: pre,
-    schema: { body: { type: 'object', required: ['requirementIds'], properties: { requirementIds: { type: 'array', items: uuid, minItems: 1, maxItems: 25 } }, additionalProperties: false } },
-  }, wrap(async (req) => ({ success: true, data: await b2b.razorpayOrder(req.body.requirementIds, actor(req)) })))
+    schema: { body: { type: 'object', required: ['requirementIds'], properties: { requirementIds: { type: 'array', items: uuid, minItems: 1, maxItems: 25 }, partial: { type: 'boolean' } }, additionalProperties: false } },
+  }, wrap(async (req) => ({ success: true, data: await b2b.razorpayOrder(req.body.requirementIds, actor(req), { partial: req.body.partial === true }) })))
   fastify.post('/pay/razorpay/verify', {
     preHandler: pre,
     schema: { body: { type: 'object', required: ['razorpayOrderId', 'razorpayPaymentId', 'razorpaySignature'], properties: { razorpayOrderId: { type: 'string', maxLength: 64 }, razorpayPaymentId: { type: 'string', maxLength: 64 }, razorpaySignature: { type: 'string', maxLength: 128 } }, additionalProperties: false } },
@@ -146,7 +146,7 @@ export async function vendorB2bRoutes(fastify) {
     wrap(async (req) => { await b2b.payDirect(req.params.id, req.body, actor(req)); return { success: true } }))
   fastify.post('/orders/:id/receive', {
     preHandler: pre,
-    schema: { body: { type: 'object', properties: { receivedQuantity: { type: 'integer', minimum: 0 }, ok: { type: 'boolean' }, note: { type: 'string', maxLength: 1000 } } } },
+    schema: { body: { type: 'object', properties: { receivedQuantity: { type: 'integer', minimum: 0 }, ok: { type: 'boolean' }, balancePaid: { type: 'boolean' }, note: { type: 'string', maxLength: 1000 } } } },
   }, wrap(async (req) => { await b2b.receive(req.params.id, req.body || {}, actor(req)); return { success: true } }))
 }
 
@@ -191,7 +191,7 @@ export async function adminB2bRoutes(fastify) {
   }, wrap(async (req) => { await b2b.sellerUpdate(req.params.id, null, req.body, actor(req)); return { success: true } }))
   fastify.post('/orders/:id/receive', {
     preHandler: pre,
-    schema: { body: { type: 'object', properties: { receivedQuantity: { type: 'integer', minimum: 0 }, ok: { type: 'boolean' }, note: { type: 'string', maxLength: 1000 } } } },
+    schema: { body: { type: 'object', properties: { receivedQuantity: { type: 'integer', minimum: 0 }, ok: { type: 'boolean' }, balancePaid: { type: 'boolean' }, note: { type: 'string', maxLength: 1000 } } } },
   }, wrap(async (req) => { await b2b.receive(req.params.id, req.body || {}, actor(req)); return { success: true } }))
   fastify.get('/orders/:id', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2b.orderDetail(req.params.id, { isAdmin: true }) })))
   fastify.post('/orders/:id/invoice', { preHandler: pre }, wrap(async (req) =>
