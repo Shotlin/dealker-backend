@@ -4,6 +4,7 @@
  *
  * @module modules/sell-requests/valuation
  */
+import { ChecklistError, derive, normalizeSelfCheck } from './qc-checklist.js'
 
 export const SCRATCHES = Object.freeze(['NONE', 'MINOR', 'MAJOR'])
 
@@ -35,6 +36,7 @@ export const DEFAULT_RULES = Object.freeze({
   faceIdIssue: 30,          // Face ID / Touch ID / True Tone fault (20–40)
   cameraIssue: 20,          // camera fault
   functionFault: 8,         // any other failed function check at inspection (each)
+  waterDamage: 30,          // water indicator tripped / signs of liquid
   // condition bands: total deduction % at or below → grade
   excellentMaxPct: 8,
   goodMaxPct: 22,
@@ -61,7 +63,17 @@ export function parseQa(raw) {
   const batteryHealth = Number(raw.batteryHealth)
   if (!Number.isInteger(batteryHealth) || batteryHealth < 30 || batteryHealth > 100) throw new ValidationError('Battery health must be 30–100')
   if (!SCRATCHES.includes(raw.screenScratches)) throw new ValidationError('Screen scratches must be NONE, MINOR or MAJOR')
+  let selfCheck
+  if (raw.selfCheck != null) {
+    try {
+      selfCheck = normalizeSelfCheck(raw.selfCheck)
+    } catch (e) {
+      if (e instanceof ChecklistError) throw new ValidationError(e.message)
+      throw e
+    }
+  }
   return {
+    ...(selfCheck && Object.keys(selfCheck).length ? { selfCheck } : {}),
     ageMonths,
     screenScratches: raw.screenScratches,
     bodyDents: bool(raw.bodyDents, 'bodyDents'),
@@ -88,7 +100,8 @@ export function variantBase(basePrice, variants, variant, stepPct = 8) {
 /**
  * @returns {{ value:number, condition:'EXCELLENT'|'GOOD'|'FAIR'|'POOR', totalPct:number, deductions:Array<{label:string,pct:number}> }}
  */
-export function valuate(base, qa, overrides = {}, maxTotalPct = 85) {
+export function valuate(base, declared, overrides = {}, maxTotalPct = 85) {
+  const qa = declared.selfCheck ? withSelfCheck(declared) : declared
   const r = { ...DEFAULT_RULES, ...overrides }
   const d = []
   if (!qa.powersOn) d.push({ label: 'Device does not power on', pct: r.notPoweringOn })
@@ -106,6 +119,7 @@ export function valuate(base, qa, overrides = {}, maxTotalPct = 85) {
     d.push({ label: `Battery health ${qa.batteryHealth}%`, pct: qa.batteryHealth >= r.batteryMidFloor ? r.batteryMidPct : r.batteryLowPct })
   }
   if (qa.bentFrame) d.push({ label: 'Bent frame / cracked back', pct: r.bentFrame })
+  if (qa.waterDamage) d.push({ label: 'Water damage', pct: r.waterDamage })
   for (const f of qa.failedFunctions || []) d.push({ label: `${f} not working`, pct: r.functionFault })
   if (!qa.billAvailable) d.push({ label: 'No bill', pct: r.noBill })
   if (!qa.boxAvailable) d.push({ label: 'No box', pct: r.noBox })
@@ -140,7 +154,12 @@ export function isValidImei(v) {
  * Returns the answers to re-price with.
  */
 export function qaFromInspection(declared, f = {}) {
-  const qa = { ...declared, failedFunctions: [] }
+  // What the seller self-reported counts only on the declared side; an inspection replaces it.
+  const { selfCheck: _self, ...answers } = declared
+  const qa = { ...answers, failedFunctions: [] }
+  for (const k of ['waterDamage', 'screenReplaced', 'boxAvailable', 'chargerAvailable', 'billAvailable']) {
+    if (typeof f[k] === 'boolean') qa[k] = f[k]
+  }
   const screen = f.screenCondition
   if (screen) qa.screenScratches = screen === 'FLAWLESS' ? 'NONE' : screen === 'MINOR_SCRATCHES' ? 'MINOR' : 'MAJOR'
   if (f.physicalCondition) {
@@ -153,8 +172,20 @@ export function qaFromInspection(declared, f = {}) {
     const name = k.replace(/([A-Z])/g, ' $1').trim().toLowerCase()
     if (/face|touch|finger|biometric|truetone|true tone/.test(name)) qa.faceIdIssue = true
     else if (/camera/.test(name)) qa.cameraIssue = true
-    else if (/power|boot|turn on/.test(name)) qa.powersOn = false
+    else if (/powers? ?on$|^power$|boot|turn on/.test(name)) qa.powersOn = false
     else qa.failedFunctions.push(name.replace(/^./, (c) => c.toUpperCase()))
   }
   return qa
+}
+
+const SCRATCH_RANK = { NONE: 0, MINOR: 1, MAJOR: 2 }
+
+/** The seller's answers with their self-check applied: a self-check can only report more problems, never fewer. */
+function withSelfCheck({ selfCheck, ...base }) {
+  const found = qaFromInspection(base, derive(selfCheck))
+  if (SCRATCH_RANK[base.screenScratches] > SCRATCH_RANK[found.screenScratches]) found.screenScratches = base.screenScratches
+  for (const k of ['bodyDents', 'bentFrame', 'screenReplaced', 'waterDamage']) found[k] = Boolean(base[k] || found[k])
+  for (const k of ['boxAvailable', 'chargerAvailable', 'billAvailable']) found[k] = Boolean(base[k] && found[k])
+  if (base.powersOn === false) found.powersOn = false
+  return found
 }

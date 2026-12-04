@@ -18,6 +18,7 @@ import { query } from '../../config/database.js'
 import { SellError, addEvent, cancel, lock, tx } from './sell-requests.service.js'
 import { notifySellEvent } from './sell-requests.notify.js'
 import { DEFAULT_RULES, valuate, qaFromInspection } from './valuation.js'
+import { CHECKLIST_VERSION, ChecklistError, derive, lockedAccounts, normalizeChecklist, reportOf } from './qc-checklist.js'
 
 export const QC_TRANSITIONS = Object.freeze({
   AWAITING_EVIDENCE: ['EVIDENCE_UPLOADED'],
@@ -78,6 +79,7 @@ async function autoValuation(requestId, qcRow) {
   const max = Number(st[0]?.max_total_deduction_pct ?? 85)
   const declared = valuate(Number(r.base_price), r.qa, rules, max)
   const found = valuate(Number(r.base_price), qaFromInspection(r.qa, {
+    ...(qcRow.checklist ? derive(qcRow.checklist.answers) : {}),
     screenCondition: qcRow.screen_condition, physicalCondition: qcRow.physical_condition, batteryHealth: qcRow.battery_health, functionality: qcRow.functionality,
   }), rules, max)
   const agreed = r.accepted_offer_id && r.final_price != null ? Number(r.final_price) : null
@@ -97,6 +99,12 @@ export async function getQc(requestId, { forCustomer = false } = {}) {
     `SELECT h.*, u.name AS actor_name FROM sell_request_qc_events h LEFT JOIN users u ON u.id = h.actor_id WHERE h.request_id = $1 ORDER BY h.id`, [requestId]
   )
   const out = serializeQc(rows[0], hist)
+  const answers = rows[0]?.checklist?.answers
+  if (answers) {
+    const { rows: [r] } = await query('SELECT qa FROM sell_requests WHERE id = $1', [requestId])
+    out.checklist = answers
+    out.report = reportOf(answers, { declared: r?.qa?.selfCheck })
+  }
   const auto = await autoValuation(requestId, rows[0]).catch(() => null)
   if (auto && ['INSPECTION_COMPLETE', 'PASSED', 'RECHECK', 'FAILED'].includes(out.status)) out.autoValuation = auto
   if (forCustomer) {
@@ -104,10 +112,21 @@ export async function getQc(requestId, { forCustomer = false } = {}) {
     return {
       status: out.status, finalValuation: out.finalValuation, customerDecision: out.customerDecision,
       physicalCondition: out.physicalCondition, screenCondition: out.screenCondition, batteryHealth: out.batteryHealth,
+      // The checklist report is about the seller's own phone: visible as soon as it is recorded (not while being redone).
+      report: ['INSPECTION_COMPLETE', 'PASSED', 'FAILED', 'RECHECK'].includes(out.status) ? out.report : undefined,
       imeiVerified: out.imeiVerified, autoDeductions: auto && out.status === 'PASSED' ? auto.deductions : undefined, remarks: out.status === 'PASSED' || out.status === 'FAILED' || out.status === 'RECHECK' ? out.remarks : undefined,
     }
   }
   return out
+}
+
+/** What the assigned buyer (the inspector) gets: their own findings and the suggested price, no staff history or names. */
+export async function getQcForBuyer(requestId) {
+  const q = await getQc(requestId)
+  return {
+    status: q.status, report: q.report, checklist: q.checklist, batteryHealth: q.batteryHealth, imeiVerified: q.imeiVerified,
+    finalValuation: q.finalValuation, customerDecision: q.customerDecision, autoValuation: q.autoValuation,
+  }
 }
 
 /** Create the QC row (inside a transaction) when a request is created or QC is first touched. */
@@ -175,6 +194,21 @@ export const submitInspection = (actor, id, f = {}) => tx(async (client) => {
   const { r, q } = await loadLocked(client, actor, id)
   move(q, 'INSPECTION_COMPLETE')
 
+  let checklist = null
+  if (f.checklist != null) {
+    let answers
+    try {
+      answers = normalizeChecklist(f.checklist)
+    } catch (e) {
+      if (e instanceof ChecklistError) throw new SellError('VALIDATION', e.message, 422)
+      throw e
+    }
+    checklist = { version: CHECKLIST_VERSION, answers }
+    const d = derive(answers)
+    // The checklist is the source of truth for the short-form fields.
+    f = { ...f, physicalCondition: d.physicalCondition, screenCondition: d.screenCondition, functionality: undefined }
+  }
+
   if (!PHYSICAL.includes(f.physicalCondition)) throw new SellError('VALIDATION', 'Physical condition is required', 422)
   if (!SCREEN.includes(f.screenCondition)) throw new SellError('VALIDATION', 'Screen condition is required', 422)
   if (typeof f.imeiVerified !== 'boolean') throw new SellError('VALIDATION', 'State whether the IMEI/serial was verified', 422)
@@ -188,6 +222,7 @@ export const submitInspection = (actor, id, f = {}) => tx(async (client) => {
     if (!FUNC_KEY.test(k) || typeof v !== 'boolean' || Object.keys(func).length >= 20) throw new SellError('VALIDATION', 'Functionality checks must be named true/false values', 422)
     func[k] = v
   }
+  if (checklist) Object.assign(func, derive(checklist.answers).functionality)
   let observed = text(f.imeiObserved, 20) || null
   let verified = f.imeiVerified
   if (observed && observed !== r.imei) verified = false          // what the inspector saw wins over a ticked box
@@ -197,9 +232,9 @@ export const submitInspection = (actor, id, f = {}) => tx(async (client) => {
 
   await client.query(
     `UPDATE sell_request_qc SET status='INSPECTION_COMPLETE', physical_condition=$2, screen_condition=$3, imei_verified=$4, imei_observed=$5,
-            battery_health=$6, functionality=$7, remarks=$8, inspector_id=COALESCE(inspector_id,$9), inspected_at=NOW(), updated_at=NOW()
+            battery_health=$6, functionality=$7, remarks=$8, inspector_id=COALESCE(inspector_id,$9), checklist=$10, inspected_at=NOW(), updated_at=NOW()
       WHERE request_id=$1`,
-    [id, f.physicalCondition, f.screenCondition, verified, observed, battery, JSON.stringify(func), text(f.remarks, 2000) || null, actor.userId]
+    [id, f.physicalCondition, f.screenCondition, verified, observed, battery, JSON.stringify(func), text(f.remarks, 2000) || null, actor.userId, checklist]
   )
   await history(client, id, q.status, 'INSPECTION_COMPLETE', 'INSPECTION_SUBMITTED', actor, text(f.remarks, 500) || null, { imeiVerified: verified })
   await addEvent(client, id, 'QC_INSPECTION', 'Inspection completed', actor)
@@ -216,6 +251,8 @@ export const decide = (actor, id, { result, note, finalValuation } = {}) => {
     let valuation = null
     if (result === 'PASSED') {
       if (q.imei_verified === false) throw new SellError('IMEI_MISMATCH', 'A device whose IMEI could not be verified cannot pass QC', 409)
+      const locks = lockedAccounts(q.checklist?.answers)
+      if (locks.length) throw new SellError('ACCOUNT_LOCKED', `The seller must remove ${locks.join(' and ')} first. Then inspect the phone again.`, 409, { locks })
       const agreed = r.accepted_offer_id && r.final_price != null ? Number(r.final_price) : null
       const auto = finalValuation == null || finalValuation === '' ? await autoValuation(id, q).catch(() => null) : null
       valuation = finalValuation == null || finalValuation === '' ? Number(auto?.value ?? agreed ?? r.quote) : Number(finalValuation)

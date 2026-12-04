@@ -19,6 +19,7 @@ import * as xp from './exchange-programs.service.js'
 import { assertExchangeNearby, resolveCoords, vendorExchangeNearby, radiusKm, productIsVendorOwned } from './exchange-radius.js'
 import * as evidence from './evidence.service.js'
 import * as qc from './request-qc.service.js'
+import { catalogue } from './qc-checklist.js'
 import * as journey from './sell-journey.service.js'
 import * as rzp from './sell-razorpay.service.js'
 import * as autoPickup from './sell-pickup-booking.service.js'
@@ -150,6 +151,9 @@ function customerRoutes(scopeKind) {
     }))
 
     fastify.get('/mine', { preHandler: auth }, wrap(async (request) => svc.mine(request.user.id, scopeKind, request.query || {})))
+
+    // The inspection checklist both apps render (the seller's self-check uses the entries marked `self`).
+    fastify.get('/qc-checklist', { preHandler: auth }, wrap(async () => ok(catalogue())))
 
     fastify.get('/:id', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await svc.getMine(request.user.id, request.params.id, scopeKind))))
 
@@ -310,8 +314,10 @@ function manageRoutes(scopeKind) {
 
     fastify.get('/:id/qc', { preHandler: pre(guard(VIEW)), schema: params }, wrap(async (request) => {
       const actor = actorOf(request)
-      await svc.fetchOne(actor, request.params.id) // visibility check
-      return ok(actor.kind === 'VENDOR' ? { status: (await qc.getQc(request.params.id)).status } : await qc.getQc(request.params.id))
+      const row = await svc.fetchOne(actor, request.params.id) // visibility check
+      if (actor.kind !== 'VENDOR') return ok(await qc.getQc(request.params.id))
+      if (scopeKind === 'SELL' && actor.vendorId && row.assigned_vendor_id === actor.vendorId) return ok(await qc.getQcForBuyer(request.params.id))
+      return ok({ status: (await qc.getQc(request.params.id)).status })
     }))
     qcAction('start', (a, id, b) => qc.startInspection(a, id, { inspectorId: b.inspectorId }))
     qcAction('inspection', (a, id, b) => qc.submitInspection(a, id, b))

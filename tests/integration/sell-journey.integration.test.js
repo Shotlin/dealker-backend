@@ -407,6 +407,42 @@ d('sell journey', () => {
       expect(j.vendorPayment.status).toBe('NONE')
     })
 
+    it('the step-by-step checklist is stored, priced, shown to both sides and blocks a locked phone', async () => {
+      const r = await received()
+      const cat = (await call('GET', `${S}/qc-checklist`, T.cust)).data
+      const good = Object.fromEntries(cat.sections.flatMap((x) => x.checks).map((c) => [c.key, c.options[0].value]))
+      const up = mp('p.png', 'image/png', PNG)
+      const media = (await app.inject({ method: 'POST', url: `${M}/media`, headers: { authorization: `Bearer ${T.winner.token}`, ...up.headers }, payload: up.payload })).json().data.files[0].media
+      await call('POST', `${M}/${r.id}/media`, T.winner, { mediaIds: [media.id], stage: 'TECHNICIAN_QC' })
+      await call('POST', `${M}/${r.id}/qc/start`, T.winner, {})
+      const submit = (checklist) => call('POST', `${M}/${r.id}/qc/inspection`, T.winner, { checklist, imeiVerified: true, batteryHealth: 90 })
+
+      const { wifi: _w, ...partial } = good
+      expect((await submit(partial)).status).toBe(422)
+      expect((await submit({ ...good, green_lines: 'FAIL', icloud_lock: 'FAIL' })).status).toBe(200)
+
+      const mine = (await call('GET', `${M}/${r.id}`, T.winner)).data.qc
+      expect(mine.checklist.green_lines).toBe('FAIL')
+      expect(mine.autoValuation.value).toBeLessThan(r.offer.amount)
+      const seen = (await call('GET', `${S}/${r.id}`, T.cust)).data.qc
+      expect(seen.screenCondition).toBe('DEAD_PIXELS')
+      expect(seen.report.failed).toBe(2)
+      expect(seen.checklist).toBeUndefined()
+      const rival = T.winner === T.buyA ? T.buyB : T.buyA
+      expect((await call('GET', `${M}/${r.id}`, rival)).data?.qc?.report).toBeUndefined()
+
+      const locked = await call('POST', `${M}/${r.id}/qc/decision`, T.winner, { result: 'PASSED' })
+      expect(locked.body.code).toBe('ACCOUNT_LOCKED')
+      await call('POST', `${M}/${r.id}/qc/decision`, T.winner, { result: 'RECHECK', note: 'Sign out of iCloud' })
+      await call('POST', `${M}/${r.id}/qc/start`, T.winner, {})
+      expect((await submit({ ...good, green_lines: 'FAIL' })).status).toBe(200)
+      expect((await call('POST', `${M}/${r.id}/qc/decision`, T.winner, { result: 'PASSED' })).status).toBe(200)
+      const after = (await call('GET', `${S}/${r.id}`, T.cust)).data
+      expect(after.qc.finalValuation).toBeLessThan(r.offer.amount)
+      expect(after.journey.nextAction).toBeTruthy()
+      expect(after.qc.customerDecision).toBe('PENDING')
+    })
+
     it('a wallet payout is instant when it fits the wallet cap', async () => {
       await q(`INSERT INTO app_settings (key, value) VALUES ('wallet_max_balance', '1000000') ON CONFLICT (key) DO UPDATE SET value = '1000000'`).catch(() => {})
       const r = await received()

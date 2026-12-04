@@ -21,7 +21,7 @@ import { notifySellEvent } from './sell-requests.notify.js'
 import { assertTypeExists, creditLimit } from './exchange-programs.service.js'
 import { DEFAULT_RULES, ValidationError, isValidImei, parseQa, valuate, variantBase } from './valuation.js'
 import { claimMedia, listMedia } from './evidence.service.js'
-import { assertQcAllowsApproval, assertQcAllowsCompletion, ensureQc, getQc } from './request-qc.service.js'
+import { assertQcAllowsApproval, assertQcAllowsCompletion, ensureQc, getQc, getQcForBuyer } from './request-qc.service.js'
 import { assertNotBlocked, countNearbyVendors, estimateRange, findPassingCheck, vendorDistanceKm } from './sell-journey.service.js'
 
 const MAX_PRICE = 99_999_999 // NUMERIC(10,2) column limit
@@ -462,7 +462,10 @@ export async function getManage(actor, id) {
   const out = serialize(r, { actor, offers, events, assignedVendorName: r.assigned_vendor_name })
   out.media = media
   // Vendors see the evidence but not the platform's internal QC notes.
-  out.qc = actor.kind === 'VENDOR' ? { status: qc.status } : qc
+  // The assigned buyer is the inspector, so it also gets its own checklist and the suggested price.
+  out.qc = actor.kind !== 'VENDOR' ? qc
+    : r.kind === 'SELL' && actor.vendorId && r.assigned_vendor_id === actor.vendorId ? await getQcForBuyer(id)
+      : { status: qc.status }
   if (r.kind === 'SELL') out.journey = await (await import('./sell-journey.service.js')).getManageJourney(actor, id)
   return out
 }
