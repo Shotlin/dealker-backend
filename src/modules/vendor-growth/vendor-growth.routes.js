@@ -35,6 +35,38 @@ export const vendorGrowthRoutes = async function vendorGrowthRoutes(fastify) {
     },
   })
 
+  /**
+   * Who follows the vendor's shop(s): names only, never contact details. Same source as the count
+   * above. The response schema strips any other field even if the query changes.
+   */
+  fastify.get('/followers', {
+    preHandler: pre,
+    schema: {
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean' },
+            data: {
+              type: 'array',
+              items: { type: 'object', properties: { name: { type: 'string' } }, additionalProperties: false },
+            },
+          },
+        },
+      },
+    },
+    handler: async (request) => {
+      const { rows } = await query(
+        `SELECT COALESCE(NULLIF(TRIM(u.name), ''), 'Dealkr customer') AS name
+           FROM shops s
+           JOIN shop_follows f ON f.shop_id = s.id
+           JOIN users u ON u.id = f.user_id
+          WHERE s.vendor_id = $1 AND s.deleted_at IS NULL
+          ORDER BY f.created_at DESC LIMIT 500`, [request.vendorId])
+      return { success: true, data: rows }
+    },
+  })
+
   /** Set the shop profile photo to an already-uploaded image (POST /uploads/local?kind=shop). body: { url } */
   fastify.put('/logo', {
     preHandler: pre,
