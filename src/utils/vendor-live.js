@@ -55,15 +55,3 @@ export function pingVendors(vendorIds, { kind, title, body, data = {}, push = fa
     }
   })
 }
-
-/** Ping every vendor that has an active repair price list (the pool that can see new repair requests). */
-export function pingRepairVendors(evt) {
-  setImmediate(async () => {
-    try {
-      const { rows } = await query(`SELECT DISTINCT vendor_id FROM repair_vendor_services WHERE is_active`)
-      pingVendors(rows.map((r) => r.vendor_id), { kind: 'repair', push: true, ...evt })
-    } catch (err) {
-      logger.debug({ err: err.message }, 'repair vendor ping failed (non-critical)')
-    }
-  })
-}

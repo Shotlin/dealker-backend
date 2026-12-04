@@ -16,7 +16,9 @@ async function notifications() {
 
 const inr = (n) => `₹${Number(n).toLocaleString('en-IN')}`
 
-const COPY = {
+export const COPY = {
+  OFFER_RECEIVED: (r, x) => ({ title: 'You received a repair quote', body: `${r.code}: ${x.shop || 'A repair shop'} quoted ${x.total != null ? inr(x.total) : ''}. Tap to view.` }),
+  OFFERS_READY: (r, x) => ({ title: 'Repair quotes are ready', body: `${r.code}: ${x.count} nearby repair ${x.count === 1 ? 'shop has' : 'shops have'} quoted. Tap to compare.` }),
   ACCEPTED: (r) => ({ title: 'Repair request accepted', body: `${r.code} is accepted. We'll update you when your device is inspected.` }),
   REJECTED: (r, x) => ({ title: 'Repair request declined', body: `${r.code} could not be accepted${x.reason ? `: ${x.reason}` : '.'}` }),
   ESTIMATE_SENT: (r, x) => ({ title: 'Your repair estimate is ready', body: `${r.code}: estimate ${x.total != null ? inr(x.total) : ''}. Review and approve it to start the repair.` }),
@@ -31,6 +33,12 @@ const COPY = {
   CANCELLED: (r) => ({ title: 'Repair request cancelled', body: `${r.code} was cancelled.` }),
 }
 
+export function repairDeepLink(kind, id) {
+  if (kind === 'MESSAGE') return `/repair/${id}/chat`
+  if (kind === 'OFFER_RECEIVED' || kind === 'OFFERS_READY') return `/repair/${id}/quotes`
+  return `/repair/${id}`
+}
+
 export function notifyRepair(kind, requestId, extra = {}) {
   if (process.env.REPAIR_NO_NOTIFY) return
   setImmediate(async () => {
@@ -40,10 +48,12 @@ export function notifyRepair(kind, requestId, extra = {}) {
       const { rows } = await query('SELECT * FROM repair_requests WHERE id = $1', [requestId])
       const r = rows[0]
       if (!r?.user_id || extra.skipCustomer) return
-      const data = { event: `repair:${kind.toLowerCase()}`, requestId: r.id, code: r.code, status: r.status, channel: r.channel, deepLink: kind === 'MESSAGE' ? `/repair/${r.id}/chat` : `/repair/${r.id}` }
+      const data = { event: `repair:${kind.toLowerCase()}`, requestId: r.id, code: r.code, status: r.status, channel: r.channel, deepLink: repairDeepLink(kind, r.id) }
       const msg = copy(r, extra)
       const n = await notifications()
-      await n.sendNotification(r.user_id, { ...msg, type: 'REPAIR', data, app: 'customer' })
+      // A shop can request repairs from the vendor app too: push whichever of the two apps this login uses.
+      const { rows: asVendor } = await query('SELECT 1 FROM vendor_users WHERE user_id = $1 AND is_active AND deleted_at IS NULL LIMIT 1', [r.user_id])
+      await n.sendNotification(r.user_id, { ...msg, type: 'REPAIR', data, app: asVendor.length ? ['customer', 'vendor'] : 'customer' })
       try {
         const { getSocketEmitter } = await import('../../plugins/socket-emitter.js')
         getSocketEmitter()?.to(`user:${r.user_id}`).emit(data.event, { ...msg, ...data })

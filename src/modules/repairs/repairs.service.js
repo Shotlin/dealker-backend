@@ -16,7 +16,7 @@ import { logger } from '../../config/logger.js'
 import { advanceFor, canMove, computeQuote, GSTIN_RE, LINE_KINDS, money, settle, TABS, warrantyUntil } from './repairs.engine.js'
 import { claimRepairMedia, listRepairMedia } from './repairs.media.js'
 import { notifyRepair } from './repairs.notify.js'
-import { pingRepairVendors } from '../../utils/vendor-live.js'
+import { pingVendors } from '../../utils/vendor-live.js'
 
 export class RepairError extends Error {
   constructor(code, message, statusCode = 400, details = {}) {
@@ -262,7 +262,10 @@ export async function createRequest(actor, input = {}) {
       logger.warn({ err: err.message, repairId: id }, 'automatic repair offers could not be generated')
     }
   }
-  if (marketplace) pingRepairVendors({ title: 'New repair request', body: 'A customer near you needs a repair quote.', data: { requestId: id } })
+  if (marketplace) {
+    const { notifyNewRepairRequest } = await import('./repairs.market.js')
+    void notifyNewRepairRequest(id)
+  }
   return getManage(actor.kind === 'CUSTOMER' ? { kind: 'CUSTOMER', userId: actor.userId } : { kind: 'ADMIN' }, id)
 }
 
@@ -476,6 +479,12 @@ async function recordAgreedPrice(client, r, vendorId, amount, actor, note) {
   return { offerId: o[0].id, total }
 }
 
+/** A job handed to a shop by the platform: tell that shop and open the job on tap. */
+const pingAssigned = (vendorId, requestId) => pingVendors([vendorId], {
+  kind: 'repair', push: true, title: 'A repair job was assigned to you', body: 'Open it to see the device and customer.',
+  data: { requestId, jobId: requestId, event: 'repair:assigned' },
+})
+
 export const accept = (actor, id, { vendorId, technicianId, price, priceNote } = {}) => tx(async (client) => {
   platformOnly(actor)
   const r = await lock(client, id, actor)
@@ -492,7 +501,7 @@ export const accept = (actor, id, { vendorId, technicianId, price, priceNote } =
     }
   }
   await moveTo(client, r, 'ACCEPTED', actor, label, cols)
-}).then(() => { notifyRepair('ACCEPTED', id); return getManage(actor, id) })
+}).then(() => { notifyRepair('ACCEPTED', id); if (vendorId) pingAssigned(vendorId, id); return getManage(actor, id) })
 
 export const reject = (actor, id, reason) => tx(async (client) => {
   platformOnly(actor)
@@ -518,7 +527,7 @@ export const assign = (actor, id, { vendorId, technicianId, price, priceNote }) 
   }
   await patch(client, id, cols)
   await addEvent(client, id, 'ASSIGNED', `Assigned to ${vendor.name}${tech ? ` · ${tech.name}` : ''}${agreed}`, actor, { meta: { vendorId: vendor.id, technicianId: tech?.id } })
-}).then(() => getManage(actor, id))
+}).then(() => { pingAssigned(vendorId, id); return getManage(actor, id) })
 
 export const cancel = (actor, id, reason) => tx(async (client) => {
   const note = text(reason, 500)

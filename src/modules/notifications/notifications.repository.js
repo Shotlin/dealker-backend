@@ -136,8 +136,8 @@ export class NotificationsRepository {
 
   async getFcmTokens(userId, app = 'customer') {
     const { rows } = await query(
-      'SELECT token, platform FROM fcm_tokens WHERE user_id = $1 AND app = $2 AND is_active = true',
-      [userId, app]
+      "SELECT token, platform FROM fcm_tokens WHERE user_id = $1 AND app = ANY(string_to_array($2, ',')) AND is_active = true",
+      [userId, String(app)]
     )
     return rows
   }

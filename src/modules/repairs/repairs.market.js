@@ -256,7 +256,49 @@ export async function generateOffers(requestId) {
     made += rowCount
   }
   if (made) await tx(async (client) => addEvent(client, requestId, 'OFFERS', `${made} nearby repair ${made === 1 ? 'shop has' : 'shops have'} quoted`, { kind: 'SYSTEM' }, { meta: { made } }))
+  if (made) notifyRepair('OFFERS_READY', requestId, { count: made })
   return made
+}
+
+// ── new-request alerts to nearby shops ──────────────────────────────────
+
+/** Push + live pop-up for every vendor that can actually open this request (same radius rule as listIncoming). */
+export async function notifyNewRepairRequest(requestId) {
+  try {
+    const { rows } = await query(`SELECT * FROM repair_requests WHERE id = $1 AND flow = 'MARKETPLACE' AND status = 'REQUESTED'`, [requestId])
+    const req = rows[0]
+    if (!req) return
+    const s = await getSettings()
+    const { rows: items } = await query('SELECT * FROM repair_items WHERE request_id = $1 ORDER BY line_no', [requestId])
+    const { rows: own } = await query('SELECT vendor_id FROM vendor_users WHERE user_id = $1', [req.user_id])
+    const requester = new Set(own.map((r) => r.vendor_id))
+    const shopsByVendor = new Map()
+    for (const sh of await liveShops()) {
+      if (requester.has(sh.vendor_id)) continue
+      if (!shopsByVendor.has(sh.vendor_id)) shopsByVendor.set(sh.vendor_id, [])
+      shopsByVendor.get(sh.vendor_id).push(sh)
+    }
+    for (const [vendorId, shops] of shopsByVendor) {
+      const near = nearestShop(shops, req, s.search_radius_km)
+      if (!near) continue
+      pingVendors([vendorId], { kind: 'repair', push: true, ...newRequestAlert(req, items, near.distanceKm) })
+    }
+  } catch (err) {
+    logger.warn({ err: err.message, repairId: requestId }, 'new repair request alert failed (non-critical)')
+  }
+}
+
+/** What a shop may see before it wins the job (same fields as vendorRequestView): first name and device, never phone or address. */
+export function newRequestAlert(req, items, distanceKm) {
+  const customerName = String(req.customer_name || 'Customer').trim().split(/\s+/)[0]
+  const first = items[0] || {}
+  const device = items.length > 1 ? `${items.length} devices` : [first.brand, first.model].filter(Boolean).join(' ') || 'a device'
+  const issue = items.length > 1 ? '' : TITLES[first.problem_category] || ''
+  return {
+    title: `New repair request: ${device}`,
+    body: [customerName, issue, distanceKm != null ? `${distanceKm} km away` : req.customer_pincode].filter(Boolean).join(' · '),
+    data: { requestId: req.id, event: 'repair:new_request', customerName, device },
+  }
 }
 
 // ── vendor: incoming requests and hand-written quotes ───────────────────
@@ -427,6 +469,8 @@ export async function placeOffer(actor, requestId, input = {}) {
     await addEvent(client, requestId, 'OFFERS', `A repair shop sent a quote — ₹${q.total}`, actor, { meta: { vendorId, total: q.total } })
     return o[0]
   })
+  const { rows: shop } = await query('SELECT name FROM vendors WHERE id = $1', [vendorId])
+  notifyRepair('OFFER_RECEIVED', requestId, { shop: shop[0]?.name, total: Number(out.total) })
   return serializeOffer(out)
 }
 
@@ -518,7 +562,7 @@ export async function selectOffer(actor, requestId, offerId, input = {}) {
     address = [a.address_line1, a.address_line2, a.landmark, a.city, a.state, a.pincode].filter(Boolean).join(', ')
   }
 
-  const vendorName = await tx(async (client) => {
+  const chosen = await tx(async (client) => {
     const r = await lock(client, requestId, actor)
     if (r.flow !== 'MARKETPLACE') throw new RepairError('INVALID_STATE', 'This request does not use quotes', 409)
     if (r.status !== 'REQUESTED') throw new RepairError('INVALID_STATE', 'An offer has already been chosen or the request is closed', 409)
@@ -546,9 +590,14 @@ export async function selectOffer(actor, requestId, offerId, input = {}) {
     }, { offerId, vendorId: o.vendor_id, total: Number(o.total), fulfilment })
     if (slot) await addEvent(client, requestId, 'PICKUP_SCHEDULED', 'Pickup scheduled', actor, { meta: { slot: slot.toISOString() } })
     if (appointment) await addEvent(client, requestId, 'APPOINTMENT_BOOKED', 'Shop appointment booked', actor, { meta: { at: appointment.toISOString() } })
-    return o.vendor_name
+    return { vendorId: o.vendor_id, vendorName: o.vendor_name, total: Number(o.total), code: r.code, customer: String(r.customer_name || 'Customer').trim().split(/\s+/)[0] }
   })
-  logger.info({ requestId, offerId, vendorName }, 'repair offer selected')
+  logger.info({ requestId, offerId, vendorName: chosen.vendorName }, 'repair offer selected')
+  pingVendors([chosen.vendorId], {
+    kind: 'repair', push: true, title: 'Your repair quote was chosen',
+    body: `${chosen.code}: ${chosen.customer} accepted ₹${chosen.total.toLocaleString('en-IN')}.`,
+    data: { requestId, jobId: requestId, event: 'repair:offer_selected' },
+  })
   notifyRepair('ACCEPTED', requestId, { skipCustomer: true })
   return getManage(actor, requestId)
 }
