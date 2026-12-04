@@ -131,7 +131,8 @@ function cleanItems(raw, max) {
     const warranty = i.warrantyStatus ?? 'UNKNOWN'
     if (!WARRANTY.includes(warranty)) throw new RepairError('VALIDATION', `Device ${idx + 1}: unknown warranty status`, 422)
     let imei = text(i.imeiSerial, 30).toUpperCase() || null
-    if (imei) {
+    // The apps send only the last 4 IMEI digits (not unique); staff may still record a full IMEI / serial.
+    if (imei && !/^\d{4}$/.test(imei)) {
       if (!/^[A-Z0-9-]{5,30}$/.test(imei)) throw new RepairError('VALIDATION', `Device ${idx + 1}: IMEI / serial looks wrong`, 422)
       if (seen.has(imei)) throw new RepairError('VALIDATION', `IMEI / serial ${imei} is listed twice`, 422)
       seen.add(imei)
@@ -215,7 +216,7 @@ export async function createRequest(actor, input = {}) {
   }
 
   // A physical device can only be in one live repair at a time.
-  const imeis = items.map((i) => i.imei).filter(Boolean)
+  const imeis = items.map((i) => i.imei).filter((v) => v && v.length > 4)
   if (imeis.length) {
     const { rows } = await query(
       `SELECT i.imei_serial, r.code FROM repair_items i JOIN repair_requests r ON r.id = i.request_id
@@ -804,7 +805,14 @@ export const reopen = (actor, id, { reason, itemIds } = {}) => tx(async (client)
   await moveTo(client, r, 'IN_REPAIR', actor, 'Warranty claim — reopened for rework', {
     reopened_count: r.reopened_count + 1, completed_at: null, decision_note: note, sla_repair_due: new Date(Date.now() + s.sla_repair_hours * 3600_000),
   }, { reason: note, itemIds: ids })
-}).then(() => getManage(actor, id))
+  return { vendorId: r.assigned_vendor_id, code: r.code, note }
+}).then((claim) => {
+  if (claim.vendorId) pingVendors([claim.vendorId], {
+    kind: 'repair', push: true, title: `Repair claim: ${claim.code}`, body: claim.note.slice(0, 120),
+    data: { requestId: id, jobId: id, event: 'repair:claim' },
+  })
+  return getManage(actor, id)
+})
 
 // ── payments ────────────────────────────────────────────────────────────
 

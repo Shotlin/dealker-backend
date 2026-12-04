@@ -30,6 +30,8 @@ const SELL_ALERT_EVENTS = new Set([
  */
 export function resolveAlertProfile({ app = 'customer', type = '', data = {}, channelId, sound }) {
   if (channelId) return { channelId, sound: sound || 'default' } // explicit caller choice wins
+  // Repair alerts ring the repair sound in both apps (each creates the `vendor_repairs` channel), including the requester's.
+  if (String(type).toUpperCase() === 'REPAIR') return VENDOR_ALERTS.repair
   if (app !== 'vendor') return { ...CUSTOMER_CHANNEL, ...(sound ? { sound } : {}) }
   const t = String(type).toUpperCase()
   const kind = String(data?.kind || '').toLowerCase()
