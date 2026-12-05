@@ -118,4 +118,16 @@ d('vendor orders inbox (real database)', () => {
     expect(res.paymentConfirmed).toBe(true)
     expect((await one('SELECT payment_status FROM orders WHERE id = $1', [orderId])).payment_status).toBe('PARTIALLY_PAID')
   })
+
+  it('the vendor accepts a part-paid order with no other approval, then packs once the invoice is on file', async () => {
+    const soId = await order({ status: 'ORDER_PLACED', paid: 'PARTIALLY_PAID' })
+    const { SellerOrdersService } = await import('../../src/modules/seller-orders/seller-orders.service.js')
+    const svc = new SellerOrdersService()
+    await svc.updateStatus(soId, U.v, 'CONFIRMED')
+    await expect(svc.updateStatus(soId, U.v, 'PACKED')).rejects.toMatchObject({ code: 'INVOICE_REQUIRED' })
+    await q(`UPDATE seller_orders SET invoice_file_path = 'x.pdf', invoice_uploaded_at = NOW() WHERE id = $1`, [soId])
+    await svc.updateStatus(soId, U.v, 'PACKED')
+    const so = await one('SELECT so.status, o.payment_status FROM seller_orders so JOIN orders o ON o.id = so.order_id WHERE so.id = $1', [soId])
+    expect(so).toEqual({ status: 'PACKED', payment_status: 'PARTIALLY_PAID' })
+  })
 })
