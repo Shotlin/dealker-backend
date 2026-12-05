@@ -16,7 +16,7 @@ import { requireVendorScope, isPlatformUser } from '../../middlewares/vendor-sco
 import fs from 'node:fs'
 import * as svc from './sell-requests.service.js'
 import * as xp from './exchange-programs.service.js'
-import { assertExchangeNearby, resolveCoords, vendorExchangeNearby, radiusKm, productIsVendorOwned } from './exchange-radius.js'
+import { assertExchangeNearby, resolveCoords, vendorExchangeNearby, radiusKm, productIsVendorOwned, exchangeReach } from './exchange-radius.js'
 import * as evidence from './evidence.service.js'
 import * as qc from './request-qc.service.js'
 import { catalogue } from './qc-checklist.js'
@@ -86,10 +86,13 @@ function customerRoutes(scopeKind) {
       }))
       fastify.get('/for-product/:productId', { preHandler: tryAuth, schema: { params: prodParams, querystring: coordQuery } }, wrap(async (request) => {
         const info = await xp.forProduct(request.params.productId)
-        if (!info.eligible || !(await productIsVendorOwned(request.params.productId))) return ok(info)
-        // Vendor product: the exchange offer only shows within the radius of a seller of this product.
-        try { await assertExchangeNearby(request.params.productId, await resolveCoords(request)) } catch { return ok({ eligible: false, types: [], maxValue: 0 }) }
-        return ok(info)
+        if (!info.eligible) return ok({ ...info, reason: info.reason || 'NOT_OFFERED' })
+        if (!(await productIsVendorOwned(request.params.productId))) return ok(info)
+        // Vendor product: the exchange offer only shows within the radius (default 5 km) of a live seller of it.
+        // `reason` + `nearestKm` say why it is hidden, so "exchange missing on X" can be checked in one request.
+        const reach = await exchangeReach(request.params.productId, await resolveCoords(request))
+        if (!reach.ok) return ok({ eligible: false, types: [], maxValue: 0, reason: reach.reason, nearestKm: reach.nearestKm ?? null, radiusKm: reach.radiusKm })
+        return ok({ ...info, nearestKm: reach.nearestKm, radiusKm: reach.radiusKm })
       }))
       // The exchange flow's data: accepted device types (with the questions each needs) and their models.
       fastify.get('/options/:productId', { preHandler: auth, schema: { params: prodParams, querystring: coordQuery } }, wrap(async (request) => {

@@ -152,13 +152,13 @@ async function productPrice(productId) {
  * accepted and what they normally fetch (taken from the live catalogue, capped at the programme's share of the price).
  */
 export async function forProduct(productId) {
-  const none = { eligible: false, types: [], maxValue: 0 }
+  const none = (reason) => ({ eligible: false, types: [], maxValue: 0, reason })
   const product = await productPrice(productId)
-  if (!product) return none
+  if (!product) return none('PRODUCT_OFF')
   const { rows: s } = await query('SELECT enabled FROM sell_settings WHERE id = TRUE')
-  if (!s[0]?.enabled) return none
+  if (!s[0]?.enabled) return none('EXCHANGE_OFF')
   const programs = await programsFor(productId)
-  if (!programs.length) return none
+  if (!programs.length) return none('NO_PROGRAMME')
   const cap = Math.max(...programs.map((p) => (product.price * num(p.max_value_pct)) / 100))
   const keys = [...new Set(programs.flatMap((p) => p.device_types))]
   const { rows: types } = await query('SELECT * FROM exchange_device_types WHERE key = ANY($1::text[]) AND is_active = TRUE ORDER BY sort_order, label', [keys])
@@ -173,7 +173,7 @@ export async function forProduct(productId) {
     const limit = (product.price * pct) / 100
     return { ...serializeType(t), models: r.models, upTo: Math.round(Math.min(num(r.top), limit)), typical: Math.round(Math.min(num(r.mid), limit)), from: Math.round(Math.min(num(r.low), limit)) }
   })
-  if (!out.length) return none
+  if (!out.length) return none('NO_PRICED_MODELS')
   return { eligible: true, types: out, maxValue: Math.round(Math.min(cap, Math.max(...out.map((t) => t.upTo)))), price: product.price }
 }
 

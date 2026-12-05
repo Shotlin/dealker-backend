@@ -148,6 +148,26 @@ d('exchange programs (real database)', () => {
     })).rejects.toMatchObject({ code: 'INVALID_IMEI' })
   })
 
+  it('5 km rule: says how far the nearest live seller is and why exchange is hidden', async () => {
+    const radius = await import('../../src/modules/sell-requests/exchange-radius.js')
+    await q(`UPDATE shop_products SET approval_status='APPROVED', listing_status='ACTIVE', is_available=TRUE, stock_quantity=1, sell_b2c=TRUE WHERE id=$1`, [F.listing])
+    // shop pin is 22.5, 88.3; 0.03° of latitude ≈ 3.3 km, 0.1° ≈ 11 km
+    const near = await radius.exchangeReach(F.pHead, { lat: 22.53, lng: 88.3 })
+    expect(near.ok).toBe(true)
+    expect(near.nearestKm).toBeGreaterThan(3)
+    expect(near.nearestKm).toBeLessThan(3.6)
+    expect(await radius.exchangeReach(F.pHead, { lat: 22.6, lng: 88.3 })).toMatchObject({ ok: false, reason: 'TOO_FAR' })
+    expect(await radius.exchangeReach(F.pHead, null)).toMatchObject({ ok: false, reason: 'NO_LOCATION' })
+    // a B2B-only (wholesale) listing cannot unlock a customer exchange
+    await q(`UPDATE shop_products SET sell_b2c=FALSE WHERE id=$1`, [F.listing])
+    expect(await radius.exchangeReach(F.pHead, { lat: 22.53, lng: 88.3 })).toMatchObject({ ok: false, reason: 'NO_LIVE_SELLER' })
+    await q(`UPDATE shop_products SET sell_b2c=TRUE, stock_quantity=0 WHERE id=$1`, [F.listing])
+    expect(await radius.exchangeReach(F.pHead, { lat: 22.53, lng: 88.3 })).toMatchObject({ ok: false, reason: 'NO_LIVE_SELLER' })
+    await q(`UPDATE shop_products SET stock_quantity=1 WHERE id=$1`, [F.listing])
+    await expect(radius.assertExchangeNearby(F.pHead, { lat: 22.6, lng: 88.3 })).rejects.toMatchObject({ code: 'NOT_ELIGIBLE' })
+    await expect(radius.assertExchangeNearby(F.pHead, { lat: 22.51, lng: 88.3 })).resolves.toBeUndefined()
+  })
+
   it('inactive programmes stop applying; deleting works', async () => {
     await xp.updateProgram(F.program, { isActive: false })
     expect((await xp.forProduct(F.pHead)).eligible).toBe(false)

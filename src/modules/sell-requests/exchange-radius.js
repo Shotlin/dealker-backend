@@ -30,6 +30,7 @@ export async function resolveCoords(request, extra = {}) {
   if (userId) {
     const { rows } = await query(
       `SELECT lat, lng FROM addresses WHERE user_id = $1 AND deleted_at IS NULL AND lat IS NOT NULL AND lng IS NOT NULL
+          AND NOT (lat = 0 AND lng = 0)
         ORDER BY is_default DESC NULLS LAST, updated_at DESC LIMIT 1`, [userId])
     const fromAddress = rows[0] && validCoords(rows[0].lat, rows[0].lng)
     if (fromAddress) return fromAddress
@@ -46,7 +47,7 @@ const LIVE_VENDOR_EXCHANGE = `
   p.owner_type = 'VENDOR' AND p.exchange_enabled = TRUE AND p.is_active = TRUE AND p.deleted_at IS NULL
   AND c.exchange_enabled = TRUE AND c.deleted_at IS NULL
   AND sp.deleted_at IS NULL AND sp.is_available = TRUE AND sp.stock_quantity > 0
-  AND sp.approval_status = 'APPROVED' AND sp.listing_status = 'ACTIVE'
+  AND sp.approval_status = 'APPROVED' AND sp.listing_status = 'ACTIVE' AND sp.sell_b2c IS NOT FALSE
   AND s.is_active = TRUE AND s.deleted_at IS NULL AND s.lat IS NOT NULL AND s.lng IS NOT NULL`
 
 /** Is there a vendor offering exchange within the radius of these coordinates? (optionally for one product) */
@@ -65,13 +66,42 @@ export async function vendorExchangeNearby(coords, { productId = null } = {}) {
 }
 
 /**
+ * Distance (km, straight line) from these coordinates to the nearest live seller of this product that offers
+ * exchange, or null when no seller of it can offer exchange at all (paused, out of stock, B2B-only, no shop pin).
+ */
+export async function nearestSellerKm(coords, productId) {
+  if (!coords) return null
+  const { rows } = await query(
+    `SELECT MIN(${HAV}) AS km FROM shop_products sp
+       JOIN products p ON p.id = sp.product_id
+       JOIN categories c ON c.id = p.category_id
+       JOIN shops s ON s.id = sp.shop_id
+      WHERE ${LIVE_VENDOR_EXCHANGE} AND p.id = $3`, [coords.lat, coords.lng, productId])
+  const v = rows[0]?.km
+  return v == null ? null : Number(v)
+}
+
+/**
+ * Why exchange is (not) shown for a vendor product at these coordinates. One distance query.
+ * @returns {Promise<{ok:boolean, reason?:'NO_LOCATION'|'NO_LIVE_SELLER'|'TOO_FAR', nearestKm?:number, radiusKm:number}>}
+ */
+export async function exchangeReach(productId, coords) {
+  const km = await radiusKm()
+  if (!coords) return { ok: false, reason: 'NO_LOCATION', radiusKm: km }
+  const nearest = await nearestSellerKm(coords, productId)
+  if (nearest == null) return { ok: false, reason: 'NO_LIVE_SELLER', radiusKm: km }
+  const nearestKm = Math.round(nearest * 10) / 10
+  return nearest <= km ? { ok: true, nearestKm, radiusKm: km } : { ok: false, reason: 'TOO_FAR', nearestKm, radiusKm: km }
+}
+
+/**
  * Throws NOT_ELIGIBLE when the product is vendor-owned and no seller of it is within the radius.
  * Dealkr-owned products pass (the radius is a vendor-offer rule).
  */
 export async function assertExchangeNearby(productId, coords) {
   const { rows } = await query('SELECT owner_type FROM products WHERE id = $1', [productId])
   if (rows[0]?.owner_type !== 'VENDOR') return
-  if (!(await vendorExchangeNearby(coords, { productId }))) {
+  if (!(await exchangeReach(productId, coords)).ok) {
     throw new SellError('NOT_ELIGIBLE', 'Exchange is only available within a few km of the seller', 404)
   }
 }
