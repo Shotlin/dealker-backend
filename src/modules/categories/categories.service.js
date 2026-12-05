@@ -5,6 +5,7 @@ import { logger } from '../../config/logger.js'
 import { normalizeCloudinaryDeliveryUrl } from '../../config/cloudinary.js'
 import { AllocationService } from '../allocation/allocation.service.js'
 import { AllocationRepository } from '../allocation/allocation.repository.js'
+import { withMarketplaceShops } from '../products/marketplace-shops.js'
 
 const CACHE_KEY_ALL = 'categories:all'
 const CACHE_TTL = 1800 // 30 minutes
@@ -27,6 +28,7 @@ export class CategoriesService {
    *   - null      staff/admin (no customer context): unscoped
    *   - shopIds   a guest's signed storefront token: exactly those shops
    *   - [primary] a signed-in customer's primary allocation
+   * (customers and guests also get every vendor shop with live listings)
    *   - []        nothing resolved: an empty page, never the master catalogue
    *
    * Errors are logged and treated as "no shop" (fail closed).
@@ -35,6 +37,10 @@ export class CategoriesService {
    * @returns {Promise<string[]|null>}
    */
   async _resolveAllocatedShopIds(customerContext) {
+    return withMarketplaceShops(await this._resolveBaseShopIds(customerContext))
+  }
+
+  async _resolveBaseShopIds(customerContext) {
     if (!customerContext) return null
     if (Array.isArray(customerContext.shopIds)) return customerContext.shopIds
     if (!customerContext.userId) return null
