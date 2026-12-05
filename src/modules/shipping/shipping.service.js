@@ -6,6 +6,7 @@
  * @module modules/shipping/shipping.service
  */
 
+import { orderDelivered } from '../../utils/live-alerts.js'
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { encryptSecret, decryptSecret } from '../../utils/encryption.js'
@@ -291,6 +292,7 @@ export class ShippingService {
         // Map external status into seller-order fulfilment — never blindly.
         if (tracked.status === 'DELIVERED') {
           await query(`UPDATE seller_orders SET status = 'DELIVERED', delivered_at = NOW(), fulfilment_status = 'DELIVERED', updated_at = NOW() WHERE id = $1 AND status NOT IN ('DELIVERED', 'CLOSED', 'CANCELLED')`, [shipment.seller_order_id])
+          await orderDelivered({ sellerOrderId: shipment.seller_order_id })
         } else if (tracked.status === 'IN_TRANSIT' || tracked.status === 'OUT_FOR_DELIVERY') {
           await query(`UPDATE seller_orders SET status = 'OUT_FOR_DELIVERY', updated_at = NOW() WHERE id = $1 AND status IN ('SHIPPED', 'READY_TO_SHIP')`, [shipment.seller_order_id])
         }
@@ -361,6 +363,7 @@ export class ShippingService {
       await query(`UPDATE shipments SET status = $2, provider_status = $3, updated_at = NOW() WHERE id = $1`, [shipment.id, mapped, payload.current_status || payload.status])
       if (mapped === 'DELIVERED') {
         await query(`UPDATE seller_orders SET status = 'DELIVERED', delivered_at = NOW(), fulfilment_status = 'DELIVERED', updated_at = NOW() WHERE id = $1 AND status NOT IN ('DELIVERED','CLOSED','CANCELLED')`, [shipment.seller_order_id])
+        await orderDelivered({ sellerOrderId: shipment.seller_order_id })
       }
     }
     return { matched: true, status: mapped }

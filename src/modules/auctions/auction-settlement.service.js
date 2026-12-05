@@ -14,6 +14,7 @@
  * @module modules/auctions/auction-settlement.service
  */
 
+import { auctionLive } from '../../utils/live-alerts.js'
 import { getClient, query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { WalletRepository } from '../wallet/wallet.repository.js'
@@ -240,12 +241,15 @@ async function activateLocked(client, a, post, actor = {}) {
   a.status = 'LIVE'
   await logEvent(client, a.id, 'STARTED', actor, {})
   post.push(async () => {
+    auctionLive(a)
     await broadcastState(a)
     await emitToRoom('hq:global', 'auction:admin_event', { type: 'STARTED', auction_id: a.id, auction_number: a.auction_number })
     const { rows } = await query('SELECT user_id FROM auction_watchers WHERE auction_id = $1', [a.id])
+    // B2B auctions are bid on from the vendor app, so that is the phone to ring.
+    const app = a.audience === 'B2C' ? 'customer' : 'vendor'
     for (const r of rows) {
       await notifyUser(r.user_id, {
-        title: 'Auction is live', body: `${a.title} — bidding has started.`,
+        app, title: 'Auction is live', body: `${a.title} — bidding has started.`,
         data: { event: 'auction:started', auction_id: a.id },
       })
     }

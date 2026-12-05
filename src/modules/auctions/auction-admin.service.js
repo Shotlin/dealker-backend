@@ -9,6 +9,7 @@
  * @module modules/auctions/auction-admin.service
  */
 
+import { auctionApproved } from '../../utils/live-alerts.js'
 import crypto from 'node:crypto'
 import { query } from '../../config/database.js'
 import { fromPaise, toPaise, validateFee } from './auction-engine.js'
@@ -346,10 +347,12 @@ export async function approveAuction(actor, id) {
     if (a.status !== 'PENDING_APPROVAL') throw new AuctionError('INVALID_STATE', `Cannot approve an auction that is ${a.status}`, 409)
     await toScheduled(client, a, actor, 'APPROVED')
     await client.query('UPDATE auctions SET approved_by = $2, approved_at = NOW() WHERE id = $1', [a.id, actor.userId])
-    return serializeAdmin(a)
+    return { ...serializeAdmin(a), alert: { id: a.id, vendor_id: a.vendor_id, title: a.title } }
   })
   await startDueAuctions()
-  return fresh(out.id)
+  const now = await fresh(out.id)
+  if (now.status === 'SCHEDULED') auctionApproved(out.alert) // already LIVE → the "is live" alert covers it
+  return now
 }
 
 export async function rejectAuction(actor, id, reason) {

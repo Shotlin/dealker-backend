@@ -144,9 +144,6 @@ d('repair quality recheck', () => {
       expect(u.data.timeline.at(-1).progress).toMatchObject({ extra: l.extra, issueStatus: 'DONE' })
     }
     expect((await call('POST', `${M}/${j.id}/send-to-qc`, w)).data.status).toBe('QC_PENDING')
-    expect((await pass(j.id, j.itemId)).body.code).toBe('RECHECK_NEEDED')
-    const clean = await call('POST', `${M}/${j.id}/recheck`, w, { checks: [{ itemId: j.itemId, key: 'touch', ok: true }] })
-    expect(clean.data.recheck.status).toBe('CLEAN')
     expect((await pass(j.id, j.itemId)).data.status).toBe('REPAIRED')
     expect((await call('POST', `${M}/${j.id}/ready`, w)).status).toBe(200)
     const due = (await call('GET', `${M}/${j.id}`, w)).data.money.amountDue

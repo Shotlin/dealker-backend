@@ -5,12 +5,14 @@
  * so extra instances or retries can never double-apply.
  */
 import { logger } from '../config/logger.js'
+import { announceCampaignsStartingToday } from '../utils/live-alerts.js'
 import { CampaignsService } from '../modules/promo-campaigns/campaigns.service.js'
 
 const svc = new CampaignsService()
 let handle = null
 
 async function run() {
+  await announceCampaignsStartingToday() // never throws
   try {
     const r = await svc.tick()
     if (r.started || r.ended || r.failed) logger.info({ action: 'promo_campaign_tick', ...r }, 'Promo campaign tick did work')

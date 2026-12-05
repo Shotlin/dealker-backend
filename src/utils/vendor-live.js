@@ -40,10 +40,14 @@ export function pingVendors(vendorIds, { kind, title, body, data = {}, push = fa
     try {
       const userIds = await vendorUserIds(vendorIds)
       if (!userIds.length) return
-      const { getSocketEmitter } = await import('../plugins/socket-emitter.js')
-      const emitter = getSocketEmitter()
-      const payload = { kind, title, body, ...data, at: Date.now() }
-      for (const id of userIds) emitter.to(`user:${id}`).emit('vendor:refresh', payload)
+      try {
+        const { getSocketEmitter } = await import('../plugins/socket-emitter.js')
+        const emitter = getSocketEmitter()
+        const payload = { kind, title, body, ...data, at: Date.now() }
+        for (const id of userIds) emitter.to(`user:${id}`).emit('vendor:refresh', payload)
+      } catch (err) {
+        logger.debug({ err: err.message, kind }, 'vendor socket ping failed (push still sent)')
+      }
       if (push && title) {
         const n = await notifications()
         await Promise.allSettled(userIds.map((id) => n.sendNotification(id, {

@@ -1,4 +1,5 @@
 import { createUnits, ensureUnits } from '../listing-units/units.service.js'
+import { productLive } from '../../utils/live-alerts.js'
 import { query, getClient } from '../../config/database.js'
 import { QcService } from '../qc/qc.service.js'
 import { SubscriptionsService } from '../subscriptions/subscriptions.service.js'
@@ -350,10 +351,12 @@ export const listingsService = {
       const { rows } = await query(`SELECT qc_status FROM shop_products WHERE id = $1 AND deleted_at IS NULL`, [id])
       if (rows[0] && rows[0].qc_status !== 'QC_PASSED') throw err(409, 'QC must pass before this listing can be approved', 'QC_NOT_PASSED')
     }
+    const { rows: [before] } = await query(`SELECT approval_status FROM shop_products WHERE id = $1`, [id])
     const { rowCount } = await query(
       `UPDATE shop_products SET approval_status='APPROVED', approved_at=NOW(), approved_by=$2, rejection_reason=NULL, updated_at=NOW() WHERE id=$1 AND deleted_at IS NULL`, [id, actorId])
     if (!rowCount) throw err(404, 'Listing not found', 'NOT_FOUND')
     await this.fillHighlights(id)
+    if (before?.approval_status !== 'APPROVED') await productLive(id)
     return this.detail(id, {})
   },
 

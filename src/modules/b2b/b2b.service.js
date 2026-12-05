@@ -6,6 +6,7 @@ import { razorpay, getRazorpayKeyId, getRazorpayKeySecret } from '../../config/r
 import { logger } from '../../config/logger.js'
 import { NotificationsRepository } from '../notifications/notifications.repository.js'
 import { sendPush } from '../../utils/pushNotification.js'
+import { VENDOR_ALERTS, VENDOR_GENERAL } from '../../utils/alert-profiles.js'
 import { BULK_FROM, demandTags, matchInventory, modelKey, parseStorage } from './demand.match.js'
 import { assertInvoiceAttached, stripInvoicePath } from '../invoices/order-invoice.js'
 import { lineAdvance } from '../partial-payment/partial-payment.service.js'
@@ -105,6 +106,9 @@ async function notifyVendors(client, vendorIds, title, body, data = {}, { push =
   if (push) (client.__push ||= []).push({ vendorIds, title, body, data })
 }
 
+// Wholesale order received / completed ring like a retail order; everything else stays quiet-default.
+const B2B_ORDER_RINGS = new Set(['Offer accepted', 'Payment received', 'Payment released', 'Order closed'])
+
 async function pushVendors(items) {
   try {
     const repo = new NotificationsRepository()
@@ -112,7 +116,7 @@ async function pushVendors(items) {
       const { rows } = await query(
         `SELECT DISTINCT user_id FROM vendor_users WHERE vendor_id = ANY($1) AND is_active = true AND deleted_at IS NULL`, [vendorIds])
       for (const { user_id } of rows) {
-        for (const t of await repo.getFcmTokens(user_id, 'vendor')) await sendPush(t.token, { title, body, data, channelId: 'vendor_general' })
+        for (const t of await repo.getFcmTokens(user_id, 'vendor')) await sendPush(t.token, { title, body, data, ...(B2B_ORDER_RINGS.has(title) ? VENDOR_ALERTS.order : VENDOR_GENERAL) })
       }
     }
   } catch (e) { logger.warn({ err: e }, 'B2B push failed') } // never fail the business action over a push

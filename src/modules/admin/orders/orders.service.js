@@ -1,4 +1,5 @@
 import { notificationQueue, orderQueue } from '../../../config/bullmq.js'
+import { orderDelivered } from '../../../utils/live-alerts.js'
 import { logAdminActivity } from '../../../utils/activityLogger.js'
 import { generateInvoicePDF, generatePackingSlipPDF } from '../../../utils/invoiceGenerator.js'
 import { query as dbQuery, getClient } from '../../../config/database.js'
@@ -463,6 +464,7 @@ export class AdminOrdersService {
     }
 
     const oldStatus = await this.repository.updateStatus(orderId, newStatus, adminId, note)
+    if (newStatus === 'DELIVERED') await orderDelivered({ orderId })
 
     logAdminActivity(adminId, `Order status: ${oldStatus} → ${newStatus}`, 'order', orderId,
       { status: oldStatus }, { status: newStatus }, ip)

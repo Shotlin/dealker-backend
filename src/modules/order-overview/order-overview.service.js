@@ -1,4 +1,5 @@
 import { query, getClient } from '../../config/database.js'
+import { orderDelivered } from '../../utils/live-alerts.js'
 import * as orderExchanges from '../order-exchanges/order-exchanges.service.js'
 import { VendorSettlementsService } from '../vendor-settlements/vendor-settlements.service.js'
 import { ShippingService } from '../shipping/shipping.service.js'
@@ -239,6 +240,7 @@ export const shipmentTracking = {
       await client.query('COMMIT')
     } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e } finally { client.release() }
     if (delivered) await settlements.postSellerOrderEntries(soId).catch(() => {})
+    if (delivered) await orderDelivered({ sellerOrderId: soId })
     const so = (await query(`SELECT order_id FROM seller_orders WHERE id = $1`, [soId])).rows[0]
     if (parentNext) await announceOrderStatusById(so.order_id, parentNext)
     return orderOverview.get(so.order_id)

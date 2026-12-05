@@ -12,6 +12,7 @@
  * @module modules/promo-campaigns/campaigns.service
  */
 
+import { dealLive } from '../../utils/live-alerts.js'
 import { query, getClient } from '../../config/database.js'
 import { PricingService } from '../pricing/pricing.service.js'
 import { MerchandisingService, SECTIONS } from '../merchandising/merchandising.service.js'
@@ -298,6 +299,7 @@ export class CampaignsService {
       if (claim.section && idsForSection.length) {
         await merch.move(idsForSection, claim.section, { endsAt: claim.ends_at ? new Date(claim.ends_at).toISOString() : undefined })
       }
+      await dealLive(id)
       return this.get(id)
     } catch (e) {
       // Starting failed: undo whatever was done and put the campaign back.

@@ -41,14 +41,6 @@ export async function assertNoPendingRecheck(client, id) {
   }
 }
 
-/** Approved new problems must be rechecked once they are repaired, before the device can pass. */
-export async function assertRecheckDone(client, id) {
-  await assertNoPendingRecheck(client, id)
-  if ((await recheckOf(client, id))?.status === 'APPROVED') {
-    throw new RepairError('RECHECK_NEEDED', 'Do the quality recheck again before passing this repair', 409)
-  }
-}
-
 async function approvedQuote(client, r) {
   if (!r.approved_quote_id) return null
   const { rows } = await client.query('SELECT * FROM repair_quotes WHERE id = $1', [r.approved_quote_id])

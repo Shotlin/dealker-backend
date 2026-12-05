@@ -258,10 +258,10 @@ async function getNotifier() {
   return notifier
 }
 
-export async function notifyUser(userId, { title, body, data = {} }) {
+export async function notifyUser(userId, { title, body, data = {}, app }) {
   try {
     const svc = await getNotifier()
-    await svc.sendNotification(userId, { title, body, type: 'AUCTION', data })
+    await svc.sendNotification(userId, { title, body, type: 'AUCTION', data, app })
     await emitToRoom(`user:${userId}`, data.event || 'auction:notice', { title, body, ...data })
   } catch (err) {
     logger.warn({ err: err.message, userId }, 'auction notification failed (non-critical)')

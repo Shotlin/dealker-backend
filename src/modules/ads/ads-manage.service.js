@@ -7,6 +7,7 @@
  * @module modules/ads/ads-manage.service
  */
 
+import { campaignLive } from '../../utils/live-alerts.js'
 import { query } from '../../config/database.js'
 import { fromPaise, keywordMatches, normalizeText, toPaise } from './ads-engine.js'
 import { AdsError, getSettings, invalidateSettingsCache, IST_DAY_SQL, logEvent, withTx } from './ads.shared.js'
@@ -383,8 +384,8 @@ const setStatus = (client, c, actor, status, event, extra = {}, payload = {}) =>
     .then(() => logEvent(client, { campaignId: c.id, vendorId: c.vendor_id, actor, event, payload: { from: c.status, to: status, ...payload } }))
 
 /** DRAFT / REJECTED → PENDING_REVIEW (or straight to ACTIVE when approval isn't required). */
-export function submit(actor, id) {
-  return transition(actor, id, async (client, c) => {
+export async function submit(actor, id) {
+  const out = await transition(actor, id, async (client, c) => {
     if (!['DRAFT', 'REJECTED'].includes(c.status)) throw new AdsError('INVALID_STATE', `A ${c.status.toLowerCase().replace('_', ' ')} campaign cannot be submitted`, 409)
     const s = await getSettings(client)
     const { rows: p } = await client.query(`SELECT COUNT(*)::int AS n FROM ad_campaign_products WHERE campaign_id = $1 AND status = 'ACTIVE'`, [c.id])
@@ -399,6 +400,8 @@ export function submit(actor, id) {
       await setStatus(client, c, actor, 'PENDING_REVIEW', 'SUBMITTED')
     }
   })
+  await campaignLive(id) // silent unless it is now ACTIVE and its start date has arrived
+  return out
 }
 
 export function pause(actor, id) {
@@ -427,11 +430,13 @@ export function end(actor, id) {
   })
 }
 
-export function approve(actor, id) {
-  return transition(actor, id, async (client, c) => {
+export async function approve(actor, id) {
+  const out = await transition(actor, id, async (client, c) => {
     if (c.status !== 'PENDING_REVIEW') throw new AdsError('INVALID_STATE', 'Only campaigns pending review can be approved', 409)
     await setStatus(client, c, actor, 'ACTIVE', 'APPROVED', { reviewedBy: actor.userId, reviewedAt: new Date().toISOString() })
   })
+  await campaignLive(id)
+  return out
 }
 
 export async function reject(actor, id, reason) {

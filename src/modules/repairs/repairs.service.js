@@ -14,7 +14,7 @@
 import { getClient, query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { advanceFor, canMove, computeQuote, GSTIN_RE, LINE_KINDS, money, settle, TABS, warrantyUntil } from './repairs.engine.js'
-import { assertRecheckDone, recheckView } from './repairs.recheck.js'
+import { assertNoPendingRecheck, recheckView } from './repairs.recheck.js'
 import { claimRepairMedia, listRepairMedia } from './repairs.media.js'
 import { notifyRepair } from './repairs.notify.js'
 import { pingVendors } from '../../utils/vendor-live.js'
@@ -696,7 +696,7 @@ export const finalQc = (actor, id, { results, note } = {}) => tx(async (client) 
   staffOnly(actor)
   const r = await lock(client, id, actor)
   if (r.status !== 'QC_PENDING') throw new RepairError('INVALID_STATE', 'This repair is not waiting for QC', 409)
-  if ((Array.isArray(results) ? results : []).every((x) => x?.passed)) await assertRecheckDone(client, id)
+  if ((Array.isArray(results) ? results : []).every((x) => x?.passed)) await assertNoPendingRecheck(client, id)
   const { rows: pending } = await client.query(`SELECT * FROM repair_items WHERE request_id = $1 AND item_status = 'PENDING' FOR UPDATE`, [id])
   const res = new Map((Array.isArray(results) ? results : []).map((x) => [x.itemId, x]))
   if (pending.some((i) => !res.has(i.id)) || res.size !== pending.length) throw new RepairError('VALIDATION', 'Record a QC result for every device being repaired', 422)

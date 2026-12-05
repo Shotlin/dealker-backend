@@ -5,6 +5,7 @@
  * @module modules/orders/orders.service
  */
 
+import { orderDelivered } from '../../utils/live-alerts.js'
 import { resolvePartial } from '../partial-payment/partial-payment.service.js'
 import crypto from 'node:crypto'
 import { logger } from '../../config/logger.js'
@@ -505,6 +506,23 @@ export class OrdersService {
       }
     }
 
+    // The customer's "order placed" ring (online payments get theirs once the payment is verified).
+    if (created[0].paymentMethod === 'COD' || created[0].paymentStatus === 'PAID') {
+      try {
+        const { NotificationsService } = await import('../notifications/notifications.service.js')
+        const { NotificationsRepository } = await import('../notifications/notifications.repository.js')
+        const { buildCustomerOrderEventNotification } = await import('../notifications/customer-order-event.helper.js')
+        await new NotificationsService(new NotificationsRepository(), this.fastify).sendNotification(
+          customerId,
+          buildCustomerOrderEventNotification({
+            orderId: created[0].id, orderNumber: created[0].orderNumber, timelineType: 'ORDER_PLACED', status: 'ORDER_PLACED',
+          })
+        )
+      } catch (err) {
+        logger.warn({ err: err.message, orderId: created[0].id }, 'Order-placed notification failed (non-critical)')
+      }
+    }
+
     // Tell the vendors' apps right away (live refresh; push only once the order is genuinely confirmed).
     {
       const confirmed = created[0].paymentMethod === 'COD' || created[0].paymentStatus === 'PAID'
@@ -876,6 +894,7 @@ export class OrdersService {
    * failure is logged and never fails the transition itself.
    */
   async _runMarketplaceSideEffects(orderId, nextStatus, order, actorId) {
+    if (['DELIVERED', 'COMPLETED'].includes(nextStatus)) await orderDelivered({ orderId })
     const customerId = order.customer_id || order.customerId
     const delivered = ['DELIVERED', 'COMPLETED'].includes(nextStatus)
     const undone = ['CANCELLED', 'RETURNED', 'REFUNDED'].includes(nextStatus)

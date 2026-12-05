@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { productLive } from '../../utils/live-alerts.js'
 import { getClient } from '../../config/database.js'
 import { cacheGet, cacheSet, cacheDeletePattern } from '../../utils/cache.js'
 import { logger } from '../../config/logger.js'
@@ -1505,6 +1506,7 @@ export class ShopProductsService {
       // R23.13: SCAN-based cache invalidation after COMMIT (the
       // approval state is part of the listing payload).
       await this.invalidateShopCache(updated.shop_id)
+      if (before.approval_status !== 'APPROVED') await productLive(shopProductId)
 
       logger.info(
         {
