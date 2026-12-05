@@ -22,7 +22,7 @@ export async function createUnits(client, shopProductId, qcList, { imeis = [], a
 /** All devices of a listing in order, with their state. */
 export async function unitsOf(shopProductId) {
   const { rows } = await query(
-    `SELECT u.unit_no, u.imei, u.qc, u.qc_photos, u.qc_score, u.battery_health, u.defects, u.checked_by, u.checked_at, u.auto_filled, u.status, u.b2b_order_id, u.packed_at
+    `SELECT u.unit_no, u.imei, u.qc, u.qc_photos, u.qc_video_url, u.qc_score, u.battery_health, u.defects, u.checked_by, u.checked_at, u.auto_filled, u.status, u.b2b_order_id, u.packed_at
        FROM listing_units u WHERE u.shop_product_id = $1 ORDER BY u.unit_no`, [shopProductId])
   return rows.map((r) => ({ ...r, sold: r.status !== 'AVAILABLE' }))
 }
@@ -35,11 +35,14 @@ const brief = (u) => ({
 /** Vendor view of their own listing's devices (every state). */
 export async function vendorUnits(shopProductId) {
   await ensureUnits(shopProductId, { includeNew: true })
-  return (await unitsOf(shopProductId)).map((u) => ({ ...brief(u), imei: u.imei, qc_photos: u.qc_photos, inspected: !u.auto_filled && !!u.checked_by }))
+  return (await unitsOf(shopProductId)).map((u) => ({ ...brief(u), imei: u.imei, qc_photos: u.qc_photos, qc_video_url: u.qc_video_url, inspected: !u.auto_filled && !!u.checked_by }))
 }
 
-export async function setUnitPhotos(shopProductId, unitNo, photos) {
-  const { rowCount } = await query(`UPDATE listing_units SET qc_photos=$3 WHERE shop_product_id=$1 AND unit_no=$2 AND status='AVAILABLE'`, [shopProductId, unitNo, JSON.stringify(photos)])
+/** [videoUrl]: undefined keeps the device's video, null removes it. */
+export async function setUnitPhotos(shopProductId, unitNo, photos, videoUrl) {
+  const { rowCount } = await query(
+    `UPDATE listing_units SET qc_photos=$3, qc_video_url=CASE WHEN $4 THEN $5 ELSE qc_video_url END WHERE shop_product_id=$1 AND unit_no=$2 AND status='AVAILABLE'`,
+    [shopProductId, unitNo, JSON.stringify(photos), videoUrl !== undefined, videoUrl ?? null])
   if (!rowCount) throw err(404, 'Device not found', 'NOT_FOUND')
   return { ok: true }
 }
@@ -120,12 +123,12 @@ export const maskImei = (imei) => (imei ? `${'•'.repeat(Math.max(0, imei.lengt
  */
 export async function deviceReports(shopProductId, unitNos) {
   const { rows } = await query(
-    `SELECT u.unit_no, u.imei, u.qc, u.qc_photos, u.qc_score, u.battery_health, u.defects, u.checked_by, u.checked_at, u.auto_filled, u.status, p.name
+    `SELECT u.unit_no, u.imei, u.qc, u.qc_photos, u.qc_video_url, u.qc_score, u.battery_health, u.defects, u.checked_by, u.checked_at, u.auto_filled, u.status, p.name
        FROM listing_units u JOIN shop_products sp ON sp.id = u.shop_product_id JOIN products p ON p.id = sp.product_id
       WHERE u.shop_product_id = $1 AND u.unit_no = ANY($2)`, [shopProductId, unitNos])
   const byNo = new Map(rows.map((u) => [u.unit_no, u]))
   return unitNos.map((n) => byNo.get(n)).filter(Boolean).map((u) => ({
-    ...brief(u), report: fullReport(u), qc_photos: u.qc_photos, imei: maskImei(u.imei), product_name: u.name, inspected: !u.auto_filled && !!u.checked_by,
+    ...brief(u), report: fullReport(u), qc_photos: u.qc_photos, qc_video_url: u.qc_video_url, imei: maskImei(u.imei), product_name: u.name, inspected: !u.auto_filled && !!u.checked_by,
   }))
 }
 
@@ -283,12 +286,12 @@ export async function markPacked(orderId, sellerVendorId, unitNo, packed = true)
 /** Devices of an order (for the buyer and the seller): number, state, score and the product they belong to. */
 export async function orderUnits(orderId) {
   const { rows } = await query(
-    `SELECT u.unit_no, u.status, u.qc_score, u.defects, u.battery_health, u.packed_at, u.qc, u.qc_photos, u.imei, u.auto_filled, p.name, p.id AS product_id
+    `SELECT u.unit_no, u.status, u.qc_score, u.defects, u.battery_health, u.packed_at, u.qc, u.qc_photos, u.qc_video_url, u.imei, u.auto_filled, p.name, p.id AS product_id
        FROM listing_units u JOIN shop_products sp ON sp.id = u.shop_product_id JOIN products p ON p.id = sp.product_id
       WHERE u.b2b_order_id = $1 ORDER BY u.unit_no`, [orderId])
   return rows.map((u) => ({
     unit_no: u.unit_no, status: u.status, score: u.qc_score, defects: u.defects, battery_health: u.battery_health, packed_at: u.packed_at, chips: chipsOf(u.qc), product_id: u.product_id, product_name: u.name,
-    report: fullReport(u), qc_photos: u.qc_photos, imei: u.imei,
+    report: fullReport(u), qc_photos: u.qc_photos, qc_video_url: u.qc_video_url, imei: u.imei,
   }))
 }
 

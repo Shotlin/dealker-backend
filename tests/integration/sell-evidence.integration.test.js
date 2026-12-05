@@ -72,8 +72,12 @@ d('sell request evidence + QC', () => {
     Object.assign(process.env, {
       JWT_ACCESS_SECRET: 'x'.repeat(64), JWT_REFRESH_SECRET: 'y'.repeat(64), NODE_ENV: 'test', CORS_ORIGINS: 'http://localhost:3000',
       PRIVATE_UPLOAD_DIR: path.join(tmp, 'private'), UPLOAD_DIR: path.join(tmp, 'public'),
+      // Never reach the real media host from a test.
+      CLOUDINARY_CLOUD_NAME: '', CLOUDINARY_API_KEY: '', CLOUDINARY_API_SECRET: '',
     })
     q = (await import('../../src/config/database.js')).query
+    // .env may carry real media-host keys and overrides process.env: switch the host off here.
+    ;(await import('../../src/config/env.js')).env.CLOUDINARY_CLOUD_NAME = ''
     const { buildApp } = await import('../../src/app.js')
     app = await buildApp()
     await app.ready()
@@ -92,6 +96,32 @@ d('sell request evidence + QC', () => {
     await setSettings({ max_images: 8, max_videos: 2, max_image_mb: 12, max_video_mb: 100, qc_required_for_approval: false }).catch(() => {})
     await app?.close()
     fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  // ── video length: the server's check of the apps' 2-minute rule ────────
+  const timed = (seconds) => {
+    const box = (type, body) => { const h = Buffer.alloc(8); h.writeUInt32BE(8 + body.length, 0); h.write(type, 4, 'latin1'); return Buffer.concat([h, body]) }
+    const mvhd = Buffer.alloc(20); mvhd.writeUInt32BE(1000, 12); mvhd.writeUInt32BE(seconds * 1000, 16)
+    return Buffer.concat([box('ftyp', Buffer.from('isom0000')), box('mdat', crypto.randomBytes(4000)), box('moov', box('mvhd', mvhd))])
+  }
+
+  it('refuses a 2:01 video on every video upload route and keeps 2:00', async () => {
+    for (const base of ['/api/v1/sell-requests', '/api/v1/exchange-requests', '/api/v1/repairs']) {
+      const long = await upload(T.cust, [{ name: 'l.mp4', type: 'video/mp4', data: timed(121) }], base)
+      expect(long.body).toContain('VIDEO_TOO_LONG')
+      const ok = await upload(T.cust, [{ name: 's.mp4', type: 'video/mp4', data: timed(120) }], base)
+      expect(ok.statusCode, ok.body).toBe(201)
+    }
+    const send = (data) => {
+      const m = multipart([{ name: 'v.mp4', type: 'video/mp4', data }])
+      return app.inject({ method: 'POST', url: '/api/v1/uploads/local/video', headers: auth(T.cust.token, m.headers), payload: m.payload })
+    }
+    const long = await send(timed(121))
+    expect(long.statusCode, long.body).toBe(422)
+    expect(long.json().message).toContain('2:01')
+    const ok = await send(timed(120))
+    expect(ok.statusCode, ok.body).toBe(200)
+    expect(ok.json().data.url).toMatch(/\.mp4$/)
   })
 
   // ── uploads ───────────────────────────────────────────────────────────

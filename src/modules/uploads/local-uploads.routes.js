@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises'
 import { env } from '../../config/env.js'
 import { UploadsService } from './uploads.service.js'
 import { resolveUploadFolder } from './upload-folders.js'
+import { videoDurationSeconds, videoTooLong, videoTooLongMessage } from '../../utils/video-duration.js'
 
 export const UPLOAD_DIR = process.env.UPLOAD_DIR || path.resolve(process.cwd(), 'uploads')
 fs.mkdirSync(UPLOAD_DIR, { recursive: true })
@@ -90,22 +91,37 @@ export default async function localUploadRoutes(fastify) {
       part.file.resume()
       return reply.code(400).send({ success: false, message: 'Only MP4, MOV or WebM videos are allowed' })
     }
+    // Streamed to disk first, so size and length are checked before the video is accepted anywhere.
+    const dir = path.join(UPLOAD_DIR, new Date().toISOString().slice(0, 7))
+    await fs.promises.mkdir(dir, { recursive: true })
+    const name = `${crypto.randomUUID()}.${ext}`
+    const file = path.join(dir, name)
+    const discard = () => fs.promises.unlink(file).catch(() => {})
+    try {
+      await pipeline(part.file, fs.createWriteStream(file))
+    } catch (err) {
+      await discard()
+      throw err
+    }
+    if (part.file.truncated) {
+      await discard()
+      return reply.code(413).send({ success: false, message: 'Video is too large' })
+    }
+    const seconds = await videoDurationSeconds(file)
+    if (videoTooLong(seconds)) {
+      await discard()
+      return reply.code(422).send({ success: false, code: 'VIDEO_TOO_LONG', message: videoTooLongMessage(seconds) })
+    }
     if (cloudinaryEnabled()) {
       try {
-        const result = await cloudinaryUploads.uploadVideo(part.file, { folder: `${env.CLOUDINARY_FOLDER}/evidence` })
+        const result = await cloudinaryUploads.uploadVideo(fs.createReadStream(file), { folder: `${env.CLOUDINARY_FOLDER}/evidence` })
         return { success: true, data: { url: result.url } }
       } catch (err) {
         req.log.error({ err }, 'Evidence video upload failed')
         return reply.code(400).send({ success: false, message: 'Failed to upload video' })
+      } finally {
+        await discard()
       }
-    }
-    const dir = path.join(UPLOAD_DIR, new Date().toISOString().slice(0, 7))
-    await fs.promises.mkdir(dir, { recursive: true })
-    const name = `${crypto.randomUUID()}.${ext}`
-    await pipeline(part.file, fs.createWriteStream(path.join(dir, name)))
-    if (part.file.truncated) {
-      await fs.promises.unlink(path.join(dir, name)).catch(() => {})
-      return reply.code(413).send({ success: false, message: 'Video is too large' })
     }
     return { success: true, data: { url: `${PUBLIC_BASE}/${path.basename(dir)}/${name}` } }
   })

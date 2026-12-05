@@ -1,3 +1,4 @@
+import { videoTooLong, videoTooLongMessage } from '../../utils/video-duration.js'
 import https from 'node:https'
 
 import { success, error } from '../../utils/apiResponse.js'
@@ -58,6 +59,11 @@ export class UploadsController {
       const result = await this.service.uploadVideo(file.file, {
         folder: `${env.CLOUDINARY_FOLDER}/evidence`,
       })
+      // Older app builds use this route; Cloudinary reports the length after storing the video.
+      if (videoTooLong(result.duration)) {
+        await this.service.deleteVideo(result.publicId).catch(() => {})
+        return reply.code(422).send(error(videoTooLongMessage(result.duration), 'VIDEO_TOO_LONG'))
+      }
       return reply.code(200).send(success(result, 'Video uploaded'))
     } catch (err) {
       request.log.error({ err }, 'Video upload failed in controller')

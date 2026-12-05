@@ -66,6 +66,15 @@ suite('B2B inspected device quotations', () => {
     expect(unauthorized.statusCode).not.toBe(200)
     const saved = await call(seller, 'PUT', `/vendor/listings/${listing.id}/units/1/photos`, { photos })
     expect(saved.statusCode, saved.body).toBe(200)
+    const video = 'https://example.invalid/clip.mp4'
+    const path = `/vendor/listings/${listing.id}/units/1/photos`
+    const videoOf = async () => (await call(seller, 'GET', `/vendor/listings/${listing.id}/units`)).body
+    expect((await call(seller, 'PUT', path, { photos, videoUrl: video })).statusCode).toBe(200)
+    expect(await videoOf()).toContain(video)
+    await call(seller, 'PUT', path, { photos }) // an older app leaves the video alone
+    expect(await videoOf()).toContain(video)
+    await call(seller, 'PUT', path, { photos, videoUrl: null })
+    expect(await videoOf()).not.toContain(video)
     let res = await call(seller, 'POST', `/vendor/b2b/requirements/${requirement}/quote`, body)
     expect(res.statusCode, res.body).toBe(200); expect(res.json().data.unit_nos).toEqual([1])
     res = await call(seller, 'POST', `/vendor/b2b/requirements/${requirement}/quote`, { ...body, ...priced([2, 11000]) })

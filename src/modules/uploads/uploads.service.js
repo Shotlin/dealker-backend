@@ -112,6 +112,10 @@ export class UploadsService {
     }
   }
 
+  async deleteVideo(publicId) {
+    await cloudinary.uploader.destroy(publicId, { resource_type: 'video' })
+  }
+
   /**
    * Delete an image from Cloudinary by public_id
    * @param {string} publicId

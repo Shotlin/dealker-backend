@@ -16,6 +16,7 @@ import crypto from 'node:crypto'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { PRIVATE_DIR } from '../invoices/invoice-storage.js'
+import { videoDurationSeconds, videoTooLong, videoTooLongMessage } from '../../utils/video-duration.js'
 
 const ROOT = () => path.join(PRIVATE_DIR, 'sell-evidence')
 
@@ -92,6 +93,11 @@ export async function saveEvidence(file, { limitsFor }) {
     if (verdict.unsupported) throw new EvidenceError('UNSUPPORTED_MEDIA', verdict.unsupported)
     if (verdict.bad) throw new EvidenceError('UNSUPPORTED_MEDIA', 'This file is not a JPG, PNG, WebP, MP4, MOV or WebM file')
     if (size > limitsFor(verdict.kind)) throw new EvidenceError('TOO_LARGE', `${verdict.kind === 'VIDEO' ? 'Video' : 'Photo'} is larger than ${Math.round(limitsFor(verdict.kind) / 1048576)} MB`, 413)
+
+    if (verdict.kind === 'VIDEO') {
+      const seconds = await videoDurationSeconds(tmp)
+      if (videoTooLong(seconds)) throw new EvidenceError('VIDEO_TOO_LONG', videoTooLongMessage(seconds))
+    }
 
     const key = path.join(new Date().toISOString().slice(0, 7), `${crypto.randomUUID()}.${EXT[verdict.mime]}`)
     const dest = path.join(ROOT(), key)
