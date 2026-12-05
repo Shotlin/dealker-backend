@@ -153,6 +153,15 @@ describe('PublicThemeController — guest and signed-in customer resolve the sam
     expect(await ctrl._resolveAllocatedShopIds(req)).toEqual([])
   })
 
+  it('home sections also see approved vendor listings, own shop first (was: search only)', async () => {
+    databaseMock.query.mockResolvedValue({ rows: [{ shop_id: SHOP_B }, { shop_id: SHOP_A }] })
+    const ctrl = themeController(accountAllocationService())
+    expect(await ctrl._resolveAllocatedShopIds(guestRequest())).toEqual([SHOP_A, SHOP_B])
+    expect(await ctrl._resolveAllocatedShopIds(customerRequest())).toEqual([SHOP_A, SHOP_B])
+    // No storefront still means no products.
+    expect(await ctrl._resolveAllocatedShopIds(anonymousRequest())).toEqual([])
+  })
+
   describe('response carries the shop it was built for', () => {
     function stubQueries() {
       databaseMock.query.mockImplementation(async (sql) =>

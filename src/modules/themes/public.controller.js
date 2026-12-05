@@ -30,7 +30,9 @@ import { resolveCustomerContext } from '../products/products.controller.js'
 import {
   buildCustomerVisibilitySnippet,
   buildShopPriceJoin,
+  ProductsRepository,
 } from '../products/products.repository.js'
+import { cacheGet, cacheSet } from '../../utils/cache.js'
 
 const CACHE_TTL = 300
 // How long an expired entry may still be served (while one background refresh rebuilds it).
@@ -69,6 +71,7 @@ export class PublicThemeController {
   constructor() {
     this.feeSettingsService = new FeeSettingsService()
     this.allocationService = new AllocationService(new AllocationRepository())
+    this.productsRepository = new ProductsRepository()
   }
 
   /**
@@ -94,6 +97,30 @@ export class PublicThemeController {
    *   - [shopId, ...] otherwise
    */
   async _resolveAllocatedShopIds(request) {
+    const base = await this._resolveBaseShopIds(request)
+    if (!Array.isArray(base) || base.length === 0) return base
+    // Same as search/product lists: vendor shops with approved listings are
+    // sellable to everyone, otherwise vendor products vanish from home sections.
+    // The customer's own shop stays first (reported back as `shop_id`).
+    const extra = await this._marketplaceShopIds()
+    return extra.length ? [...new Set([...base, ...extra])] : base
+  }
+
+  async _marketplaceShopIds() {
+    const key = 'products:marketplace-shops:v1' // shared with products.service.js
+    const cached = await cacheGet(key)
+    if (Array.isArray(cached)) return cached
+    try {
+      const ids = await this.productsRepository.findMarketplaceShopIds()
+      await cacheSet(key, ids, 60)
+      return ids
+    } catch (err) {
+      logger.error({ err }, 'Failed to load marketplace shops for home feed')
+      return []
+    }
+  }
+
+  async _resolveBaseShopIds(request) {
     const customerContext = await resolveCustomerContext(request)
     if (!customerContext) return null
     if (Array.isArray(customerContext.shopIds)) {
