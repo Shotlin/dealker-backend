@@ -14,6 +14,7 @@
 import { getClient, query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { advanceFor, canMove, computeQuote, GSTIN_RE, LINE_KINDS, money, settle, TABS, warrantyUntil } from './repairs.engine.js'
+import { assertRecheckDone, recheckView } from './repairs.recheck.js'
 import { claimRepairMedia, listRepairMedia } from './repairs.media.js'
 import { notifyRepair } from './repairs.notify.js'
 import { pingVendors } from '../../utils/vendor-live.js'
@@ -321,14 +322,15 @@ function serialize(r, { actor, items = [], quotes = [], payments = [], events = 
       .map((e) => {
         const t = { id: Number(e.id), kind: e.kind, label: e.label, at: e.created_at.toISOString(), from: e.from_status, to: e.to_status }
         if ((e.kind === 'TECH_UPDATE' || e.kind === 'QC_MISMATCH') && e.meta) {
-          const { stage, issue, issueStatus, itemId, part, checks, photos, title, note } = e.meta
-          t.progress = { stage: stage ?? null, issue: issue ?? null, issueStatus: issueStatus ?? null, itemId: itemId ?? null, part: part ?? null, checks: checks ?? null, photos: photos ?? null, title: title ?? null, note: note ?? null }
+          const { stage, issue, extra, issueStatus, itemId, part, checks, photos, title, note } = e.meta
+          t.progress = { stage: stage ?? null, issue: issue ?? null, extra: extra ?? null, issueStatus: issueStatus ?? null, itemId: itemId ?? null, part: part ?? null, checks: checks ?? null, photos: photos ?? null, title: title ?? null, note: note ?? null }
         }
         if (e.kind === 'PICKUP_CREATED' && e.meta) t.pickup = e.meta
         if (e.kind === 'QC_MISMATCH_RESPONSE' && e.meta) t.response = { mismatchId: Number(e.meta.mismatchId), choice: e.meta.choice }
         return t
       }),
     media,
+    recheck: recheckView(events),
   }
   if (!customerView) out.settlement = r.commission_amount != null ? { commissionPct: num(r.commission_pct), commission: num(r.commission_amount), vendorPayable: num(r.vendor_payable) } : null
   return out
@@ -624,7 +626,7 @@ export const createQuote = (actor, id, { lines, note } = {}) => tx(async (client
   return q.total
 }).then((total) => { notifyRepair('ESTIMATE_SENT', id, { total }); return getManage(actor, id) })
 
-async function creditCheck(client, r, total) {
+export async function creditCheck(client, r, total) {
   if (!(r.payment_terms_days > 0) || !r.gstin) return
   const { rows: t } = await client.query('SELECT credit_limit FROM repair_business_terms WHERE gstin = $1 AND is_active = TRUE', [r.gstin])
   const limit = Number(t[0]?.credit_limit || 0)
@@ -694,6 +696,7 @@ export const finalQc = (actor, id, { results, note } = {}) => tx(async (client) 
   staffOnly(actor)
   const r = await lock(client, id, actor)
   if (r.status !== 'QC_PENDING') throw new RepairError('INVALID_STATE', 'This repair is not waiting for QC', 409)
+  if ((Array.isArray(results) ? results : []).every((x) => x?.passed)) await assertRecheckDone(client, id)
   const { rows: pending } = await client.query(`SELECT * FROM repair_items WHERE request_id = $1 AND item_status = 'PENDING' FOR UPDATE`, [id])
   const res = new Map((Array.isArray(results) ? results : []).map((x) => [x.itemId, x]))
   if (pending.some((i) => !res.has(i.id)) || res.size !== pending.length) throw new RepairError('VALIDATION', 'Record a QC result for every device being repaired', 422)

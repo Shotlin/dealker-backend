@@ -22,6 +22,7 @@ export const COPY = {
   ACCEPTED: (r) => ({ title: 'Repair request accepted', body: `${r.code} is accepted. We'll update you when your device is inspected.` }),
   REJECTED: (r, x) => ({ title: 'Repair request declined', body: `${r.code} could not be accepted${x.reason ? `: ${x.reason}` : '.'}` }),
   ESTIMATE_SENT: (r, x) => ({ title: 'Your repair estimate is ready', body: `${r.code}: estimate ${x.total != null ? inr(x.total) : ''}. Review and approve it to start the repair.` }),
+  RECHECK_SENT: (r, x) => ({ title: 'New problem found — approval needed', body: `${r.code}: the shop found ${x.count} more ${x.count === 1 ? 'problem' : 'problems'} (+${inr(x.total)}). Tap to approve or decline.` }),
   IN_REPAIR: (r) => ({ title: 'Repair started', body: `${r.code}: work has started on your device.` }),
   REPAIRED: (r) => ({ title: 'Your device is repaired', body: `${r.code}: repair and quality check are complete.` }),
   PICKUP_CREATED: (r) => ({ title: 'Pickup booked', body: `${r.code}: a courier is booked to collect your device. Open the app for the booking details.` }),

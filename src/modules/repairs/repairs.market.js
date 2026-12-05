@@ -733,7 +733,7 @@ export async function tracking(actor, requestId) {
   const last = new Map()
   for (const e of ev) { if (!first.has(e.kind)) first.set(e.kind, e); last.set(e.kind, e) }
   const defs = r.fulfilment ? FLOWS[r.fulfilment] : PRE_SELECTION
-  const rework = r.status === 'IN_REPAIR' && r.reworkCount > 0
+  const rework = r.status === 'IN_REPAIR' // back on the bench (rework or approved new problems): the check is not done
   const steps = defs.map(([label, kind]) => {
     // pickup booking can be corrected, so show the latest details; skipped optional steps count as done once the device is picked up
     const e = kind === 'PICKUP_CREATED' ? last.get(kind) : first.get(kind)
@@ -896,14 +896,20 @@ function cleanPart(raw) {
  * Per-issue progress ("Battery replacement — done") rides on the same event: `issue` (one of the request's issues),
  * `issueStatus`, optional `part` and `itemId`; the diagnosis screen sends `checks`.
  */
-export const addRepairUpdate = (actor, id, { stage, note, notify, mediaIds, beforeMediaIds, issue, issueStatus, itemId, part, checks } = {}) => tx(async (client) => {
+export const addRepairUpdate = (actor, id, { stage, note, notify, mediaIds, beforeMediaIds, issue, extra, issueStatus, itemId, part, checks } = {}) => tx(async (client) => {
   if (actor.kind === 'CUSTOMER') throw new RepairError('FORBIDDEN', 'Only repair staff can do this', 403)
   const r = await lock(client, id, actor)
   if (!['ACCEPTED', 'INSPECTION', 'ESTIMATE_APPROVED', 'IN_REPAIR', 'QC_PENDING', 'REPAIRED', 'READY_FOR_DELIVERY'].includes(r.status)) throw new RepairError('INVALID_STATE', 'Updates can be added while the repair is under way', 409)
   if (!UPDATE_STAGES.includes(stage)) throw new RepairError('VALIDATION', 'Choose an update type', 422)
   if (issue != null && !PROBLEMS.includes(issue)) throw new RepairError('VALIDATION', 'Unknown repair type', 422)
   if (issueStatus != null && !ISSUE_STATUSES.includes(issueStatus)) throw new RepairError('VALIDATION', 'Choose started, done or not needed', 422)
-  if (issueStatus != null && issue == null) throw new RepairError('VALIDATION', 'Say which repair this status is for', 422)
+  let extraLine = null
+  if (extra != null) {
+    const { rows } = await client.query('SELECT lines FROM repair_quotes WHERE id = $1', [r.approved_quote_id])
+    extraLine = rows[0]?.lines?.find((l) => l.extra === extra) ?? null
+    if (!extraLine) throw new RepairError('VALIDATION', 'That repair is not on this job', 422)
+  }
+  if (issueStatus != null && issue == null && extra == null) throw new RepairError('VALIDATION', 'Say which repair this status is for', 422)
   if (itemId != null) {
     const { rows } = await client.query('SELECT 1 FROM repair_items WHERE id = $1 AND request_id = $2', [itemId, id])
     if (!rows[0]) throw new RepairError('VALIDATION', 'That device is not on this request', 422)
@@ -919,11 +925,11 @@ export const addRepairUpdate = (actor, id, { stage, note, notify, mediaIds, befo
     await claimRepairMedia(client, r, actor, [...before, ...after], 'REPAIR_PROGRESS', itemId ?? null)
   }
   const visible = notify !== false
-  const head = issue && issueStatus
-    ? `${TITLES[issue]} ${{ STARTED: 'started', DONE: 'completed', NOT_NEEDED: 'not needed' }[issueStatus]}`
+  const head = (issue || extraLine) && issueStatus
+    ? `${extraLine ? extraLine.description : TITLES[issue]} ${{ STARTED: 'started', DONE: 'completed', NOT_NEEDED: 'not needed' }[issueStatus]}`
     : stage.replace(/_/g, ' ').toLowerCase().replace(/^./, (c) => c.toUpperCase())
   await addEvent(client, id, 'TECH_UPDATE', `${head}${n ? ` — ${n}` : ''}`, actor, {
-    meta: { stage, customerVisible: visible, issue: issue ?? undefined, issueStatus: issueStatus ?? undefined, itemId: itemId ?? undefined, part: cleanedPart ?? undefined, checks: cleanedChecks ?? undefined, photos: before.length || after.length ? { before, after } : undefined },
+    meta: { stage, customerVisible: visible, issue: issue ?? undefined, extra: extraLine?.extra, issueStatus: issueStatus ?? undefined, itemId: itemId ?? undefined, part: cleanedPart ?? undefined, checks: cleanedChecks ?? undefined, photos: before.length || after.length ? { before, after } : undefined },
   })
   await patch(client, id, {})
   return visible
