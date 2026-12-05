@@ -1,3 +1,4 @@
+import { hasPaidOnline } from '../../utils/payment-state.js'
 import crypto from 'node:crypto'
 import { getClient } from '../../config/database.js'
 import { orderQueue } from '../../config/bullmq.js'
@@ -441,7 +442,7 @@ export class WalletService {
       return { success: false, message: 'Order is not set for wallet payment' }
     }
 
-    if (order.paymentStatus === 'PAID') {
+    if (hasPaidOnline(order.paymentStatus)) {
       return { success: false, message: 'Order is already paid' }
     }
 

@@ -9,6 +9,7 @@
  * @module modules/seller-orders/seller-orders.routes
  */
 
+import { sellerCanAct } from '../../utils/payment-state.js'
 import { requireVendorScope, isPlatformUser } from '../../middlewares/vendor-scope.js'
 import { SellerOrdersService } from './seller-orders.service.js'
 import { shipmentTracking } from '../order-overview/order-overview.service.js'
@@ -111,7 +112,7 @@ export const sellerOrdersRoutes = async function sellerOrderRoutes(fastify) {
     handler: async (request, reply) => {
       const so = await service.getById(request.params.id, request.vendorId || null)
       if (!so) return reply.status(404).send({ success: false, message: 'Seller order not found' })
-      if (String(so.payment_status).toUpperCase() !== 'PAID' && String(so.payment_method).toUpperCase() !== 'COD') {
+      if (!sellerCanAct(so)) {
         return reply.status(409).send({ success: false, code: 'NOT_PAID', message: 'The buyer has not paid yet' })
       }
       try {

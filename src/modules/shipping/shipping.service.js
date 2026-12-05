@@ -188,7 +188,8 @@ export class ShippingService {
 
   async createShipmentForSellerOrder(sellerOrderId, actorId = null) {
     const { rows: soRows } = await query(
-      `SELECT so.*, o.delivery_address, o.payment_method, o.payment_status
+      `SELECT so.*, o.delivery_address, o.payment_method, o.payment_status, o.payment_plan, o.amount_due,
+              (SELECT COUNT(*) FROM seller_orders x WHERE x.order_id = o.id)::int AS order_seller_count
          FROM seller_orders so JOIN orders o ON o.id = so.order_id
         WHERE so.id = $1 LIMIT 1`,
       [sellerOrderId]
@@ -207,9 +208,19 @@ export class ShippingService {
     )
     const shop = shopRows[0] || {}
     const weightGrams = Number(sellerOrder.weight_grams || items.reduce((s, i) => s + 500 * Number(i.quantity || 1), 500))
-    const codAmount = sellerOrder.payment_method === 'COD' && sellerOrder.payment_status !== 'PAID'
-      ? Number(sellerOrder.payable_to_seller || 0) + Number(sellerOrder.shipping_charge || 0)
-      : 0
+    const partialDue = sellerOrder.payment_plan === 'PARTIAL' && sellerOrder.payment_status === 'PARTIALLY_PAID'
+    if (partialDue && sellerOrder.order_seller_count > 1) {
+      // The balance is held on the shared parent order; a courier cannot be told this seller's share.
+      const err = new Error('This part-paid order has several sellers. Arrange delivery and balance collection manually.')
+      err.code = 'PARTIAL_MULTI_SELLER'
+      err.statusCode = 409
+      throw err
+    }
+    const codAmount = partialDue
+      ? Number(sellerOrder.amount_due || 0)
+      : sellerOrder.payment_method === 'COD' && sellerOrder.payment_status !== 'PAID'
+        ? Number(sellerOrder.payable_to_seller || 0) + Number(sellerOrder.shipping_charge || 0)
+        : 0
 
     const routing = await this.selectProvider({
       pickupPincode: shop.pincode,

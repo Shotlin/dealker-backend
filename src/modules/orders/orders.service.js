@@ -5,6 +5,7 @@
  * @module modules/orders/orders.service
  */
 
+import { hasPaidOnline } from '../../utils/payment-state.js'
 import { orderDelivered } from '../../utils/live-alerts.js'
 import { resolvePartial } from '../partial-payment/partial-payment.service.js'
 import crypto from 'node:crypto'
@@ -601,7 +602,8 @@ export class OrdersService {
       throw err
     }
 
-    if (order.paymentStatus === 'PAID') {
+    // An advance is real money too: marking such an order FAILED would lose track of it.
+    if (hasPaidOnline(order.paymentStatus)) {
       return { alreadyCancelled: false, paymentConfirmed: true, order }
     }
 

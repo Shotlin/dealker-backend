@@ -104,6 +104,8 @@ export class SellerOrdersService {
     const { rows } = await query(
       `SELECT so.*, o.order_number AS parent_order_number, o.payment_method,
               o.payment_status, o.delivery_address, o.customer_id,
+              o.payment_plan, o.advance_amount, o.amount_paid, o.amount_due, o.total_payable AS order_total,
+              (SELECT COUNT(*) FROM seller_orders x WHERE x.order_id = o.id)::int AS order_seller_count,
               v.name AS vendor_name, s.name AS shop_name
          FROM seller_orders so
          JOIN orders o ON o.id = so.order_id

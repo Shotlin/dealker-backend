@@ -96,4 +96,26 @@ d('vendor orders inbox (real database)', () => {
     expect(p1.data).toHaveLength(5); expect(p3.data).toHaveLength(2)
     await expect(list(null, {})).rejects.toMatchObject({ statusCode: 403 })
   })
+
+  it('a part-paid order can be accepted, shows paid / due, and a customer cancel does not lose the advance', async () => {
+    const soId = await order({ status: 'ORDER_PLACED', paid: 'PARTIALLY_PAID' })
+    const { id: orderId } = await one('SELECT order_id AS id FROM seller_orders WHERE id = $1', [soId])
+    await q(`UPDATE orders SET payment_plan = 'PARTIAL', advance_amount = 100, amount_paid = 100, amount_due = 19900 WHERE id = $1`, [orderId])
+
+    const row = (await list(U.v, { limit: 100 })).data.find((r) => r.id === soId)
+    expect(row).toMatchObject({ stage: 'NEW', awaiting_payment: false, amount_paid: 100, amount_due: 19900, shared_order: false })
+    expect(row.next_action).toMatchObject({ key: 'confirm' })
+
+    const { SellerOrdersService } = await import('../../src/modules/seller-orders/seller-orders.service.js')
+    const detail = await new SellerOrdersService().getById(soId, U.v)
+    expect(detail).toMatchObject({ payment_plan: 'PARTIAL', order_seller_count: 1 })
+    expect(Number(detail.amount_paid)).toBe(100)
+    expect(Number(detail.amount_due)).toBe(19900)
+
+    const { OrdersService } = await import('../../src/modules/orders/orders.service.js')
+    const { OrdersRepository } = await import('../../src/modules/orders/orders.repository.js')
+    const res = await new OrdersService(new OrdersRepository()).cancelOrder(U.cust, orderId, 'Payment gateway failed to launch')
+    expect(res.paymentConfirmed).toBe(true)
+    expect((await one('SELECT payment_status FROM orders WHERE id = $1', [orderId])).payment_status).toBe('PARTIALLY_PAID')
+  })
 })

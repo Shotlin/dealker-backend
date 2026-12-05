@@ -1,3 +1,4 @@
+import { hasPaidOnline } from '../../utils/payment-state.js'
 import crypto from 'node:crypto'
 import RazorpaySdk from 'razorpay'
 import { logger } from '../../config/logger.js'
@@ -95,7 +96,7 @@ export class PaymentsService {
       return { success: false, message: 'Order is not set for online payment' }
     }
 
-    if (order.paymentStatus === 'PAID') {
+    if (hasPaidOnline(order.paymentStatus)) {
       return { success: false, message: 'Order is already paid' }
     }
 
@@ -400,7 +401,7 @@ export class PaymentsService {
       const { rows: sos } = await query(`SELECT vendor_id FROM seller_orders WHERE order_id = $1`, [order.id])
       pingVendors(sos.map((r) => r.vendor_id), {
         kind: 'order', title: 'New order received',
-        body: `Order ${order.order_number || ''} is paid and waiting — accept it to start packing.`.replace('  ', ' '),
+        body: `Order ${order.order_number || ''} ${order.payment_plan === 'PARTIAL' ? `has ₹${Number(payment.amount)} advance paid` : 'is paid'} and waiting — accept it to start packing.`.replace('  ', ' '),
         data: { orderId: order.id }, push: true,
       })
     } catch (_) { /* live ping is best-effort */ }

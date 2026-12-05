@@ -19,7 +19,7 @@ const IST = `'Asia/Kolkata'`
 
 /** SQL predicate for "this order counts as a sale". `a` = orders alias. */
 const VALID_ORDER = (a = 'o') => `(${a}.status <> 'CANCELLED'
-    AND NOT (${a}.payment_method = 'ONLINE' AND ${a}.payment_status <> 'PAID'))`
+    AND NOT (${a}.payment_method = 'ONLINE' AND ${a}.payment_status NOT IN ('PAID','PARTIALLY_PAID')))`
 
 /**
  * One row per sale in the window with every money component resolved.

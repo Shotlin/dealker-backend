@@ -39,7 +39,7 @@ export async function readInvoiceUpload(request) {
       number = String(part.value ?? '').trim().slice(0, 60) || null
     }
   }
-  if (!file || !file.buffer.length) throw fail(400, 'FILE_REQUIRED', 'Attach your invoice (PDF or photo)')
+  if (!file || !file.buffer.length) throw fail(400, 'FILE_REQUIRED', 'Attach your invoice PDF')
   return { file, number }
 }
 
@@ -68,7 +68,7 @@ export function stripInvoicePath(row) {
 export async function attachOrderInvoice(kind, orderId, vendorId, { file, number }) {
   const t = TARGETS[kind]
   const mime = sniffMime(file.buffer)
-  if (!mime || !INVOICE_TYPES[mime]) throw fail(415, 'UNSUPPORTED_FILE', 'Invoice must be a PDF, JPG, PNG or WebP file')
+  if (mime !== 'application/pdf' || !INVOICE_TYPES[mime]) throw fail(415, 'UNSUPPORTED_FILE', 'Invoice must be a PDF file')
   const params = [orderId]
   let scope = ''
   if (vendorId) { params.push(vendorId); scope = `AND ${t.owner} = $2` }

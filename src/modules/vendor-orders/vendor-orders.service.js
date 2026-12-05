@@ -12,6 +12,7 @@
  * @module modules/vendor-orders/vendor-orders.service
  */
 
+import { sellerCanAct } from '../../utils/payment-state.js'
 import { query } from '../../config/database.js'
 import * as orderExchanges from '../order-exchanges/order-exchanges.service.js'
 
@@ -20,7 +21,7 @@ export const STAGES = ['all', 'new', 'active', 'shipped', 'done', 'cancelled']
 
 // NEW = needs the vendor now. An online order the buyer has not paid for yet cannot be acted on, so it waits under ACTIVE.
 const SELLER_STAGE = `CASE
-  WHEN so.status = 'ORDER_PLACED' AND (o.payment_status = 'PAID' OR o.payment_method = 'COD') THEN 'NEW'
+  WHEN so.status = 'ORDER_PLACED' AND (o.payment_status IN ('PAID','PARTIALLY_PAID') OR o.payment_method = 'COD') THEN 'NEW'
   WHEN so.status = 'ORDER_PLACED' THEN 'ACTIVE'
   WHEN so.status IN ('CONFIRMED','PACKED','READY_TO_SHIP') THEN 'ACTIVE'
   WHEN so.status IN ('SHIPPED','OUT_FOR_DELIVERY') THEN 'SHIPPED'
@@ -50,7 +51,7 @@ export function nextAction(row) {
       READY_FOR_DELIVERY: { key: 'deliver', label: 'Hand over' },
     }[s] || null
   }
-  const payable = String(row.payment_status).toUpperCase() === 'PAID' || String(row.payment_method).toUpperCase() === 'COD'
+  const payable = sellerCanAct(row)
   if (s === 'ORDER_PLACED') return payable ? { key: 'confirm', label: 'Accept order' } : null
   if (s === 'CONFIRMED') return { key: 'pack', label: 'Mark as packed' }
   if (s === 'PACKED' || s === 'READY_TO_SHIP') return { key: 'ship', label: 'Ship it' }
@@ -66,7 +67,9 @@ const UNION = `
          (SELECT p.thumbnail_url FROM order_items oi JOIN products p ON p.id = oi.product_id WHERE oi.seller_order_id = so.id ORDER BY oi.created_at LIMIT 1) AS thumbnail,
          COALESCE(u.name, 'Customer') AS customer, o.order_channel AS channel,
          so.item_subtotal AS amount, so.payable_to_seller AS payable,
-         o.payment_method, o.payment_status, o.auction_id AS ref_id, so.delivered_at AS finished_at
+         o.payment_method, o.payment_status, o.auction_id AS ref_id, so.delivered_at AS finished_at,
+         o.amount_paid, o.amount_due,
+         (SELECT COUNT(*) FROM seller_orders x WHERE x.order_id = o.id)::int AS seller_count
     FROM seller_orders so
     JOIN orders o ON o.id = so.order_id
     LEFT JOIN users u ON u.id = o.customer_id
@@ -77,7 +80,8 @@ const UNION = `
          COALESCE((SELECT i.brand || ' ' || i.model FROM repair_items i WHERE i.request_id = r.id ORDER BY i.line_no LIMIT 1), 'Repair'),
          (SELECT COUNT(*) FROM repair_items i WHERE i.request_id = r.id)::int, NULL,
          r.customer_name, r.channel, r.approved_total, r.vendor_payable,
-         NULL, CASE WHEN r.approved_total > 0 AND r.amount_paid >= r.approved_total THEN 'PAID' ELSE 'PENDING' END, NULL, NULL
+         NULL, CASE WHEN r.approved_total > 0 AND r.amount_paid >= r.approved_total THEN 'PAID' ELSE 'PENDING' END, NULL, NULL,
+         NULL, NULL, NULL
     FROM repair_requests r
    WHERE r.assigned_vendor_id = $1`
 
@@ -120,6 +124,7 @@ export async function list(vendorId, { type = 'all', tab = 'all', q = '', page =
       kind: r.kind, id: r.id, number: r.number, parent_number: r.parent_number, status: r.raw_status, stage: r.stage,
       title: r.title, quantity: r.quantity, thumbnail: r.thumbnail, customer: r.customer, channel: r.channel,
       amount: Number(r.amount || 0), payable: Number(r.payable || 0), payment_method: r.payment_method, payment_status: r.payment_status,
+      amount_paid: Number(r.amount_paid || 0), amount_due: Number(r.amount_due || 0), shared_order: Number(r.seller_count || 0) > 1,
       ref_id: r.ref_id, created_at: r.created_at,
       awaiting_payment: r.kind !== 'REPAIR' && String(r.raw_status).toUpperCase() === 'ORDER_PLACED' && !nextAction(r),
       next_action: nextAction(r),

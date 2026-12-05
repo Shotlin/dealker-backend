@@ -1,3 +1,4 @@
+import { hasPaidOnline } from '../../../utils/payment-state.js'
 import { notificationQueue, orderQueue } from '../../../config/bullmq.js'
 import { orderDelivered } from '../../../utils/live-alerts.js'
 import { logAdminActivity } from '../../../utils/activityLogger.js'
@@ -37,6 +38,9 @@ const ALLOWED_TRANSITIONS = {
   CANCELLED: ['REFUNDED'],
   REFUNDED: [],
 }
+
+/** What the customer has actually handed over: only the advance on a partial order, never the full bill. */
+const paidSoFar = (order) => parseFloat(order.payment_status === 'PARTIALLY_PAID' ? order.amount_paid || 0 : order.total_payable)
 
 export class AdminOrdersService {
   constructor(repository, fastify) {
@@ -668,7 +672,7 @@ export class AdminOrdersService {
       throw { statusCode: 400, message: `Cannot refund an order with status ${order.status}` }
     }
 
-    if (order.payment_status !== 'PAID') {
+    if (!hasPaidOnline(order.payment_status)) {
       throw { statusCode: 400, message: 'This order was never paid — there is nothing to refund' }
     }
 
@@ -687,7 +691,7 @@ export class AdminOrdersService {
     }
 
     const payment = await this.repository.getOrderPayment(orderId)
-    const paidAmount = payment ? parseFloat(payment.amount) : parseFloat(order.total_payable)
+    const paidAmount = payment ? parseFloat(payment.amount) : paidSoFar(order)
     const hasGatewayPayment = !!(payment && payment.status === 'PAID' && payment.razorpay_payment_id)
     const refundAmount = paidAmount
 
@@ -793,9 +797,9 @@ export class AdminOrdersService {
     // same gate as `refundOrder`.
     let refundAmount = 0
     let appliedRefundTo = 'none'
-    if (refundTo && refundTo !== 'none' && order.payment_status === 'PAID') {
+    if (refundTo && refundTo !== 'none' && hasPaidOnline(order.payment_status)) {
       const payment = await this.repository.getOrderPayment(orderId)
-      const paidAmount = payment ? parseFloat(payment.amount) : parseFloat(order.total_payable)
+      const paidAmount = payment ? parseFloat(payment.amount) : paidSoFar(order)
       const hasGatewayPayment = !!(payment && payment.status === 'PAID' && payment.razorpay_payment_id)
 
       if (refundTo === 'original' && hasGatewayPayment) {
