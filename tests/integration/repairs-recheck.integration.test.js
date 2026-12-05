@@ -169,4 +169,86 @@ d('repair quality recheck', () => {
     expect(no.data.money.approvedTotal).toBe(j.total)
     expect((await pass(j.id, j.itemId)).data.status).toBe('REPAIRED')
   })
+
+  it('bulk B2B: different problems per phone, two rounds, only the new work is added, then delivery', async () => {
+    w = T.vendA
+    await q(`UPDATE repair_settings SET b2b_enabled = TRUE, max_b2b_devices = 50 WHERE id = TRUE`)
+    const phone = (model) => ({ brand: 'Apple', model, imeiSerial: imei(), problemCategories: ['BATTERY'], problemDescription: 'Drains fast' })
+    const made = await call('POST', C, T.cust, {
+      channel: 'B2B', serviceMode: 'PICKUP', marketplace: true, businessName: 'Bulk Mobiles', gstin: '29ABCDE1234F1Z5', contactPerson: 'Bulk Buyer',
+      location: { lat: 22.5726, lng: 88.3639, pincode: '700001' }, items: [phone('iPhone 14 Pro'), phone('iPhone 14 Pro'), phone('iPhone 15')],
+    })
+    expect(made.status, JSON.stringify(made.body)).toBe(201)
+    const id = made.data.id
+    const [a, b, c] = made.data.items.map((i) => i.id)
+    const offered = await call('POST', `${M}/market/incoming/${id}/offer`, w, {
+      lines: [a, b, c].map((itemId) => ({ itemId, kind: 'PART', description: 'Battery', qty: 1, unitPrice: 1000, problemCategory: 'BATTERY' })), estDaysMin: 1, estDaysMax: 3,
+    })
+    expect(offered.status, JSON.stringify(offered.body)).toBe(201)
+    const picked = await call('POST', `${C}/${id}/offers/${offered.data.id}/select`, T.cust, { fulfilment: 'SHOP_VISIT', appointmentAt: tomorrow() })
+    expect(picked.status, JSON.stringify(picked.body)).toBe(200)
+    for (const step of ['receive', 'confirm-price']) {
+      const r = await call('POST', `${M}/${id}/${step}`, w)
+      expect(r.status, JSON.stringify(r.body)).toBe(200)
+    }
+    const money = async () => (await call('GET', `${M}/${id}`, w)).data.money
+    const advance = (await money()).advanceRequired
+    if (advance) await call('POST', `${M}/${id}/payments`, w, { kind: 'ADVANCE', method: 'CASH', amount: advance, idempotencyKey: crypto.randomUUID() })
+    const started = await call('POST', `${M}/${id}/start`, w)
+    expect(started.status, JSON.stringify(started.body)).toBe(200)
+    expect((await call('POST', `${M}/${id}/send-to-qc`, w)).data.status).toBe('QC_PENDING')
+    const base = (await money()).approvedTotal
+
+    expect((await call('POST', `${M}/${id}/recheck`, w, { checks: [{ key: 'touch', ok: false, price: 100 }] })).status).toBe(422) // which phone?
+
+    const round = async (checks) => {
+      const sent = await call('POST', `${M}/${id}/recheck`, w, { checks })
+      expect(sent.status, JSON.stringify(sent.body)).toBe(200)
+      const mine = (await call('GET', `${C}/${id}`, T.cust)).data.recheck
+      expect(mine.lines.map((l) => l.itemId)).toEqual(checks.map((x) => x.itemId))
+      const ok = await call('POST', `${C}/${id}/recheck/respond`, T.cust, { recheckId: mine.id, choice: 'APPROVE' })
+      expect(ok.status, JSON.stringify(ok.body)).toBe(200)
+      expect(ok.data.status).toBe('IN_REPAIR')
+      return { total: mine.totals.extraTotal, extras: ok.data.quotes[0].lines.filter((l) => l.extra) }
+    }
+    const finishNew = async (lines) => {
+      for (const l of lines) expect((await call('POST', `${M}/${id}/update`, w, { stage: 'REPAIR_IN_PROGRESS', extra: l.extra, issueStatus: 'DONE', itemId: l.itemId })).status).toBe(200)
+      expect((await call('POST', `${M}/${id}/send-to-qc`, w)).data.status).toBe('QC_PENDING')
+    }
+    // same part on two phones, a different one on the third
+    const one = await round([
+      { itemId: a, key: 'rear_camera', ok: false, price: 100 }, { itemId: b, key: 'rear_camera', ok: false, price: 200 }, { itemId: c, key: 'front_camera', ok: false, price: 300 },
+    ])
+    expect(one.extras.map((l) => [l.itemId, l.checkKey])).toEqual([[a, 'rear_camera'], [b, 'rear_camera'], [c, 'front_camera']])
+    expect(new Set(one.extras.map((l) => l.extra)).size).toBe(3)
+    await finishNew(one.extras)
+
+    const two = await round([{ itemId: b, key: 'touch', ok: false, price: 400 }])
+    expect(two.extras).toHaveLength(4)
+    expect(two.extras.at(-1)).toMatchObject({ itemId: b, checkKey: 'touch' })
+    await finishNew(two.extras.slice(3))
+    // third round: take one of two
+    expect((await call('POST', `${M}/${id}/recheck`, w, { checks: [{ itemId: a, key: 'touch', ok: false, price: 500 }, { itemId: c, key: 'touch', ok: false, price: 600 }] })).status).toBe(200)
+    const asked = (await call('GET', `${C}/${id}`, T.cust)).data.recheck
+    const answer = (lines) => call('POST', `${C}/${id}/recheck/respond`, T.cust, { recheckId: asked.id, choice: 'APPROVE', lines })
+    expect((await answer([])).status).toBe(422)
+    expect((await answer(['nope'])).status).toBe(422)
+    const some = await answer([asked.lines[1].extra])
+    expect(some.status, JSON.stringify(some.body)).toBe(200)
+    expect(some.data.recheck.lines.map((l) => l.approved)).toEqual([false, true])
+    const extras = some.data.quotes[0].lines.filter((l) => l.extra)
+    expect(extras).toHaveLength(5)
+    expect(extras.at(-1)).toMatchObject({ itemId: c, checkKey: 'touch' })
+    await finishNew(extras.slice(4))
+    const total = Math.round((base + one.total + two.total + 600 * (1 + asked.totals.taxPct / 100)) * 100) / 100
+    expect((await money()).approvedTotal).toBe(total)
+
+    const passed = await call('POST', `${M}/${id}/qc`, w, { results: [a, b, c].map((itemId) => ({ itemId, passed: true })) })
+    expect(passed.data?.status, JSON.stringify(passed.body)).toBe('REPAIRED')
+    expect((await call('POST', `${M}/${id}/ready`, w)).status).toBe(200)
+    const due = (await money()).amountDue
+    if (due) await call('POST', `${M}/${id}/payments`, w, { kind: 'BALANCE', method: 'CASH', amount: due, idempotencyKey: crypto.randomUUID() })
+    const fin = await call('POST', `${M}/${id}/deliver`, w)
+    expect(fin.data?.status, JSON.stringify(fin.body)).toBe('COMPLETED')
+  })
 })

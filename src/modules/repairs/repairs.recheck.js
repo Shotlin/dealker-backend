@@ -27,7 +27,10 @@ export function recheckView(events) {
   const m = last.meta || {}
   const answer = events.find((e) => e.kind === 'QC_RECHECK_RESPONSE' && Number(e.meta?.recheckId) === Number(last.id))
   const status = !m.lines?.length ? 'CLEAN' : !answer ? 'PENDING' : { APPROVE: 'APPROVED', DECLINE: 'DECLINED', WITHDRAW: 'WITHDRAWN' }[answer.meta.choice]
-  return { id: Number(last.id), at: last.created_at.toISOString(), status, checked: m.checked ?? 0, note: m.note ?? null, lines: m.lines ?? [], totals: m.totals ?? null }
+  // Once approved, each line says whether the requester took it. Answers without a list took everything.
+  const taken = status === 'APPROVED' && answer.meta.approved ? new Set(answer.meta.approved) : null
+  const lines = (m.lines ?? []).map((l) => (status === 'APPROVED' ? { ...l, approved: !taken || taken.has(l.extra) } : l))
+  return { id: Number(last.id), at: last.created_at.toISOString(), status, checked: m.checked ?? 0, note: m.note ?? null, lines, totals: m.totals ?? null }
 }
 
 async function recheckOf(client, id) {
@@ -97,7 +100,7 @@ export const submitRecheck = (actor, id, { checks, note } = {}) => tx(async (cli
   }
   const p = await pricing(client, r)
   const extra = computeQuote({ lines: bad.map((b) => ({ qty: 1, unitPrice: b.price })), discountPct: p.discountPct, taxPct: p.taxPct })
-  const totals = { previousTotal: p.previousTotal, extraSubtotal: extra.subtotal, extraTax: extra.taxAmount, extraTotal: extra.total, newTotal: add(p.previousTotal, extra.total), taxPct: p.taxPct }
+  const totals = { previousTotal: p.previousTotal, extraSubtotal: extra.subtotal, extraTax: extra.taxAmount, extraTotal: extra.total, newTotal: add(p.previousTotal, extra.total), taxPct: p.taxPct, discountPct: p.discountPct }
   const stamp = Date.now().toString(36)
   const lines = bad.map((b, n) => ({ ...b, extra: `x${stamp}-${n + 1}` }))
   const label = lines.length ? `Quality recheck — ${lines.length} new problem${lines.length === 1 ? '' : 's'}, +₹${extra.total}` : 'Quality recheck — everything checked is working'
@@ -123,22 +126,29 @@ export const withdrawRecheck = (actor, id) => tx(async (client) => {
   await patch(client, id, {})
 }).then(() => getManage(actor, id))
 
-export const respondRecheck = (actor, id, { recheckId, choice, note } = {}) => tx(async (client) => {
+export const respondRecheck = (actor, id, { recheckId, choice, note, lines } = {}) => tx(async (client) => {
   if (actor.kind !== 'CUSTOMER') throw new RepairError('FORBIDDEN', 'Only the customer can decide this', 403)
   const r = await lock(client, id, actor)
   if (!['APPROVE', 'DECLINE'].includes(choice)) throw new RepairError('VALIDATION', 'Choose approve or decline', 422)
   if (recheckId == null) throw new RepairError('VALIDATION', 'Say which recheck you are answering', 422)
   if (r.status !== 'QC_PENDING') throw new RepairError('INVALID_STATE', 'This repair is no longer waiting for your answer', 409)
   const v = await pendingRecheck(client, id, recheckId)
-  const meta = { recheckId: v.id, choice, note: text(note, 300) || undefined }
-  await addEvent(client, id, 'QC_RECHECK_RESPONSE', choice === 'APPROVE' ? `Customer approved the new problems (+₹${v.totals.extraTotal})` : 'Customer declined the new problems', actor, { meta })
+  // `lines` picks which new problems to repair (their `extra` ids); without it, all of them.
+  let chosen = v.lines
+  if (choice === 'APPROVE' && lines != null) {
+    const want = new Set(Array.isArray(lines) ? lines : [])
+    chosen = v.lines.filter((l) => want.has(l.extra))
+    if (!chosen.length || chosen.length !== want.size) throw new RepairError('VALIDATION', 'Choose the problems to approve from this list', 422)
+  }
+  const meta = { recheckId: v.id, choice, note: text(note, 300) || undefined, approved: choice === 'APPROVE' ? chosen.map((l) => l.extra) : undefined }
   if (choice === 'DECLINE') {
+    await addEvent(client, id, 'QC_RECHECK_RESPONSE', 'Customer declined the new problems', actor, { meta })
     await patch(client, id, {})
     return { ...r, choice }
   }
   const p = await pricing(client, r)
   const x = computeQuote({
-    lines: v.lines.map((l) => ({ itemId: l.itemId, kind: 'OTHER', description: l.note ? `${l.label} — ${l.note}` : l.label, qty: 1, unitPrice: l.price, extra: l.extra, checkKey: l.checkKey })),
+    lines: chosen.map((l) => ({ itemId: l.itemId, kind: 'OTHER', description: l.note ? `${l.label} — ${l.note}` : l.label, qty: 1, unitPrice: l.price, extra: l.extra, checkKey: l.checkKey })),
     discountPct: p.discountPct, taxPct: p.taxPct,
   })
   const o = p.quote
@@ -146,6 +156,8 @@ export const respondRecheck = (actor, id, { recheckId, choice, note } = {}) => t
     ? { lines: o.lines, subtotal: o.subtotal, discount: o.discount_amount, taxable: o.taxable, tax: o.tax_amount }
     : { lines: [], subtotal: 0, discount: 0, taxable: 0, tax: 0 }
   const total = add(p.previousTotal, x.total)
+  const partial = chosen.length < v.lines.length
+  await addEvent(client, id, 'QC_RECHECK_RESPONSE', `Customer approved ${partial ? `${chosen.length} of ${v.lines.length}` : 'the'} new problems (+₹${x.total})`, actor, { meta })
   await creditCheck(client, r, total)
   // Only one quote may be SENT/APPROVED at a time: retire the old one first.
   await client.query(`UPDATE repair_quotes SET status = 'SUPERSEDED' WHERE request_id = $1 AND status IN ('SENT','APPROVED')`, [id])
@@ -156,12 +168,12 @@ export const respondRecheck = (actor, id, { recheckId, choice, note } = {}) => t
     [id, n[0].v, JSON.stringify([...base.lines, ...x.lines]), add(base.subtotal, x.subtotal), p.discountPct, add(base.discount, x.discountAmount),
       add(base.taxable, x.taxable), p.taxPct, add(base.tax, x.taxAmount), total, o?.note ?? null, actor.userId])
   await moveTo(client, r, 'IN_REPAIR', actor, 'New problems approved — repair continues', { approved_quote_id: q[0].id, approved_total: total }, { total })
-  return { ...r, choice }
+  return { ...r, choice, partial }
 }).then((r) => {
   if (r.assigned_vendor_id) {
     pingVendors([r.assigned_vendor_id], {
       kind: 'repair', push: true,
-      title: r.choice === 'APPROVE' ? `${r.code}: new repairs approved` : `${r.code}: new repairs declined`,
+      title: r.choice === 'APPROVE' ? `${r.code}: ${r.partial ? 'some ' : ''}new repairs approved` : `${r.code}: new repairs declined`,
       body: r.choice === 'APPROVE' ? 'Open the job and fix the new problems.' : 'Finish the original repair and hand the device over.',
       data: { requestId: id, jobId: id, event: 'repair:recheck_answer' },
     })
