@@ -551,6 +551,8 @@ export async function resolveManifestSection(section, allocatedShopIds, priceMod
     ? await getProductsByIds(productIds, allocatedShopIds, priceMode)
     : []
   const seenIds = [...manualProducts.map((p) => p.id), ...excluded]
+  // Hand-picked products are never cut off: the limit only caps automatic fill.
+  const shown = Math.max(limit, manualProducts.length)
 
   let deal = null
   let dealProducts = []
@@ -594,7 +596,9 @@ export async function resolveManifestSection(section, allocatedShopIds, priceMod
   return {
     ...section,
     ...(deal ? { deal } : {}),
-    products: products.slice(0, limit),
+    // The app also trims to merch_binding.limit, so raise it to match the picks.
+    ...(shown > limit ? { merch_binding: { ...binding, limit: shown } } : {}),
+    products: products.slice(0, shown),
   }
 }
 
