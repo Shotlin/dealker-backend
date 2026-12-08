@@ -13,7 +13,7 @@
  */
 import { getClient, query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
-import { advanceFor, canMove, computeQuote, GSTIN_RE, LINE_KINDS, money, settle, TABS, warrantyUntil } from './repairs.engine.js'
+import { advanceFor, canMove, isReturnJob, computeQuote, GSTIN_RE, LINE_KINDS, money, settle, TABS, warrantyUntil } from './repairs.engine.js'
 import { assertNoPendingRecheck, recheckView } from './repairs.recheck.js'
 import { claimRepairMedia, listRepairMedia } from './repairs.media.js'
 import { notifyRepair } from './repairs.notify.js'
@@ -326,11 +326,13 @@ function serialize(r, { actor, items = [], quotes = [], payments = [], events = 
           t.progress = { stage: stage ?? null, issue: issue ?? null, extra: extra ?? null, issueStatus: issueStatus ?? null, itemId: itemId ?? null, part: part ?? null, checks: checks ?? null, photos: photos ?? null, title: title ?? null, note: note ?? null }
         }
         if (e.kind === 'PICKUP_CREATED' && e.meta) t.pickup = e.meta
+        if (e.kind === 'DELIVERY_CREATED' && e.meta) t.pickup = e.meta
         if (e.kind === 'QC_MISMATCH_RESPONSE' && e.meta) t.response = { mismatchId: Number(e.meta.mismatchId), choice: e.meta.choice }
         return t
       }),
     media,
     recheck: recheckView(events),
+    isReturn: isReturnJob(events, items),
   }
   if (!customerView) out.settlement = r.commission_amount != null ? { commissionPct: num(r.commission_pct), commission: num(r.commission_amount), vendorPayable: num(r.vendor_payable) } : null
   return out
@@ -673,7 +675,20 @@ export const rejectEstimate = (actor, id, reason) => tx(async (client) => {
   const fee = await diagnosticDue(client, r)
   await client.query(`UPDATE repair_quotes SET status = 'REJECTED', decided_by = $2, decided_at = NOW(), decision_note = $3 WHERE request_id = $1 AND status IN ('SENT','APPROVED')`, [id, actor.userId, note])
   await moveTo(client, r, 'ESTIMATE_REJECTED', actor, 'Estimate rejected — device to be returned', { approved_total: fee, advance_required: 0, decision_note: note }, { reason: note, diagnosticFee: fee })
-}).then(() => getManage(actor, id))
+  return { vendorId: r.assigned_vendor_id, code: r.code, note }
+}).then((o) => {
+  // The shop must know straight away that the phone is coming back to the customer.
+  if (o?.vendorId) {
+    pingVendors([o.vendorId], {
+      kind: 'repair', push: true,
+      title: `${o.code}: customer declined the price`,
+      body: 'Return the phone to the customer. Open the job to book the return.',
+      data: { requestId: id, jobId: id, event: 'repair:estimate_rejected' },
+    })
+  }
+  notifyRepair('ESTIMATE_REJECTED', id, { skipCustomer: actor.kind === 'CUSTOMER' })
+  return getManage(actor, id)
+})
 
 export const startRepair = (actor, id) => tx(async (client) => {
   staffOnly(actor)
@@ -731,8 +746,10 @@ export const markFailed = (actor, id, reason) => tx(async (client) => {
 export const markReady = (actor, id) => tx(async (client) => {
   staffOnly(actor)
   const r = await lock(client, id, actor)
-  await moveTo(client, r, 'READY_FOR_DELIVERY', actor, r.service_mode === 'PICKUP' ? 'Ready for delivery' : 'Ready for pickup')
-}).then(() => { notifyRepair('READY_FOR_DELIVERY', id); return getManage(actor, id) })
+  const returned = ['ESTIMATE_REJECTED', 'FAILED'].includes(r.status)
+  await moveTo(client, r, 'READY_FOR_DELIVERY', actor, returned ? (r.fulfilment === 'SHOP_VISIT' ? 'Phone ready to collect (not repaired)' : 'Phone ready to be returned (not repaired)') : r.service_mode === 'PICKUP' ? 'Ready for delivery' : 'Ready for pickup')
+  return returned
+}).then((returned) => { notifyRepair('READY_FOR_DELIVERY', id, { returned }); return getManage(actor, id) })
 
 /**
  * Hand devices back. B2B may deliver in parts; the request completes when every device is delivered.
@@ -755,7 +772,9 @@ export const deliver = (actor, id, { itemIds } = {}) => tx(async (client) => {
   const repairedPath = all.some((i) => i.item_status === 'REPAIRED')
   const onCredit = repairedPath && r.payment_terms_days > 0
   if (!onCredit && amountDue(r) > 0) throw new RepairError('PAYMENT_DUE', `₹${amountDue(r)} is still due — record the payment before delivery`, 409, { due: amountDue(r) })
-  if (refundable(r) > 0) throw new RepairError('REFUND_PENDING', `₹${refundable(r)} was paid in excess and must be refunded first`, 409, { refundable: refundable(r) })
+  // A marketplace shop cannot refund, so a phone going back unrepaired is never held for it — the excess stays visible to finance (money.refundable).
+  // Admin-assigned repairs keep the rule: platform finance refunds first.
+  if ((repairedPath || r.flow !== 'MARKETPLACE') && refundable(r) > 0) throw new RepairError('REFUND_PENDING', `₹${refundable(r)} was paid in excess and must be refunded first`, 409, { refundable: refundable(r) })
 
   await client.query('UPDATE repair_items SET delivered_at = NOW() WHERE id = ANY($1)', [chosen.map((c) => c.id)])
   const remaining = open.length - chosen.length
@@ -775,11 +794,11 @@ export const deliver = (actor, id, { itemIds } = {}) => tx(async (client) => {
     }
     if (r.payment_terms_days > 0) cols.due_date = new Date(Date.now() + r.payment_terms_days * 86400_000).toISOString().slice(0, 10)
   }
-  await moveTo(client, r, 'COMPLETED', actor, 'Delivered — repair completed', cols, { devices: chosen.length })
-  return { completed: true }
+  await moveTo(client, r, 'COMPLETED', actor, repairedPath ? 'Delivered — repair completed' : (r.fulfilment === 'SHOP_VISIT' ? 'Phone collected — not repaired' : 'Phone returned to the customer'), cols, { devices: chosen.length, returned: !repairedPath })
+  return { completed: true, returned: !repairedPath }
 }).then(async (o) => {
   if (o.completed) {
-    notifyRepair('COMPLETED', id)
+    notifyRepair('COMPLETED', id, { returned: o.returned })
     // Billing must never block a hand-over: if it fails the repair stays completed and the invoice can be issued
     // again from the dashboard (issuing is idempotent per repair).
     try {

@@ -87,3 +87,14 @@ Not built: the vendor mobile app and customer mobile screens; vendor push notifi
 * **Several authorised purchasers per business:** a request belongs to one user account; the approver is recorded as text when staff approve on a business's behalf.
 * **GST on repairs:** a single configurable rate (default 18%). Confirm service vs. parts rates with your accountant.
 * **Customer/vendor mobile screens** are not in this workspace; only the API above is provided.
+
+## Returns & delivery booking (2026-12-08)
+
+A phone that goes back **unrepaired** (customer declines the price → `ESTIMATE_REJECTED`, or `FAILED`) follows `ESTIMATE_REJECTED|FAILED → READY_FOR_DELIVERY → COMPLETED`. There is no new status or migration: `isReturn` (in the job JSON) is derived from history — a `ESTIMATE_REJECTED`/`FAILED` event and no `REPAIRED` device.
+
+- Vendor: `GET ?tab=active` now includes `ESTIMATE_REJECTED` and `FAILED`; the shop is pinged when the customer declines.
+- `POST /:id/create-delivery {partner: PORTER|SELF|OTHER, bookingId?, trackingUrl?, riderName?, riderPhone?, slot?, note?}` books the courier for the way back (pickup & delivery only). From `ESTIMATE_REJECTED`/`FAILED` it also marks the phone ready. Editable until `out-for-delivery`. Works for normal repaired deliveries too (from `READY_FOR_DELIVERY`).
+- `out-for-delivery` reuses the booked courier; `deliver` completes it ("Phone returned to the customer"; no warranty, no commission).
+- Tracking: `returned`, `returnReason`, `closed` is now only `REJECTED`/`CANCELLED`. Return steps — pickup: Accepted · Picked Up · At Shop · Price Declined · Return Booked · Out for Return Delivery · Phone Returned; shop visit: … · Price Declined · Ready to Collect · Collected. Normal pickup flow gained an optional "Delivery Booked" step.
+- Customer can pay the inspection fee (`ESTIMATE_REJECTED`/`FAILED` are payable). Marketplace returns are **not** held for a refund of an advance (`money.refundable` stays visible to finance); admin-assigned repairs still require the refund first.
+- Extra problems declined at the final check (`recheck/respond DECLINE`): the repair finishes at the original price; the balance (total − advance) is payable in the app and must be paid before delivery. Tests: `repairs-return.integration.test.js`.

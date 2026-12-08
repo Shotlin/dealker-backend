@@ -624,11 +624,9 @@ export const schedulePickup = (actor, id, { slot, note } = {}) => tx(async (clie
  * optional tracking link on a PICKUP_CREATED event — status only, never a live position. Can be corrected until pickup.
  */
 const PICKUP_PARTNERS = { PORTER: 'Porter', SELF: 'Own rider', OTHER: 'Other courier' }
-export const createPickup = (actor, id, { partner, partnerName, bookingId, trackingUrl, riderName, riderPhone, slot, note } = {}) => tx(async (client) => {
-  const r = await stepGuard(client, actor, id)
-  if (r.fulfilment !== 'PICKUP_DELIVERY' || r.status !== 'ACCEPTED') throw new RepairError('INVALID_STATE', 'A pickup can only be created for an accepted pickup & delivery repair', 409)
-  const { rows: pk } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'PICKED_UP'`, [id])
-  if (pk[0]) throw new RepairError('INVALID_STATE', 'The device is already picked up', 409)
+
+/** Validate a courier booking (shared by pickup and delivery/return) → event meta + optional slot. */
+function parseCourierBooking({ partner, partnerName, bookingId, trackingUrl, riderName, riderPhone, slot, note }) {
   const key = String(partner || 'PORTER').toUpperCase()
   if (!PICKUP_PARTNERS[key]) throw new RepairError('VALIDATION', 'Choose Porter, your own rider or another courier', 422)
   const booking = text(bookingId, 80)
@@ -643,13 +641,49 @@ export const createPickup = (actor, id, { partner, partnerName, bookingId, track
   if (slot) {
     when = new Date(slot)
     if (Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 300_000) throw new RepairError('VALIDATION', 'Pickup time must be in the future', 422)
-    await patch(client, id, { pickup_slot: when })
   }
   const courier = key === 'OTHER' ? (text(partnerName, 60) || PICKUP_PARTNERS.OTHER) : PICKUP_PARTNERS[key]
-  const meta = { partner: key, courier, trackingId: booking || undefined, trackingUrl: url || undefined, riderName: text(riderName, 80) || undefined, riderPhone: phone || undefined, slot: when?.toISOString(), note: text(note, 200) || undefined }
+  return { when, meta: { partner: key, courier, trackingId: booking || undefined, trackingUrl: url || undefined, riderName: text(riderName, 80) || undefined, riderPhone: phone || undefined, slot: when?.toISOString(), note: text(note, 200) || undefined } }
+}
+
+/**
+ * The shop books a courier (Porter, own rider...) to collect the device. Stores who is coming, the booking / order id and an
+ * optional tracking link on a PICKUP_CREATED event — status only, never a live position. Can be corrected until pickup.
+ */
+export const createPickup = (actor, id, input = {}) => tx(async (client) => {
+  const r = await stepGuard(client, actor, id)
+  if (r.fulfilment !== 'PICKUP_DELIVERY' || r.status !== 'ACCEPTED') throw new RepairError('INVALID_STATE', 'A pickup can only be created for an accepted pickup & delivery repair', 409)
+  const { rows: pk } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'PICKED_UP'`, [id])
+  if (pk[0]) throw new RepairError('INVALID_STATE', 'The device is already picked up', 409)
+  const { when, meta } = parseCourierBooking(input)
+  if (when) await patch(client, id, { pickup_slot: when })
   await addEvent(client, id, 'PICKUP_CREATED', 'Pickup created', actor, { meta })
   await patch(client, id, {})
 }).then(() => { notifyRepair('PICKUP_CREATED', id); return getManage(actor, id) })
+
+/**
+ * The shop books the courier that takes the phone back to the customer — after a repair, or (returned = true) when the
+ * customer declined the price / it could not be repaired. From ESTIMATE_REJECTED / FAILED this also marks the phone
+ * ready, so the shop needs one step. Editable until the phone is out for delivery.
+ */
+export const createDelivery = (actor, id, input = {}) => tx(async (client) => {
+  const r = await stepGuard(client, actor, id)
+  if (r.fulfilment !== 'PICKUP_DELIVERY') throw new RepairError('INVALID_STATE', 'This repair is collected from the shop — there is nothing to book', 409)
+  if (!['ESTIMATE_REJECTED', 'FAILED', 'READY_FOR_DELIVERY'].includes(r.status)) throw new RepairError('INVALID_STATE', 'The delivery can be booked once the phone is ready to go back', 409)
+  const { rows: od } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'OUT_FOR_DELIVERY'`, [id])
+  if (od[0]) throw new RepairError('INVALID_STATE', 'The phone is already out for delivery', 409)
+  const returned = r.status !== 'READY_FOR_DELIVERY' || (await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind IN ('ESTIMATE_REJECTED','FAILED')`, [id])).rows.length > 0
+  if (r.status !== 'READY_FOR_DELIVERY') await moveTo(client, r, 'READY_FOR_DELIVERY', actor, 'Phone ready to be returned (not repaired)')
+  const { meta } = parseCourierBooking({ ...input, slot: null })
+  if (input.slot) {
+    const when = new Date(input.slot)
+    if (Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 300_000) throw new RepairError('VALIDATION', 'Delivery time must be in the future', 422)
+    meta.slot = when.toISOString()
+  }
+  await addEvent(client, id, 'DELIVERY_CREATED', returned ? 'Return booked' : 'Delivery booked', actor, { meta })
+  await patch(client, id, {})
+  return { returned, courier: meta.courier }
+}).then((o) => { notifyRepair('DELIVERY_CREATED', id, o); return getManage(actor, id) })
 
 /** The device has been collected from the customer. */
 export const markPickedUp = (actor, id, { note } = {}) => tx(async (client) => {
@@ -671,9 +705,15 @@ export const markOutForDelivery = (actor, id, { courier, trackingUrl, note } = {
   }
   const { rows } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'OUT_FOR_DELIVERY'`, [id])
   if (rows[0]) throw new RepairError('INVALID_STATE', 'Already marked out for delivery', 409)
-  await addEvent(client, id, 'OUT_FOR_DELIVERY', 'Out for delivery', actor, { meta: { courier: text(courier, 80) || undefined, trackingUrl: url || undefined, note: text(note, 200) || undefined } })
+  // Reuse the courier the shop booked unless they type another one here.
+  const { rows: bk } = await client.query(`SELECT meta FROM repair_events WHERE request_id = $1 AND kind = 'DELIVERY_CREATED' ORDER BY id DESC LIMIT 1`, [id])
+  const booked = bk[0]?.meta || {}
+  const { rows: rt } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind IN ('ESTIMATE_REJECTED','FAILED')`, [id])
+  const who = text(courier, 80) || booked.courier || undefined
+  await addEvent(client, id, 'OUT_FOR_DELIVERY', rt[0] ? 'Out for return delivery' : 'Out for delivery', actor, { meta: { courier: who, trackingUrl: url || booked.trackingUrl || undefined, trackingId: booked.trackingId, riderName: booked.riderName, riderPhone: booked.riderPhone, note: text(note, 200) || undefined } })
   await patch(client, id, {})
-}).then(() => getManage(actor, id))
+  return { returned: !!rt[0], courier: who }
+}).then((o) => { notifyRepair('OUT_FOR_DELIVERY', id, o); return getManage(actor, id) })
 
 /**
  * The customer's price was agreed when they chose the offer, so after inspection the shop either confirms it
@@ -716,11 +756,22 @@ export const rate = (actor, id, { stars, review } = {}) => tx(async (client) => 
 const FLOWS = {
   PICKUP_DELIVERY: [
     ['Request Accepted', 'ACCEPTED'], ['Pickup Scheduled', 'PICKUP_SCHEDULED'], ['Pickup Booked', 'PICKUP_CREATED'], ['Device Picked Up', 'PICKED_UP'], ['At Repair Shop', 'INSPECTION'],
-    ['Repair in Progress', 'IN_REPAIR'], ['Quality Check', 'QC_PENDING'], ['Out for Delivery', 'OUT_FOR_DELIVERY'], ['Delivered', 'COMPLETED'],
+    ['Repair in Progress', 'IN_REPAIR'], ['Quality Check', 'QC_PENDING'], ['Delivery Booked', 'DELIVERY_CREATED'], ['Out for Delivery', 'OUT_FOR_DELIVERY'], ['Delivered', 'COMPLETED'],
   ],
   SHOP_VISIT: [
     ['Request Accepted', 'ACCEPTED'], ['Appointment Booked', 'APPOINTMENT_BOOKED'], ['Device Received at Shop', 'INSPECTION'],
     ['Repair in Progress', 'IN_REPAIR'], ['Quality Check', 'QC_PENDING'], ['Ready for Pickup', 'READY_FOR_DELIVERY'], ['Collected', 'COMPLETED'],
+  ],
+}
+/** Phone goes back unrepaired (customer declined the price, or it could not be repaired). */
+const RETURN_FLOWS = {
+  PICKUP_DELIVERY: [
+    ['Request Accepted', 'ACCEPTED'], ['Device Picked Up', 'PICKED_UP'], ['At Repair Shop', 'INSPECTION'], ['Price Declined', 'RETURN_DECISION'],
+    ['Return Booked', 'DELIVERY_CREATED'], ['Out for Return Delivery', 'OUT_FOR_DELIVERY'], ['Phone Returned', 'COMPLETED'],
+  ],
+  SHOP_VISIT: [
+    ['Request Accepted', 'ACCEPTED'], ['Device Received at Shop', 'INSPECTION'], ['Price Declined', 'RETURN_DECISION'],
+    ['Ready to Collect', 'READY_FOR_DELIVERY'], ['Collected', 'COMPLETED'],
   ],
 }
 const PRE_SELECTION = [['Request Submitted', 'REQUESTED'], ['Offers Received', 'OFFERS'], ['Choose an Offer', 'ACCEPTED']]
@@ -732,21 +783,25 @@ export async function tracking(actor, requestId) {
   const first = new Map()
   const last = new Map()
   for (const e of ev) { if (!first.has(e.kind)) first.set(e.kind, e); last.set(e.kind, e) }
-  const defs = r.fulfilment ? FLOWS[r.fulfilment] : PRE_SELECTION
+  const returned = !!r.isReturn
+  const defs = r.fulfilment ? (returned ? RETURN_FLOWS : FLOWS)[r.fulfilment] : PRE_SELECTION
+  const reason = ev.filter((e) => e.kind === 'ESTIMATE_REJECTED' || e.kind === 'FAILED').pop()
   const rework = r.status === 'IN_REPAIR' // back on the bench (rework or approved new problems): the check is not done
   const steps = defs.map(([label, kind]) => {
     // pickup booking can be corrected, so show the latest details; skipped optional steps count as done once the device is picked up
-    const e = kind === 'PICKUP_CREATED' ? last.get(kind) : first.get(kind)
-    const skipped = !e && (kind === 'PICKUP_SCHEDULED' || kind === 'PICKUP_CREATED') && first.has('PICKED_UP')
+    const e = kind === 'PICKUP_CREATED' || kind === 'DELIVERY_CREATED' ? last.get(kind)
+      : kind === 'RETURN_DECISION' ? (first.get('FAILED') || first.get('ESTIMATE_REJECTED')) : first.get(kind)
+    const skipped = !e && ((kind === 'PICKUP_SCHEDULED' || kind === 'PICKUP_CREATED') && first.has('PICKED_UP') || kind === 'DELIVERY_CREATED' && first.has('OUT_FOR_DELIVERY'))
     const done = (!!e && !(rework && kind === 'QC_PENDING')) || skipped
-    return { key: kind, label, done, at: done && e ? e.created_at.toISOString() : null, meta: done && e && (kind === 'OUT_FOR_DELIVERY' || kind === 'PICKUP_CREATED') ? e.meta : undefined }
+    return { key: kind, label, done, at: done && e ? e.created_at.toISOString() : null, meta: done && e && ['OUT_FOR_DELIVERY', 'PICKUP_CREATED', 'DELIVERY_CREATED'].includes(kind) ? e.meta : undefined }
   })
   const current = steps.findIndex((s) => !s.done)
   steps.forEach((s, i) => { s.current = i === current })
-  const closed = ['REJECTED', 'CANCELLED', 'ESTIMATE_REJECTED', 'FAILED'].includes(r.status)
+  const closed = ['REJECTED', 'CANCELLED'].includes(r.status)
   const { rows: v } = r.serviceCenterId ? await query('SELECT name, phone FROM vendors WHERE id = $1', [r.serviceCenterId]) : { rows: [] }
   return {
-    requestId: r.id, code: r.code, status: r.status, fulfilment: r.fulfilment, closed,
+    requestId: r.id, code: r.code, status: r.status, fulfilment: r.fulfilment, closed, returned,
+    returnReason: returned ? (reason?.meta?.reason ?? r.note ?? null) : null, returnCause: returned ? (reason?.kind ?? null) : null,
     note: r.note ?? null,
     pickupSlot: r.pickupSlot, appointmentAt: r.appointmentAt,
     serviceCenter: v[0] ? { id: r.serviceCenterId, name: v[0].name, phone: v[0].phone, technician: r.technician } : null,

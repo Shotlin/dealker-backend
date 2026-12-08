@@ -35,7 +35,7 @@ export const TERMINAL = ['REJECTED', 'CANCELLED']
 
 /** Queues shown on the dashboard. */
 export const TABS = Object.freeze({
-  active: ['ACCEPTED', 'INSPECTION', 'ESTIMATE_SENT', 'ESTIMATE_APPROVED', 'IN_REPAIR', 'QC_PENDING', 'REPAIRED', 'READY_FOR_DELIVERY'],
+  active: ['ACCEPTED', 'INSPECTION', 'ESTIMATE_SENT', 'ESTIMATE_APPROVED', 'IN_REPAIR', 'QC_PENDING', 'REPAIRED', 'READY_FOR_DELIVERY', 'ESTIMATE_REJECTED', 'FAILED'],
   new: ['REQUESTED'],
   intake: ['ACCEPTED', 'INSPECTION'],
   approval: ['ESTIMATE_SENT'],
@@ -46,6 +46,13 @@ export const TABS = Object.freeze({
   completed: ['COMPLETED'],
   closed: ['REJECTED', 'CANCELLED'],
 })
+
+/**
+ * A device that goes back without being repaired (customer declined the price, or it could not be fixed).
+ * Derived from history so it survives READY_FOR_DELIVERY / COMPLETED: no new status or column needed.
+ */
+export const isReturnJob = (events, items) =>
+  events.some((e) => (e.kind ?? e) === 'ESTIMATE_REJECTED' || (e.kind ?? e) === 'FAILED') && !items.some((i) => (i.item_status ?? i.status) === 'REPAIRED')
 
 export const canMove = (from, to) => !!TRANSITIONS[from]?.includes(to)
 

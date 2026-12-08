@@ -26,8 +26,13 @@ export const COPY = {
   IN_REPAIR: (r) => ({ title: 'Repair started', body: `${r.code}: work has started on your device.` }),
   REPAIRED: (r) => ({ title: 'Your device is repaired', body: `${r.code}: repair and quality check are complete.` }),
   PICKUP_CREATED: (r) => ({ title: 'Pickup booked', body: `${r.code}: a courier is booked to collect your device. Open the app for the booking details.` }),
-  READY_FOR_DELIVERY: (r) => ({ title: 'Ready for delivery', body: `${r.code}: your device is ready${r.service_mode === 'PICKUP' ? ' to be delivered' : ' for pickup'}.` }),
-  COMPLETED: (r) => ({ title: 'Repair completed', body: `${r.code} is complete.${r.warranty_until ? ` Warranty valid until ${r.warranty_until.toLocaleDateString('en-IN')}.` : ''}` }),
+  READY_FOR_DELIVERY: (r, x) => x.returned
+    ? { title: 'Your phone is being returned', body: `${r.code}: your phone is ready to ${r.fulfilment === 'SHOP_VISIT' ? 'collect from the shop' : 'go back to you'} (not repaired).` }
+    : { title: 'Ready for delivery', body: `${r.code}: your device is ready${r.service_mode === 'PICKUP' ? ' to be delivered' : ' for pickup'}.` },
+  ESTIMATE_REJECTED: (r) => ({ title: 'We will return your phone', body: `${r.code}: you declined the price. The shop will send your phone back — you will see the return in the app.` }),
+  DELIVERY_CREATED: (r, x) => ({ title: x.returned ? 'Return booked' : 'Delivery booked', body: `${r.code}: a courier is booked to bring your phone back${x.courier ? ` (${x.courier})` : ''}. Open the app for the details.` }),
+  OUT_FOR_DELIVERY: (r, x) => ({ title: x.returned ? 'Your phone is on its way back' : 'Out for delivery', body: `${r.code}: your phone is out for delivery${x.courier ? ` with ${x.courier}` : ''}.` }),
+  COMPLETED: (r, x) => x.returned ? { title: 'Phone returned', body: `${r.code}: your phone is back with you.` } : ({ title: 'Repair completed', body: `${r.code} is complete.${r.warranty_until ? ` Warranty valid until ${r.warranty_until.toLocaleDateString('en-IN')}.` : ''}` }),
   FAILED: (r, x) => ({ title: 'We could not repair your device', body: `${r.code}: ${x.reason || 'the device could not be repaired'}. We'll arrange its return.` }),
   UPDATE: (r) => ({ title: 'Repair update', body: `${r.code}: your repair shop posted an update on your device.` }),
   MESSAGE: (r, x) => ({ title: 'New message from your repair shop', body: x.preview || `${r.code}: your repair shop sent you a message.` }),

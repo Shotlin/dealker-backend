@@ -14,7 +14,7 @@ import { money } from './repairs.engine.js'
 import { RepairError, addEvent, amountDue, getManage, lock, text, tx } from './repairs.service.js'
 
 const walletRepo = new WalletRepository()
-const PAYABLE = ['ESTIMATE_APPROVED', 'IN_REPAIR', 'QC_PENDING', 'REPAIRED', 'READY_FOR_DELIVERY']
+const PAYABLE = ['ESTIMATE_APPROVED', 'IN_REPAIR', 'QC_PENDING', 'REPAIRED', 'READY_FOR_DELIVERY', 'ESTIMATE_REJECTED', 'FAILED']
 
 export const onlinePaymentsReady = () => Boolean(razorpay && getRazorpayKeyId() && getRazorpayKeySecret())
 

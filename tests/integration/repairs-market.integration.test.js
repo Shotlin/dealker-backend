@@ -205,9 +205,9 @@ d('repair marketplace', () => {
 
     it('tracking starts at "Request Accepted" with the pickup scheduled', async () => {
       const t = (await call('GET', `${C}/${id}/tracking`, T.cust)).data
-      expect(t.steps.map((s) => s.label)).toEqual(['Request Accepted', 'Pickup Scheduled', 'Device Picked Up', 'At Repair Shop', 'Repair in Progress', 'Quality Check', 'Out for Delivery', 'Delivered'])
+      expect(t.steps.map((s) => s.label)).toEqual(['Request Accepted', 'Pickup Scheduled', 'Pickup Booked', 'Device Picked Up', 'At Repair Shop', 'Repair in Progress', 'Quality Check', 'Delivery Booked', 'Out for Delivery', 'Delivered'])
       expect(t.steps.filter((s) => s.done).map((s) => s.label)).toEqual(['Request Accepted', 'Pickup Scheduled'])
-      expect(t.steps.find((s) => s.current).label).toBe('Device Picked Up')
+      expect(t.steps.find((s) => s.current).label).toBe('Pickup Booked')
       expect(t.serviceCenter.name).toMatch(/^Shop/)
     })
 
