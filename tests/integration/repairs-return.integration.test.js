@@ -237,6 +237,42 @@ d('repair return & balance journeys', () => {
     expect((await call('POST', `${M}/${j.id}/deliver`, w)).data.status).toBe('COMPLETED')
   })
 
+  it("shop cannot repair: reason is required, only the shop can do it, the customer sees 'Could Not Be Repaired', the phone is returned", async () => {
+    w = T.vendA
+    await q(`UPDATE repair_settings SET diagnostic_fee = 0 WHERE id = TRUE`)
+    const j = await toInspection('PICKUP_DELIVERY')
+    expect((await call('POST', `${M}/${j.id}/fail`, w, {})).status).toBe(422)                       // reason required
+    expect((await call('POST', `${C}/${j.id}/fail`, T.cust, { reason: 'x' })).status).toBe(404)     // the customer has no such action
+    const f = await call('POST', `${M}/${j.id}/fail`, w, { reason: 'Too many faults — screen, board and battery are all damaged, repair costs more than the phone.' })
+    expect(f.status, JSON.stringify(f.body)).toBe(200)
+    expect(f.data).toMatchObject({ status: 'FAILED', isReturn: true })
+    expect(f.data.note).toMatch(/Too many faults/)
+    const t = (await call('GET', `${C}/${j.id}/tracking`, T.cust)).data
+    expect(t).toMatchObject({ closed: false, returned: true, returnCause: 'FAILED' })
+    expect(t.returnReason).toMatch(/board and battery/)
+    expect(t.steps.map((x) => x.label)).toEqual(['Request Accepted', 'Device Picked Up', 'At Repair Shop', 'Could Not Be Repaired', 'Return Booked', 'Out for Return Delivery', 'Phone Returned'])
+    expect((await call('POST', `${M}/${j.id}/create-delivery`, w, { partner: 'PORTER', bookingId: 'PRT-FAIL-1' })).data.status).toBe('READY_FOR_DELIVERY')
+    expect((await call('POST', `${M}/${j.id}/out-for-delivery`, w, {})).status).toBe(200)
+    const fin = await call('POST', `${M}/${j.id}/deliver`, w)
+    expect(fin.status, JSON.stringify(fin.body)).toBe(200)
+    expect(fin.data).toMatchObject({ status: 'COMPLETED', isReturn: true, warrantyUntil: null })
+  })
+
+  it('shop gives up mid-repair after an advance: phone still goes back, advance stays visible for refund', async () => {
+    w = T.vendA
+    await q(`UPDATE repair_settings SET diagnostic_fee = 0 WHERE id = TRUE`)
+    const j = await toInspection('SHOP_VISIT')
+    await call('POST', `${M}/${j.id}/confirm-price`, w)
+    const adv = (await call('GET', `${M}/${j.id}`, w)).data.money.advanceRequired
+    await call('POST', `${M}/${j.id}/payments`, w, { kind: 'ADVANCE', method: 'CASH', amount: adv, idempotencyKey: crypto.randomUUID() })
+    expect((await call('POST', `${M}/${j.id}/start`, w)).status).toBe(200)
+    const f = await call('POST', `${M}/${j.id}/fail`, w, { reason: 'Board damage — the phone does not power on after opening.' })
+    expect(f.data).toMatchObject({ status: 'FAILED', isReturn: true })
+    expect(f.data.money.refundable).toBe(adv)
+    expect((await call('POST', `${M}/${j.id}/ready`, w)).data.status).toBe('READY_FOR_DELIVERY')
+    expect((await call('POST', `${M}/${j.id}/deliver`, w)).data.status).toBe('COMPLETED')
+  })
+
   /** A battery repair that has been paid the advance, done, and is waiting at the final check. */
   async function toFinalCheck() {
     const made = await call('POST', C, T.cust, body({ items: [{ brand: 'Apple', model: 'iPhone 14 Pro', imeiSerial: imei(), problemCategories: ['BATTERY'], problemDescription: 'Battery drains very fast', warrantyStatus: 'OUT_OF_WARRANTY' }] }))

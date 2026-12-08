@@ -807,6 +807,8 @@ export async function tracking(actor, requestId) {
     const done = (!!e && !(rework && kind === 'QC_PENDING')) || skipped
     return { key: kind, label, done, at: done && e ? e.created_at.toISOString() : null, meta: done && e && ['OUT_FOR_DELIVERY', 'PICKUP_CREATED', 'DELIVERY_CREATED'].includes(kind) ? e.meta : undefined }
   })
+  // The same step reads "Could Not Be Repaired" when the shop gave up, instead of "Price Declined".
+  if (returned && reason?.kind === 'FAILED') { const d = steps.find((s) => s.key === 'RETURN_DECISION'); if (d) d.label = 'Could Not Be Repaired' }
   const current = steps.findIndex((s) => !s.done)
   steps.forEach((s, i) => { s.current = i === current })
   const closed = ['REJECTED', 'CANCELLED'].includes(r.status)
