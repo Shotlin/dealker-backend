@@ -201,12 +201,11 @@ export class ShopsService {
       || (data.lng !== undefined && Number(data.lng) !== Number(existing.lng))
     if (pinMoved) {
       try {
-        if (existing.vendor_id && !existing.is_platform) {
-          await query(
-            `UPDATE vendor_profiles SET latitude = $2, longitude = $3 WHERE vendor_id = $1
-                AND ($2::numeric BETWEEN -90 AND 90) AND ($3::numeric BETWEEN -180 AND 180) AND NOT ($2::numeric = 0 AND $3::numeric = 0)`,
-            [existing.vendor_id, shop.lat, shop.lng])
-        }
+        await query(
+          `UPDATE vendor_profiles SET latitude = $2, longitude = $3
+            WHERE vendor_id = (SELECT vendor_id FROM shops WHERE id = $1 AND is_platform = false AND vendor_id IS NOT NULL)
+              AND $2::numeric BETWEEN -90 AND 90 AND $3::numeric BETWEEN -180 AND 180 AND NOT ($2::numeric = 0 AND $3::numeric = 0)`,
+          [id, shop.lat, shop.lng])
       } catch (err) { logger.warn({ err: err.message, shopId: id }, 'vendor pin sync after shop edit failed') }
       await onShopLocationChanged([id])
     }
