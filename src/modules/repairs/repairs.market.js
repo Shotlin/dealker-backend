@@ -623,6 +623,12 @@ export const schedulePickup = (actor, id, { slot, note } = {}) => tx(async (clie
  * The shop books a courier (Porter, own rider...) to collect the device. Stores who is coming, the booking / order id and an
  * optional tracking link on a PICKUP_CREATED event — status only, never a live position. Can be corrected until pickup.
  */
+/**
+ * Delivery-phase events (booking, out for delivery) only count for the CURRENT round: a warranty reopen sends the phone back to the
+ * bench (IN_REPAIR), so anything recorded before that last IN_REPAIR belongs to the earlier delivery.
+ */
+const THIS_ROUND = `id > (SELECT COALESCE(MAX(e2.id), 0) FROM repair_events e2 WHERE e2.request_id = $1 AND e2.kind = 'IN_REPAIR')`
+
 const PICKUP_PARTNERS = { PORTER: 'Porter', SELF: 'Own rider', OTHER: 'Other courier' }
 
 /** Validate a courier booking (shared by pickup and delivery/return) → event meta + optional slot. */
@@ -670,7 +676,7 @@ export const createDelivery = (actor, id, input = {}) => tx(async (client) => {
   const r = await stepGuard(client, actor, id)
   if (r.fulfilment !== 'PICKUP_DELIVERY') throw new RepairError('INVALID_STATE', 'This repair is collected from the shop — there is nothing to book', 409)
   if (!['ESTIMATE_REJECTED', 'FAILED', 'READY_FOR_DELIVERY'].includes(r.status)) throw new RepairError('INVALID_STATE', 'The delivery can be booked once the phone is ready to go back', 409)
-  const { rows: od } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'OUT_FOR_DELIVERY'`, [id])
+  const { rows: od } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'OUT_FOR_DELIVERY' AND ${THIS_ROUND}`, [id])
   if (od[0]) throw new RepairError('INVALID_STATE', 'The phone is already out for delivery', 409)
   const returned = r.status !== 'READY_FOR_DELIVERY' || (await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind IN ('ESTIMATE_REJECTED','FAILED')`, [id])).rows.length > 0
   if (r.status !== 'READY_FOR_DELIVERY') await moveTo(client, r, 'READY_FOR_DELIVERY', actor, 'Phone ready to be returned (not repaired)')
@@ -703,10 +709,10 @@ export const markOutForDelivery = (actor, id, { courier, trackingUrl, note } = {
   if (trackingUrl) {
     try { const u = new URL(trackingUrl); if (!['http:', 'https:'].includes(u.protocol)) throw new Error('scheme'); url = u.toString() } catch { throw new RepairError('VALIDATION', 'Tracking link must be a web address', 422) }
   }
-  const { rows } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'OUT_FOR_DELIVERY'`, [id])
+  const { rows } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'OUT_FOR_DELIVERY' AND ${THIS_ROUND}`, [id])
   if (rows[0]) throw new RepairError('INVALID_STATE', 'Already marked out for delivery', 409)
   // Reuse the courier the shop booked unless they type another one here.
-  const { rows: bk } = await client.query(`SELECT meta FROM repair_events WHERE request_id = $1 AND kind = 'DELIVERY_CREATED' ORDER BY id DESC LIMIT 1`, [id])
+  const { rows: bk } = await client.query(`SELECT meta FROM repair_events WHERE request_id = $1 AND kind = 'DELIVERY_CREATED' AND ${THIS_ROUND} ORDER BY id DESC LIMIT 1`, [id])
   const booked = bk[0]?.meta || {}
   const { rows: rt } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind IN ('ESTIMATE_REJECTED','FAILED')`, [id])
   const who = text(courier, 80) || booked.courier || undefined
@@ -779,10 +785,16 @@ const PRE_SELECTION = [['Request Submitted', 'REQUESTED'], ['Offers Received', '
 /** Step-by-step progress for the customer's tracking screen. Status only — there is no live map. */
 export async function tracking(actor, requestId) {
   const r = await getManage(actor, requestId)
-  const { rows: ev } = await query('SELECT kind, created_at, meta FROM repair_events WHERE request_id = $1 ORDER BY id', [requestId])
+  const { rows: ev } = await query('SELECT id, kind, created_at, meta FROM repair_events WHERE request_id = $1 ORDER BY id', [requestId])
   const first = new Map()
   const last = new Map()
-  for (const e of ev) { if (!first.has(e.kind)) first.set(e.kind, e); last.set(e.kind, e) }
+  const lastBench = ev.reduce((n, e) => (e.kind === 'IN_REPAIR' ? e.id : n), 0)
+  const LATE = new Set(['DELIVERY_CREATED', 'OUT_FOR_DELIVERY', 'COMPLETED'])
+  for (const e of ev) {
+    if (LATE.has(e.kind) && Number(e.id) < Number(lastBench)) continue   // an earlier round (warranty reopen)
+    if (!first.has(e.kind)) first.set(e.kind, e)
+    last.set(e.kind, e)
+  }
   const returned = !!r.isReturn
   const defs = r.fulfilment ? (returned ? RETURN_FLOWS : FLOWS)[r.fulfilment] : PRE_SELECTION
   const reason = ev.filter((e) => e.kind === 'ESTIMATE_REJECTED' || e.kind === 'FAILED').pop()

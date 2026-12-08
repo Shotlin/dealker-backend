@@ -207,6 +207,36 @@ d('repair return & balance journeys', () => {
     expect(b.status, JSON.stringify(b.body)).toBe(409)   // must be marked ready first: a repaired phone is not auto-ready
   })
 
+  it('warranty reopen: the new round starts clean — old delivery does not count, a new courier can be booked', async () => {
+    w = T.vendA
+    await q(`UPDATE repair_settings SET diagnostic_fee = 0 WHERE id = TRUE`)
+    const j = await toInspection('PICKUP_DELIVERY')
+    await call('POST', `${M}/${j.id}/confirm-price`, w)
+    const due0 = (await call('GET', `${M}/${j.id}`, w)).data.money
+    await call('POST', `${M}/${j.id}/payments`, w, { kind: 'ADVANCE', method: 'CASH', amount: due0.advanceRequired, idempotencyKey: crypto.randomUUID() })
+    for (const step of ['start', 'send-to-qc']) expect((await call('POST', `${M}/${j.id}/${step}`, w)).status).toBe(200)
+    expect((await call('POST', `${M}/${j.id}/qc`, w, { results: [{ itemId: j.itemId, passed: true }] })).data.status).toBe('REPAIRED')
+    expect((await call('POST', `${M}/${j.id}/ready`, w)).status).toBe(200)
+    expect((await call('POST', `${M}/${j.id}/create-delivery`, w, { partner: 'SELF' })).status).toBe(200)
+    expect((await call('POST', `${M}/${j.id}/out-for-delivery`, w, {})).status).toBe(200)
+    const bal = (await call('GET', `${M}/${j.id}`, w)).data.money.amountDue
+    await call('POST', `${M}/${j.id}/payments`, w, { kind: 'BALANCE', method: 'CASH', amount: bal, idempotencyKey: crypto.randomUUID() })
+    expect((await call('POST', `${M}/${j.id}/deliver`, w)).data.status).toBe('COMPLETED')
+
+    const re = await call('POST', `${M}/${j.id}/reopen`, T.admin, { reason: 'Same problem again' })
+    expect(re.status, JSON.stringify(re.body)).toBe(200)
+    const mid = (await call('GET', `${C}/${j.id}/tracking`, T.cust)).data
+    expect(mid.steps.find((s) => s.key === 'OUT_FOR_DELIVERY').done).toBe(false)     // the first delivery no longer counts
+    expect(mid.steps.find((s) => s.key === 'COMPLETED').done).toBe(false)
+    for (const step of ['send-to-qc']) expect((await call('POST', `${M}/${j.id}/${step}`, w)).status).toBe(200)
+    expect((await call('POST', `${M}/${j.id}/qc`, w, { results: [{ itemId: j.itemId, passed: true }] })).data.status).toBe('REPAIRED')
+    expect((await call('POST', `${M}/${j.id}/ready`, w)).status).toBe(200)
+    expect((await call('POST', `${M}/${j.id}/deliver`, w)).status).toBe(409)           // must go out again first
+    expect((await call('POST', `${M}/${j.id}/create-delivery`, w, { partner: 'PORTER', bookingId: 'PRT-9001' })).status).toBe(200)
+    expect((await call('POST', `${M}/${j.id}/out-for-delivery`, w, {})).status).toBe(200)
+    expect((await call('POST', `${M}/${j.id}/deliver`, w)).data.status).toBe('COMPLETED')
+  })
+
   /** A battery repair that has been paid the advance, done, and is waiting at the final check. */
   async function toFinalCheck() {
     const made = await call('POST', C, T.cust, body({ items: [{ brand: 'Apple', model: 'iPhone 14 Pro', imeiSerial: imei(), problemCategories: ['BATTERY'], problemDescription: 'Battery drains very fast', warrantyStatus: 'OUT_OF_WARRANTY' }] }))

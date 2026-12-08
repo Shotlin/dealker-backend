@@ -766,7 +766,7 @@ export const deliver = (actor, id, { itemIds } = {}) => tx(async (client) => {
   if (chosen.length < open.length && r.channel !== 'B2B') throw new RepairError('VALIDATION', 'Consumer repairs are delivered in one go', 422)
 
   if (r.fulfilment === 'PICKUP_DELIVERY') {
-    const { rows: od } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'OUT_FOR_DELIVERY' LIMIT 1`, [id])
+    const { rows: od } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'OUT_FOR_DELIVERY' AND id > (SELECT COALESCE(MAX(e2.id), 0) FROM repair_events e2 WHERE e2.request_id = $1 AND e2.kind = 'IN_REPAIR') LIMIT 1`, [id])
     if (!od[0]) throw new RepairError('INVALID_STATE', 'Mark the device out for delivery first', 409)
   }
   const repairedPath = all.some((i) => i.item_status === 'REPAIRED')
