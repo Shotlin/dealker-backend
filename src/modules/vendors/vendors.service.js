@@ -18,6 +18,7 @@ function generateSlug(name) {
 }
 
 const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/
+const UDYAM_RE = /^UDYAM-[A-Z]{2}-[0-9]{2}-[0-9]{7}$/
 const PAN_RE = /^[A-Z]{5}[0-9]{4}[A-Z]$/
 const PINCODE_RE = /^[1-9][0-9]{5}$/
 const validation = (message) => Object.assign(new Error(message), { statusCode: 400, code: 'VALIDATION_ERROR' })
@@ -164,6 +165,8 @@ export class VendorsService {
     const upper = (v) => String(v).trim().toUpperCase()
     if (data.gstin !== undefined) data.gstin = upper(data.gstin)
     if (data.pan_number !== undefined) data.pan_number = upper(data.pan_number)
+    if (data.udyam_number !== undefined) data.udyam_number = upper(data.udyam_number)
+    if (data.udyam_number && !UDYAM_RE.test(data.udyam_number)) throw validation('Udyam number must look like UDYAM-WB-00-0000000')
     if (data.gstin && !GSTIN_RE.test(data.gstin)) throw validation('GSTIN must be 15 characters, like 29ABCDE1234F1Z5')
     if (data.pan_number && !PAN_RE.test(data.pan_number)) throw validation('PAN must look like ABCDE1234F')
     if (data.pincode && !PINCODE_RE.test(String(data.pincode).trim())) throw validation('Pincode must be 6 digits')
@@ -173,7 +176,7 @@ export class VendorsService {
     if (asVendor) {
       // Identity details that KYC verified can only be changed through support; blanks can still be filled in.
       const verified = ['VERIFIED', 'ACTIVE'].includes(vendor.status)
-      const locked = ['legal_name', 'gstin', 'pan_number', 'trade_license_number', 'fssai_license']
+      const locked = ['legal_name', 'gstin', 'pan_number', 'trade_license_number', 'fssai_license', 'udyam_number', 'business_proof_type']
       for (const k of locked) {
         if (data[k] === undefined) continue
         const current = String(vendor.profile?.[k] ?? '').trim()

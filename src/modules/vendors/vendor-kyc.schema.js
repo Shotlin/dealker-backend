@@ -16,7 +16,7 @@ export const SubmitKycSchema = {
         type: 'object',
         required: ['document_type', 'file_key'],
         properties: {
-          document_type: { type: 'string', enum: ['TRADE_LICENSE', 'GSTIN_CERTIFICATE', 'FSSAI_LICENSE', 'PAN_CARD', 'BANK_CANCELLED_CHEQUE', 'OTHER'] },
+          document_type: { type: 'string', enum: ['TRADE_LICENSE', 'GSTIN_CERTIFICATE', 'FSSAI_LICENSE', 'PAN_CARD', 'BANK_CANCELLED_CHEQUE', 'UDYAM_CERTIFICATE', 'OTHER'] },
           document_number: { type: 'string', maxLength: 100 },
           file_key: { type: 'string', minLength: 1, maxLength: 255 },
           file_url: { type: 'string', maxLength: 512 },
@@ -32,6 +32,8 @@ export const SubmitKycSchema = {
         gstin: { type: 'string' },
         fssai_license: { type: 'string' },
         pan_number: { type: 'string' },
+        udyam_number: { type: 'string' },
+        business_proof_type: { type: 'string', enum: ['GST', 'MSME'] },
       },
     },
   },

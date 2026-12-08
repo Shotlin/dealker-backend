@@ -19,12 +19,23 @@ import { VendorKycRepository } from '../vendors/vendor-kyc.repository.js'
 
 const ROOT = () => path.join(PRIVATE_DIR, 'vendor-kyc')
 export const MAX_BYTES = 8 * 1024 * 1024
-export const DOC_TYPES = ['TRADE_LICENSE', 'GSTIN_CERTIFICATE', 'FSSAI_LICENSE', 'PAN_CARD', 'BANK_CANCELLED_CHEQUE', 'OTHER']
+export const DOC_TYPES = ['TRADE_LICENSE', 'GSTIN_CERTIFICATE', 'FSSAI_LICENSE', 'PAN_CARD', 'BANK_CANCELLED_CHEQUE', 'UDYAM_CERTIFICATE', 'OTHER']
 const EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'application/pdf': 'pdf' }
 const MIME = Object.fromEntries(Object.entries(EXT).map(([m, e]) => [e, m]))
-/** What a vendor must have on file (and not rejected) before the application can go for review. */
-export const REQUIRED_DOCS = ['PAN_CARD', 'GSTIN_CERTIFICATE']
-const REQUIRED_PROFILE = [['legal_name', 'Legal business name'], ['gstin', 'GSTIN'], ['pan_number', 'PAN'], ['address_line1', 'Address'], ['city', 'City'], ['pincode', 'Pincode']]
+/**
+ * What a vendor must have on file (and not rejected) before the application can go for review:
+ * PAN, plus ONE business proof — GST (GSTIN + certificate) or MSME (Udyam number + certificate), never both.
+ * Vendors who predate the choice (no `business_proof_type`) are GST vendors if they gave a GSTIN, else must pick.
+ */
+export const REQUIRED_DOCS = ['PAN_CARD']
+const REQUIRED_PROFILE = [['legal_name', 'Legal business name'], ['pan_number', 'PAN'], ['address_line1', 'Address'], ['city', 'City'], ['pincode', 'Pincode']]
+const PROOF = {
+  GST: { doc: 'GSTIN_CERTIFICATE', docLabel: 'GSTIN certificate', field: 'gstin', fieldLabel: 'GSTIN' },
+  MSME: { doc: 'UDYAM_CERTIFICATE', docLabel: 'Udyam (MSME) certificate', field: 'udyam_number', fieldLabel: 'Udyam number' },
+}
+export const proofTypeOf = (profile, docs = []) =>
+  profile.business_proof_type
+  || (String(profile.gstin ?? '').trim() || docs.some((d) => d.document_type === 'GSTIN_CERTIFICATE') ? 'GST' : null)
 
 const err = (statusCode, message, code = 'KYC_FILE_ERROR', extra = {}) => Object.assign(new Error(message), { statusCode, code, ...extra })
 
@@ -131,11 +142,16 @@ export async function submitForReview(vendorId) {
   const docs = (await query('SELECT document_type, status FROM vendor_documents WHERE vendor_id = $1', [vendorId])).rows
   const profile = (await query('SELECT * FROM vendor_profiles WHERE vendor_id = $1', [vendorId])).rows[0] || {}
   const missing = []
-  for (const t of REQUIRED_DOCS) {
-    const ok = docs.some((d) => d.document_type === t && d.status !== 'REJECTED' && d.status !== 'EXPIRED')
-    if (!ok) missing.push(t === 'PAN_CARD' ? 'PAN card document' : 'GSTIN certificate')
-  }
+  const live = (t) => docs.some((d) => d.document_type === t && d.status !== 'REJECTED' && d.status !== 'EXPIRED')
+  for (const t of REQUIRED_DOCS) if (!live(t)) missing.push('PAN card document')
   for (const [k, label] of REQUIRED_PROFILE) if (!String(profile[k] ?? '').trim()) missing.push(label)
+  const proofType = proofTypeOf(profile, docs)
+  if (!proofType) missing.push('GST or MSME choice')
+  else {
+    const p = PROOF[proofType]
+    if (!live(p.doc)) missing.push(p.docLabel)
+    if (!String(profile[p.field] ?? '').trim()) missing.push(p.fieldLabel)
+  }
   if (missing.length) throw err(400, `Add these first: ${missing.join(', ')}`, 'INCOMPLETE', { missing })
   const repo = new VendorKycRepository()
   const updated = await repo.updateVendorStatus(vendorId, 'KYC_SUBMITTED')

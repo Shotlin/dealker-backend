@@ -1,7 +1,7 @@
 import { cacheGet, cacheSet, cacheDel, cacheDeletePattern } from '../../utils/cache.js'
 import { logger } from '../../config/logger.js'
 import { emit as emitAudit } from '../../utils/audit-log.js'
-import { allocationQueue } from '../../config/bullmq.js'
+import { enqueueShopRecompute } from '../../utils/shop-location-sync.js'
 import { invalidateServiceablePincodeCache } from '../../utils/serviceable-pincode-cache.js'
 import { cleanPincodeList } from '../../utils/pincode.js'
 
@@ -213,13 +213,13 @@ export class ShopsService {
       data.pincode_only !== undefined &&
       data.pincode_only !== existing.pincode_only
 
-    if (pincodesChanged || radiusChanged || pincodeOnlyChanged) {
+    const moved =
+      (data.lat !== undefined && Number(data.lat) !== Number(existing.lat)) ||
+      (data.lng !== undefined && Number(data.lng) !== Number(existing.lng))
+
+    if (pincodesChanged || radiusChanged || pincodeOnlyChanged || moved) {
       try {
-        await allocationQueue.add(
-          'recompute-by-shop',
-          { type: 'recompute-by-shop', shopId: id },
-          { jobId: `recompute-by-shop:${id}` }
-        )
+        await enqueueShopRecompute(id)
         logger.info(
           { shopId: id, pincodesChanged, radiusChanged, pincodeOnlyChanged, action: 'allocation_recompute_enqueued' },
           'Allocation recompute enqueued for shop area change'

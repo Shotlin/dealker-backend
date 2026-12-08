@@ -61,6 +61,7 @@ export const buildApp = async () => {
   await app.register(import("./plugins/multipart.plugin.js"));
   if (process.env.DISABLE_SOCKETIO !== "true") {
     await app.register(import("./plugins/socketio.plugin.js"));
+    await app.register(import("./plugins/admin-alerts-live.plugin.js"));
   }
 
   // ─── GLOBAL HOOKS ──────────────────────────────────────

@@ -31,6 +31,7 @@ export const adminAlertsRoutes = async function alertsAdminRoutes(fastify) {
     },
   })
   fastify.get('/unread-count', { preHandler: view, handler: guard((r) => svc.unreadCount(uid(r))) })
+  fastify.get('/pending', { preHandler: view, handler: guard(() => svc.pending()) })
   fastify.get('/summary', { preHandler: view, handler: guard(() => svc.summary()) })
   fastify.post('/read', { preHandler: view, handler: guard((r) => svc.markRead(uid(r), r.body?.ids)) })
   fastify.post('/read-all', { preHandler: view, handler: guard((r) => svc.markAllRead(uid(r), { type: String(r.body?.type || '') })) })

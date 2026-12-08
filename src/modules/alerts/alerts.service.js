@@ -120,6 +120,66 @@ export class AlertsService {
         entityType: 'auction', entityId: a.id, link: `/auctions/${a.id}`, dedupeKey: `auction-ending:${a.id}` })
       if (id) raised += 1
     }
+    // scheduled orders due within the hour that nobody has placed yet
+    const due = await query(
+      `SELECT id, scheduled_for FROM scheduled_orders WHERE status = 'SCHEDULED' AND scheduled_for <= NOW() + interval '1 hour' AND scheduled_for > NOW() - interval '1 day'`)
+    for (const o of due.rows) {
+      const id = await emitAlert({ type: 'SCHEDULED_ORDER_DUE', severity: 'WARNING', title: 'A scheduled order is due within the hour',
+        entityType: 'scheduled_order', entityId: o.id, link: '/orders', dedupeKey: `sched-due:${o.id}` })
+      if (id) raised += 1
+    }
     return { raised }
+  }
+
+  /**
+   * Work still waiting for an admin, per sidebar section (nav href → count). Computed live from the source
+   * tables so a red dot disappears the moment the work is done, independent of alert read state.
+   */
+  async pending() {
+    const q = async (sql) => { try { return (await query(sql)).rows[0].n } catch { return 0 } }
+    const [orders, b2b, auctionOrders, returns, exchanges, repairs, sell, sellPay, auctions, products, qc, vendors, subs, ads, demand, settle, support, sched] = await Promise.all([
+      q(`SELECT COUNT(*)::int n FROM orders WHERE status = 'PENDING'`),
+      q(`SELECT COUNT(*)::int n FROM b2b_orders WHERE status = 'PAID'`),
+      q(`SELECT COUNT(*)::int n FROM auctions WHERE status = 'AWAITING_PAYMENT'`),
+      q(`SELECT COUNT(*)::int n FROM refund_requests WHERE status = 'PENDING'`),
+      q(`SELECT COUNT(*)::int n FROM order_exchanges WHERE needs_attention OR status IN ('COLLECTED')`),
+      q(`SELECT COUNT(*)::int n FROM repair_requests WHERE status IN ('REQUESTED','ESTIMATE_APPROVED','QC_PENDING')`),
+      q(`SELECT COUNT(*)::int n FROM sell_requests WHERE status = 'PENDING'`),
+      q(`SELECT COUNT(*)::int n FROM sell_requests WHERE payout_status = 'PENDING'`),
+      q(`SELECT COUNT(*)::int n FROM auctions WHERE status = 'PENDING_APPROVAL'`),
+      q(`SELECT COUNT(*)::int n FROM shop_products WHERE approval_status = 'PENDING' AND deleted_at IS NULL`),
+      q(`SELECT COUNT(*)::int n FROM shop_products WHERE qc_status = 'PENDING' AND deleted_at IS NULL`),
+      q(`SELECT COUNT(*)::int n FROM vendors WHERE status = 'KYC_SUBMITTED'`),
+      q(`SELECT 0::int n`),
+      q(`SELECT COUNT(*)::int n FROM ad_campaigns WHERE status = 'PENDING_REVIEW'`),
+      q(`SELECT COUNT(*)::int n FROM b2b_requirements WHERE status = 'OPEN' AND posted_by_type = 'VENDOR'`),
+      q(`SELECT COUNT(*)::int n FROM settlement_payouts WHERE status = 'PENDING'`),
+      q(`SELECT COALESCE(SUM(agent_unread),0)::int n FROM support_tickets WHERE status IN ('OPEN','ASSIGNED','IN_PROGRESS','REOPENED')`),
+      q(`SELECT COUNT(*)::int n FROM scheduled_orders WHERE status = 'SCHEDULED' AND scheduled_for <= NOW() + interval '1 hour'`),
+    ])
+    const map = {
+      '/orders': orders + sched, '/vendors-marketplace': b2b + demand, '/orders/auction': auctionOrders,
+      '/refund-requests': returns, '/exchange-requests': exchanges, '/repairs': repairs, '/sell-requests': sell,
+      '/sell-requests/finance': sellPay, '/auctions': auctions, '/products': products, '/qc': qc, '/vendors': vendors,
+      '/subscriptions': subs, '/ads': ads, '/settlements': settle, '/support': support,
+    }
+    const items = [
+      { key: '/orders', label: 'B2C orders & scheduled sends', count: map['/orders'] },
+      { key: '/vendors-marketplace', label: 'B2B orders & vendor demand', count: map['/vendors-marketplace'] },
+      { key: '/orders/auction', label: 'Auction orders awaiting payment', count: auctionOrders },
+      { key: '/refund-requests', label: 'Return / refund requests', count: returns },
+      { key: '/exchange-requests', label: 'Exchange orders to handle', count: exchanges },
+      { key: '/repairs', label: 'Repair requests', count: repairs },
+      { key: '/sell-requests', label: 'Sell requests', count: sell },
+      { key: '/sell-requests/finance', label: 'Sell payouts to pay', count: sellPay },
+      { key: '/auctions', label: 'Auctions awaiting approval', count: auctions },
+      { key: '/products', label: 'Products awaiting approval', count: products },
+      { key: '/qc', label: 'Products awaiting QC', count: qc },
+      { key: '/vendors', label: 'Vendors awaiting KYC review', count: vendors },
+      { key: '/ads', label: 'Ad campaigns awaiting approval', count: ads },
+      { key: '/settlements', label: 'Vendor payouts pending', count: settle },
+      { key: '/support', label: 'Unread support messages', count: support },
+    ].filter((i) => i.count > 0)
+    return { map, items, total: items.reduce((n, i) => n + i.count, 0) }
   }
 }

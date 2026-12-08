@@ -6,6 +6,7 @@
  */
 
 import { query } from '../../config/database.js'
+import { onShopLocationChanged } from '../../utils/shop-location-sync.js'
 
 export class VendorsRepository {
   /**
@@ -187,7 +188,7 @@ export class VendorsRepository {
     let idx = 2
 
     for (const key of [
-      'legal_name', 'trade_license_number', 'gstin', 'fssai_license', 'pan_number',
+      'legal_name', 'trade_license_number', 'gstin', 'fssai_license', 'pan_number', 'udyam_number', 'business_proof_type',
       'address_line1', 'address_line2', 'city', 'state', 'pincode', 'latitude', 'longitude', 'metadata'
     ]) {
       if (profileData[key] !== undefined) {
@@ -211,14 +212,17 @@ export class VendorsRepository {
     if (typeof latitude === 'number' && typeof longitude === 'number'
       && latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180) {
       const text = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null)
-      await query(
+      const { rows: moved } = await query(
         `UPDATE shops SET lat = $2, lng = $3,
                 address_line1 = COALESCE($4, address_line1), city = COALESCE($5, city),
                 state = COALESCE($6, state), pincode = COALESCE($7, pincode), updated_at = NOW()
-          WHERE vendor_id = $1 AND is_platform = false AND deleted_at IS NULL`,
+          WHERE vendor_id = $1 AND is_platform = false AND deleted_at IS NULL
+        RETURNING id`,
         [vendorId, latitude, longitude, text(profileData.address_line1), text(profileData.city),
           text(profileData.state), text(profileData.pincode)]
       )
+      // Raw SQL bypasses ShopsService, so clear the shop caches + re-match customers here (not on TTL expiry).
+      await onShopLocationChanged(moved.map((r) => r.id))
     }
 
     return this.findById(vendorId)

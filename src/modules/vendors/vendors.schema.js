@@ -48,6 +48,8 @@ export const UpdateVendorProfileSchema = {
     gstin: { type: 'string', maxLength: 50 },
     fssai_license: { type: 'string', maxLength: 100 },
     pan_number: { type: 'string', maxLength: 50 },
+    udyam_number: { type: 'string', maxLength: 30 },
+    business_proof_type: { type: 'string', enum: ['GST', 'MSME'] },
     address_line1: { type: 'string' },
     address_line2: { type: 'string' },
     city: { type: 'string', maxLength: 100 },
