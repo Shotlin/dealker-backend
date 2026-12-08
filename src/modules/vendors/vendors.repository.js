@@ -215,7 +215,11 @@ export class VendorsRepository {
       const { rows: moved } = await query(
         `UPDATE shops SET lat = $2, lng = $3,
                 address_line1 = COALESCE($4, address_line1), city = COALESCE($5, city),
-                state = COALESCE($6, state), pincode = COALESCE($7, pincode), updated_at = NOW()
+                state = COALESCE($6, state), pincode = COALESCE($7, pincode),
+                -- the shop must serve the area it now sits in (the old areas stay: the vendor may still deliver there)
+                serviceable_pincodes = CASE WHEN $7::text IS NOT NULL AND NOT ($7::text = ANY(serviceable_pincodes))
+                                            THEN array_append(serviceable_pincodes, $7::text) ELSE serviceable_pincodes END,
+                updated_at = NOW()
           WHERE vendor_id = $1 AND is_platform = false AND deleted_at IS NULL
         RETURNING id`,
         [vendorId, latitude, longitude, text(profileData.address_line1), text(profileData.city),

@@ -1,4 +1,5 @@
 import { buildApp } from './app.js'
+import { startVendorGeoReconcile } from './utils/vendor-geo-reconcile.js'
 import { env } from './config/env.js'
 import { testConnection, closePool } from './config/database.js'
 import { closeRedis } from './config/redis.js'
@@ -69,6 +70,9 @@ const start = async () => {
     // Shiprocket Quick tracking poller (no-op while nothing is active)
     const shiprocketOrders = new ShiprocketOrdersService()
     setInterval(() => { shiprocketOrders.syncActive().catch(() => {}) }, 60_000).unref()
+
+    // A vendor's saved map pin and their shop's pin must agree (every "nearby" feature reads the shop's); heals + clears caches.
+    startVendorGeoReconcile()
 
     // Start campaign scheduler poller
     startCampaignScheduler()

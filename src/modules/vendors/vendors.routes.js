@@ -20,7 +20,8 @@ import { randomBytes } from 'node:crypto'
 import { AuthService } from '../auth/auth.service.js'
 import { AuthRepository } from '../auth/auth.repository.js'
 import { VendorStaffRepository } from './vendor-staff.repository.js'
-import { requireVendorScope } from '../../middlewares/vendor-scope.js'
+import { requireVendorScope, isPlatformUser } from '../../middlewares/vendor-scope.js'
+import { checkVendorVisibility, fixVendorVisibility } from './vendors.visibility.js'
 import { requirePermission } from '../../middlewares/permission-check.js'
 import { query } from '../../config/database.js'
 
@@ -192,6 +193,30 @@ export async function vendorRoutes(fastify) {
     ],
     schema: { body: UpdateVendorProfileSchema },
     handler: controller.updateProfile,
+  })
+
+  // 7b. "Why am I not getting requests?" — plain-words checks, and a one-tap repair for the fixable ones.
+  const ownVendor = (request, reply) => {
+    if (!isPlatformUser(request.user) && request.vendorId !== request.params.vendorId) {
+      reply.code(403).send({ success: false, code: 'CROSS_SHOP_ACCESS_DENIED', message: 'Forbidden — resource is not scoped to your vendor' })
+      return false
+    }
+    return true
+  }
+  fastify.get('/:vendorId/visibility', {
+    preHandler: [fastify.authenticate, requirePermission('vendors.view'), requireVendorScope({ allowOnboarding: true })],
+    handler: async (request, reply) => {
+      if (!ownVendor(request, reply)) return reply
+      return { success: true, data: await checkVendorVisibility(request.params.vendorId, request.user.id) }
+    },
+  })
+  fastify.post('/:vendorId/visibility/fix', {
+    preHandler: [fastify.authenticate, requirePermission('vendors.update'), requireVendorScope({ allowOnboarding: true })],
+    handler: async (request, reply) => {
+      if (!ownVendor(request, reply)) return reply
+      const data = await fixVendorVisibility(request.params.vendorId, request.user.id, { ensureShop: (id) => repository.ensureShop(id) })
+      return { success: true, data }
+    },
   })
 
   // 8. Update vendor settings (Operating Config & Financials)

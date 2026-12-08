@@ -1,7 +1,8 @@
 import { cacheGet, cacheSet, cacheDel, cacheDeletePattern } from '../../utils/cache.js'
 import { logger } from '../../config/logger.js'
+import { query } from '../../config/database.js'
 import { emit as emitAudit } from '../../utils/audit-log.js'
-import { enqueueShopRecompute } from '../../utils/shop-location-sync.js'
+import { enqueueShopRecompute, onShopLocationChanged } from '../../utils/shop-location-sync.js'
 import { invalidateServiceablePincodeCache } from '../../utils/serviceable-pincode-cache.js'
 import { cleanPincodeList } from '../../utils/pincode.js'
 
@@ -193,6 +194,22 @@ export class ShopsService {
     // Service area / active flag may have changed: validate-pincode must see
     // the dashboard edit now, not after its 5-minute in-process TTL.
     invalidateServiceablePincodeCache()
+
+    // The pin moved (dashboard edit): the vendor's saved pin follows, the marketplace-shop cache is dropped and customers are
+    // re-matched — the same reaction as when the vendor moves it themselves, so the two never disagree.
+    const pinMoved = (data.lat !== undefined && Number(data.lat) !== Number(existing.lat))
+      || (data.lng !== undefined && Number(data.lng) !== Number(existing.lng))
+    if (pinMoved) {
+      try {
+        if (existing.vendor_id && !existing.is_platform) {
+          await query(
+            `UPDATE vendor_profiles SET latitude = $2, longitude = $3 WHERE vendor_id = $1
+                AND ($2::numeric BETWEEN -90 AND 90) AND ($3::numeric BETWEEN -180 AND 180) AND NOT ($2::numeric = 0 AND $3::numeric = 0)`,
+            [existing.vendor_id, shop.lat, shop.lng])
+        }
+      } catch (err) { logger.warn({ err: err.message, shopId: id }, 'vendor pin sync after shop edit failed') }
+      await onShopLocationChanged([id])
+    }
 
     // Task 13.3: Trigger allocation recompute when serviceable_pincodes,
     // delivery_radius_km, or pincode_only changes (Requirements 4.8, 4.9).
