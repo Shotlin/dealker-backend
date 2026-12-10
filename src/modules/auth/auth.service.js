@@ -1,5 +1,6 @@
 import { generateOTP, storeOTP, verifyOTP } from '../../utils/otp.js'
-import { sendSmsOtp, verifySmsOtp } from '../../utils/sms.js'
+import { resolveSmsConfig, sendSmsOtp, verifySmsOtp } from '../../utils/sms.js'
+import { getRuntime, refreshRuntime } from '../sms-settings/sms-settings.runtime.js'
 import { generateTokenPair, signAccessToken, signRefreshToken, verifyToken } from '../../utils/jwt.js'
 import { ROLE_PERMISSIONS } from '../../utils/permissions.js'
 import { orderQueue } from '../../config/bullmq.js'
@@ -53,29 +54,33 @@ export class AuthService {
     this.repo = repository
   }
 
+  /**
+   * Phones that use the fixed demo OTP (DEMO_OTP_CODE) and never get a real SMS: the list kept in the dashboard
+   * (SMS OTP page) plus, when ALLOW_DEMO_OTP is on, the explicit numbers in the DEMO_OTP_PHONES env var.
+   */
   _demoOtpPhones() {
-    return `${env.DEMO_OTP_PHONES || ''}`
-      .split(',')
-      .map((p) => normalizePhoneForOtp(p))
-      .filter(Boolean)
+    const fromDashboard = [...getRuntime().demoPhones]
+    const fromEnv = env.ALLOW_DEMO_OTP
+      ? `${env.DEMO_OTP_PHONES || ''}`.split(',').map((p) => normalizePhoneForOtp(p)).filter(Boolean)
+      : []
+    return [...new Set([...fromDashboard, ...fromEnv])]
   }
 
   /**
-   * DEV ONLY: DEMO_OTP_PHONES=* makes the fixed demo OTP (DEMO_OTP_CODE, default 123456) work for
-   * EVERY phone number, with no SMS sent. Remove the `*` (or set ALLOW_DEMO_OTP=false) before the
-   * production launch and the real SMS provider is used again.
+   * DEV ONLY: DEMO_OTP_PHONES=* makes the demo OTP work for EVERY phone number. It is ignored in production,
+   * so a leftover `*` on the live server can never open every account.
    */
   _isDemoOtpForAll() {
-    return Boolean(env.ALLOW_DEMO_OTP) && `${env.DEMO_OTP_PHONES || ''}`.split(',').map((p) => p.trim()).includes('*')
+    return Boolean(env.ALLOW_DEMO_OTP) && env.NODE_ENV !== 'production'
+      && `${env.DEMO_OTP_PHONES || ''}`.split(',').map((p) => p.trim()).includes('*')
   }
 
   _isDemoOtpEnabled() {
-    return env.ALLOW_DEMO_OTP && (this._demoOtpPhones().length > 0 || this._isDemoOtpForAll())
+    return this._demoOtpPhones().length > 0 || this._isDemoOtpForAll()
   }
 
-  /** A phone that is explicitly listed in DEMO_OTP_PHONES (the `*` wildcard does not count). */
+  /** A phone that is explicitly listed (the `*` wildcard does not count). */
   _isListedDemoPhone(phone) {
-    if (!env.ALLOW_DEMO_OTP) return false
     return this._demoOtpPhones().includes(normalizePhoneForOtp(phone))
   }
 
@@ -91,6 +96,7 @@ export class AuthService {
    */
   async sendOtp(phone, { namespace } = {}) {
     const otpKey = namespace ? `${namespace}:${phone}` : phone
+    await refreshRuntime()
     if (this._isDemoOtpPhone(phone)) {
       await redis.del(`${SMS_SESSION_PREFIX}${otpKey}`)
       logger.info({ phone: phone.slice(-4) }, 'Demo OTP bypass used')
@@ -100,30 +106,9 @@ export class AuthService {
       }
     }
 
-    // Production mode — use 2Factor.in
-    if (env.NODE_ENV === 'production' && env.SMS_PROVIDER === '2factor') {
+    // Real SMS (2Factor.in) when it is set up: dashboard "SMS OTP" page first, legacy env vars as a fallback.
+    if (await resolveSmsConfig()) {
       const smsResult = await sendSmsOtp(phone)
-
-      if (!smsResult.success) {
-        logger.error({ phone: phone.slice(-4) }, '2Factor SMS failed, falling back to dev OTP')
-        // Fall through to dev mode as fallback
-      } else {
-        // Store session ID for verification
-        await redis.set(
-          `${SMS_SESSION_PREFIX}${otpKey}`,
-          smsResult.sessionId,
-          'EX',
-          env.OTP_EXPIRY_SECONDS
-        )
-        logger.info({ phone: phone.slice(-4) }, 'OTP sent via 2Factor SMS')
-        return {}
-      }
-    }
-
-    // Development mode OR 2Factor with SMS_PROVIDER=2factor in dev (for testing real SMS)
-    if (env.SMS_PROVIDER === '2factor' && env.TWO_FACTOR_API_KEY) {
-      const smsResult = await sendSmsOtp(phone)
-
       if (smsResult.success) {
         await redis.set(
           `${SMS_SESSION_PREFIX}${otpKey}`,
@@ -131,8 +116,13 @@ export class AuthService {
           'EX',
           env.OTP_EXPIRY_SECONDS
         )
-        logger.info({ phone: phone.slice(-4) }, 'OTP sent via 2Factor SMS (dev)')
+        logger.info({ phone: phone.slice(-4) }, 'OTP sent via 2Factor SMS')
         return { smsOtp: true }  // Flag: tell controller not to return OTP
+      }
+      logger.error({ phone: phone.slice(-4) }, '2Factor SMS failed')
+      if (env.NODE_ENV === 'production') {
+        // Never pretend a code was sent: tell the person to try again (a 4xx so the app shows the message).
+        throw Object.assign(new Error('We could not send the OTP right now. Please try again in a minute.'), { statusCode: 400, code: 'OTP_SEND_FAILED' })
       }
     }
 
@@ -184,6 +174,7 @@ export class AuthService {
   async verifyPhoneOtp(phone, otp, { namespace } = {}) {
     const otpKey = namespace ? `${namespace}:${phone}` : phone
     let otpValid = false
+    await refreshRuntime()
 
     if (this._isDemoOtpPhone(phone)) {
       if (`${otp || ''}`.trim() !== env.DEMO_OTP_CODE) {

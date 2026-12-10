@@ -1,7 +1,35 @@
 import { env } from '../config/env.js'
 import { logger } from '../config/logger.js'
+import { refreshRuntime } from '../modules/sms-settings/sms-settings.runtime.js'
 
-const TWO_FACTOR_BASE = 'https://2factor.in/API/V1'
+// Fixed in production; the env override exists only so tests can point at a local fake of 2Factor.
+const TWO_FACTOR_BASE = process.env.TWO_FACTOR_BASE_URL || 'https://2factor.in/API/V1'
+
+/**
+ * Which 2Factor account to use: the dashboard's SMS OTP settings when switched on, else the legacy env vars,
+ * else null (real SMS is not configured).
+ * @returns {Promise<{ source: 'dashboard'|'env', apiKey: string, template: string } | null>}
+ */
+export async function resolveSmsConfig() {
+  const rt = await refreshRuntime()
+  if (rt.enabled) return { source: 'dashboard', apiKey: rt.apiKey, template: rt.template }
+  if (env.SMS_PROVIDER === '2factor' && env.TWO_FACTOR_API_KEY) {
+    return { source: 'env', apiKey: env.TWO_FACTOR_API_KEY, template: env.TWO_FACTOR_TEMPLATE || env.TWO_FACTOR_SENDER || 'GroceryAppOTP' }
+  }
+  return null
+}
+
+/** 2Factor SMS balance for a key: also proves the key is valid. No SMS is sent. */
+export async function checkSmsBalance(apiKey) {
+  try {
+    const res = await fetch(`${TWO_FACTOR_BASE}/${encodeURIComponent(apiKey)}/BAL/SMS`, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10_000) })
+    const data = await res.json().catch(() => null)
+    if (data?.Status === 'Success') return { success: true, balance: Number(data.Details), message: `Connected. SMS balance: ${data.Details}` }
+    return { success: false, balance: null, message: data?.Details ? `2Factor says: ${data.Details}` : `2Factor returned ${res.status}` }
+  } catch (err) {
+    return { success: false, balance: null, message: `Could not reach 2Factor (${err.name === 'TimeoutError' ? 'timed out' : err.message})` }
+  }
+}
 
 /**
  * Normalize phone number to 10-digit Indian mobile number for 2Factor API
@@ -22,18 +50,17 @@ function normalizePhone(phone) {
  * @param {string} phone - 10-digit Indian mobile number
  * @returns {{ success: boolean, sessionId?: string, message?: string }}
  */
-export async function sendSmsOtp(phone) {
-  if (env.SMS_PROVIDER !== '2factor' || !env.TWO_FACTOR_API_KEY) {
+export async function sendSmsOtp(phone, override = null) {
+  const cfg = override || (await resolveSmsConfig())
+  if (!cfg) {
     logger.warn('SMS provider not configured — skipping real SMS')
     return { success: false, message: 'SMS not configured' }
   }
 
   try {
     const cleanPhone = normalizePhone(phone)
-    // Template: prefer TWO_FACTOR_TEMPLATE, fall back to TWO_FACTOR_SENDER (legacy alias).
-    const template = env.TWO_FACTOR_TEMPLATE || env.TWO_FACTOR_SENDER || 'GroceryAppOTP'
     // 2Factor API: GET /API/V1/{api_key}/SMS/{phone}/AUTOGEN/{template}
-    const url = `${TWO_FACTOR_BASE}/${env.TWO_FACTOR_API_KEY}/SMS/${cleanPhone}/AUTOGEN/${template}`
+    const url = `${TWO_FACTOR_BASE}/${encodeURIComponent(cfg.apiKey)}/SMS/${cleanPhone}/AUTOGEN/${encodeURIComponent(cfg.template)}`
 
     const res = await fetch(url, {
       method: 'GET',
@@ -61,15 +88,15 @@ export async function sendSmsOtp(phone) {
  * @param {string} otp - OTP entered by user
  * @returns {{ success: boolean, message?: string }}
  */
-export async function verifySmsOtp(sessionId, otp) {
-  if (env.SMS_PROVIDER !== '2factor' || !env.TWO_FACTOR_API_KEY) {
+export async function verifySmsOtp(sessionId, otp, override = null) {
+  const cfg = override || (await resolveSmsConfig())
+  if (!cfg) {
     return { success: false, message: 'SMS not configured' }
   }
 
   try {
     // VERIFY uses sessionId (not VERIFY3 which expects phone number)
-    const url = `${TWO_FACTOR_BASE}/${env.TWO_FACTOR_API_KEY}/SMS/VERIFY/${sessionId}/${otp}`
-    logger.debug({ sessionId, otp, otpLength: otp?.length, otpType: typeof otp }, '2Factor verify — submitting')
+    const url = `${TWO_FACTOR_BASE}/${encodeURIComponent(cfg.apiKey)}/SMS/VERIFY/${encodeURIComponent(sessionId)}/${encodeURIComponent(String(otp ?? '').trim())}`
 
     const res = await fetch(url, {
       method: 'GET',

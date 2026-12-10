@@ -280,6 +280,11 @@ export const buildApp = async () => {
     },
   );
 
+  // SMS OTP [ADMIN] — dashboard-managed 2Factor key + template + demo numbers
+  await app.register(import("./modules/sms-settings/sms-settings.routes.js"), {
+    prefix: "/api/v1/admin/sms-settings",
+  });
+
   // Ola Maps — dashboard-managed key (admin) + keyless proxy for the apps (geocode / reverse / directions / style)
   {
     const { olaMapsAdminRoutes, olaMapsPublicRoutes } = await import("./modules/ola-maps/ola-maps.routes.js");

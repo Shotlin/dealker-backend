@@ -1,4 +1,5 @@
 import { getClient, query } from '../../config/database.js'
+import { getRuntime } from '../sms-settings/sms-settings.runtime.js'
 import { env } from '../../config/env.js'
 import { redis } from '../../config/redis.js'
 import { invalidateAuthContext } from '../../utils/auth-context.js'
@@ -23,7 +24,7 @@ export class AccountDeletionError extends Error {
 function requireEligible(user) {
   if (!user) throw new AccountDeletionError(404, 'ACCOUNT_NOT_FOUND', 'Account not found.')
 
-  const demoPhones = String(env.DEMO_OTP_PHONES || '').split(',').map(normalizePhoneForOtp).filter(Boolean)
+  const demoPhones = [...String(env.DEMO_OTP_PHONES || '').split(',').map(normalizePhoneForOtp).filter(Boolean), ...getRuntime().demoPhones]
   const phone = normalizePhoneForOtp(user.phone)
   const protectedPhone = PROTECTED_PHONES.has(phone) || demoPhones.includes(phone)
   if (!ELIGIBLE_ROLES.has(user.role) || user.platform_role || user.is_staff
