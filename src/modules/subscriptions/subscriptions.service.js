@@ -28,8 +28,10 @@ const LIVE = `
 const CURRENT = `${LIVE}
   JOIN subscription_plans fp ON fp.tier = 'FREE'`
 
+// What counts toward the plan: the catalogue items the vendor can SEE in My Products. Devices added inside a bulk-demand
+// offer (demand_requirement_id set) are hidden from that list, so they must not use up the limit either.
 const USED = `(SELECT COUNT(*)::int FROM shop_products sp JOIN products p ON p.id = sp.product_id
-                WHERE p.owner_vendor_id = v.id AND sp.deleted_at IS NULL AND p.deleted_at IS NULL)`
+                WHERE p.owner_vendor_id = v.id AND sp.deleted_at IS NULL AND p.deleted_at IS NULL AND sp.demand_requirement_id IS NULL)`
 
 const num = (v) => (v == null ? null : Number(v))
 

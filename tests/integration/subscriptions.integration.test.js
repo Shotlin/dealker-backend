@@ -106,6 +106,26 @@ d('subscriptions (real database)', () => {
     } finally { await q(`UPDATE subscription_plans SET listing_limit = 25 WHERE tier = 'FREE'`) }
   })
 
+  it('listing limit: devices hidden inside a bulk-demand offer do not use up the plan (only what My Products shows counts)', async () => {
+    const v = await mkVendor('Demand Hidden Vendor'); await mkShop(v.id)
+    await q(`UPDATE subscription_plans SET listing_limit = 3 WHERE tier = 'FREE'`)
+    try {
+      const a = await list(v.id, 1); const b = await list(v.id, 2); const c = await list(v.id, 3)
+      // two of them were added inside a demand offer: hidden from My Products
+      for (const l of [b, c]) {
+        const n = String(Math.floor(Math.random() * 1e8)).padStart(8, '0')
+        const dr = (await q(`INSERT INTO b2b_requirements (requirement_number, title, product_name, quantity_needed, response_deadline)
+                             VALUES ($1,'t','p',1, NOW() + interval '1 day') RETURNING id`, ['REQ-T' + n])).rows[0]
+        await q('UPDATE shop_products SET demand_requirement_id = $2 WHERE id = $1', [l.id ?? l.shopProductId ?? l.listingId, dr.id])
+      }
+      expect((await svc.me(v.id))).toMatchObject({ listingLimit: 3, listingsUsed: 1 })     // 5-of-5 "limit reached" with 3 visible was this bug
+      await expect(list(v.id, 4)).resolves.toBeTruthy()
+      await expect(list(v.id, 5)).resolves.toBeTruthy()
+      await expect(list(v.id, 6)).rejects.toMatchObject({ code: 'LISTING_LIMIT' })        // 3 visible now: the limit still holds
+      expect(a).toBeTruthy()
+    } finally { await q(`UPDATE subscription_plans SET listing_limit = 25 WHERE tier = 'FREE'`) }
+  })
+
   it('lists vendors by tier and flags those expiring soon', async () => {
     const v = await mkVendor('Soon Vendor')
     await svc.assign(v.id, { tier: 'PREMIUM', cycle: 'COMPLIMENTARY', days: 3 }, F.admin.id)

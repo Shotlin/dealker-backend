@@ -1,5 +1,5 @@
 import { query, getClient } from '../../config/database.js'
-import { signedUrl } from '../vendor-kyc-files/vendor-kyc-files.service.js'
+import { signedUrl, isPrivateKey, removeFile } from '../vendor-kyc-files/vendor-kyc-files.service.js'
 import { VendorsRepository } from '../vendors/vendors.repository.js'
 
 const vendorsRepo = new VendorsRepository()
@@ -9,12 +9,13 @@ const err = (statusCode, message, code = 'KYC_ERROR') => Object.assign(new Error
 // action → { from: allowed current statuses, to: new status, needsNote }
 const FLOW = {
   START_REVIEW:       { from: ['KYC_SUBMITTED', 'CORRECTION_REQUIRED'], to: 'UNDER_REVIEW' },
-  APPROVE:            { from: ['KYC_SUBMITTED', 'UNDER_REVIEW', 'CORRECTION_REQUIRED'], to: 'VERIFIED' },
+  // PENDING_ONBOARDING: an admin can approve a vendor whose documents they already hold (they never pressed Submit in the app).
+  APPROVE:            { from: ['PENDING_ONBOARDING', 'KYC_SUBMITTED', 'UNDER_REVIEW', 'CORRECTION_REQUIRED'], to: 'VERIFIED' },
   ACTIVATE:           { from: ['VERIFIED'], to: 'ACTIVE' },
   REQUEST_CORRECTION: { from: ['KYC_SUBMITTED', 'UNDER_REVIEW'], to: 'CORRECTION_REQUIRED', needsNote: true },
   REJECT:             { from: ['KYC_SUBMITTED', 'UNDER_REVIEW', 'CORRECTION_REQUIRED'], to: 'REJECTED', needsNote: true },
   SUSPEND:            { from: ['VERIFIED', 'ACTIVE'], to: 'SUSPENDED', needsNote: true },
-  REINSTATE:          { from: ['SUSPENDED', 'REJECTED'], to: 'ACTIVE' },
+  REINSTATE:          { from: ['SUSPENDED', 'REJECTED', 'DEACTIVATED'], to: 'ACTIVE' },
 }
 const NOTIFY = {
   START_REVIEW: ['KYC review started', 'Our team has started reviewing your documents.'],
@@ -50,7 +51,7 @@ export const kycAdmin = {
               (SELECT COUNT(*)::int FROM vendor_documents d WHERE d.vendor_id = v.id) AS docs_total,
               (SELECT COUNT(*) FILTER (WHERE d.status = 'VERIFIED')::int FROM vendor_documents d WHERE d.vendor_id = v.id) AS docs_verified,
               (SELECT COUNT(*) FILTER (WHERE d.status = 'REJECTED')::int FROM vendor_documents d WHERE d.vendor_id = v.id) AS docs_rejected,
-              (SELECT COUNT(*)::int FROM shop_products sp JOIN shops s ON s.id = sp.shop_id WHERE s.vendor_id = v.id AND sp.deleted_at IS NULL) AS listings,
+              (SELECT COUNT(*)::int FROM shop_products sp JOIN shops s ON s.id = sp.shop_id WHERE s.vendor_id = v.id AND sp.deleted_at IS NULL AND sp.demand_requirement_id IS NULL) AS listings,
               (SELECT MAX(r.created_at) FROM vendor_kyc_reviews r WHERE r.vendor_id = v.id AND r.action = 'SUBMIT') AS submitted_at
          ${base} ORDER BY (v.status IN ('KYC_SUBMITTED','UNDER_REVIEW')) DESC, v.created_at DESC LIMIT ${lim} OFFSET ${off}`, params)
     return { data: rows, pagination: { page: Number(page), limit: lim, total: cnt.rows[0].n } }
@@ -64,7 +65,7 @@ export const kycAdmin = {
     const history = (await query(`SELECT r.*, u.name AS reviewer_name FROM vendor_kyc_reviews r LEFT JOIN users u ON u.id = r.reviewer_id WHERE r.vendor_id = $1 ORDER BY r.created_at DESC`, [vendorId])).rows
     const shops = (await query(`SELECT id, name, city, state, pincode, is_active, commission_rate, seller_rating, total_orders FROM shops WHERE vendor_id = $1 AND deleted_at IS NULL`, [vendorId])).rows
     const stats = (await query(
-      `SELECT (SELECT COUNT(*)::int FROM shop_products sp JOIN shops s ON s.id = sp.shop_id WHERE s.vendor_id = $1 AND sp.deleted_at IS NULL) AS listings,
+      `SELECT (SELECT COUNT(*)::int FROM shop_products sp JOIN shops s ON s.id = sp.shop_id WHERE s.vendor_id = $1 AND sp.deleted_at IS NULL AND sp.demand_requirement_id IS NULL) AS listings,
               (SELECT COUNT(*)::int FROM seller_orders WHERE vendor_id = $1 AND status <> 'CANCELLED') AS orders,
               (SELECT COALESCE(SUM(item_subtotal),0) FROM seller_orders WHERE vendor_id = $1 AND status = 'DELIVERED') AS gmv,
               (SELECT COUNT(*)::int FROM b2b_orders WHERE seller_vendor_id = $1 OR buyer_vendor_id = $1) AS b2b_orders`, [vendorId])).rows[0]
@@ -120,6 +121,64 @@ export const kycAdmin = {
       `UPDATE vendor_documents SET status = $3, rejection_reason = $4, reviewed_by = $5, reviewed_at = NOW(), updated_at = NOW() WHERE id = $1 AND vendor_id = $2`,
       [docId, vendorId, status, status === 'REJECTED' ? reason.trim() : null, actorId])
     if (!rowCount) throw err(404, 'Document not found', 'NOT_FOUND')
+    return this.detail(vendorId)
+  },
+
+  /** Correct a document number the vendor typed wrongly. */
+  async editDocument(vendorId, docId, { document_number }, actorId) {
+    const num = document_number == null || String(document_number).trim() === '' ? null : String(document_number).trim().slice(0, 100)
+    const { rowCount } = await query(
+      `UPDATE vendor_documents SET document_number = $3, updated_at = NOW() WHERE id = $1 AND vendor_id = $2`, [docId, vendorId, num])
+    if (!rowCount) throw err(404, 'Document not found', 'NOT_FOUND')
+    return this.detail(vendorId)
+  },
+
+  /**
+   * "Edit" on a document: the admin uploads the right file on the vendor's behalf (e.g. a photo they were sent on WhatsApp).
+   * The new file goes back to PENDING so it is verified on purpose; the old private file is removed.
+   */
+  async replaceDocument(vendorId, docId, { file_key }, actorId) {
+    const cur = (await query('SELECT * FROM vendor_documents WHERE id = $1 AND vendor_id = $2', [docId, vendorId])).rows[0]
+    if (!cur) throw err(404, 'Document not found', 'NOT_FOUND')
+    await query(
+      `UPDATE vendor_documents SET file_key = $2, file_url = NULL, status = 'PENDING', rejection_reason = NULL, reviewed_by = NULL, reviewed_at = NULL, updated_at = NOW() WHERE id = $1`,
+      [docId, file_key])
+    if (cur.file_key && cur.file_key !== file_key && isPrivateKey(cur.file_key)) await removeFile(cur.file_key)
+    return this.detail(vendorId)
+  },
+
+  /**
+   * The "Active" switch. On: gets the vendor live from wherever it is (approving first when needed, with an override note);
+   * Off: suspends the vendor (reversible) and switches its shops off. Every step goes through `review`, so history,
+   * the vendor's notification and the shop checks stay the same as the normal buttons.
+   */
+  async setActive(vendorId, active, comments, actorId) {
+    const v = (await query(`SELECT status FROM vendors WHERE id = $1 AND deleted_at IS NULL`, [vendorId])).rows[0]
+    if (!v) throw err(404, 'Vendor not found', 'NOT_FOUND')
+    const note = String(comments || '').trim()
+    if (active) {
+      if (['PENDING_ONBOARDING', 'KYC_SUBMITTED', 'UNDER_REVIEW', 'CORRECTION_REQUIRED'].includes(v.status)) {
+        await this.review(vendorId, { action: 'APPROVE', override: true, comments: note || 'Activated by admin' }, actorId)
+        await this.review(vendorId, { action: 'ACTIVATE', comments: note || undefined }, actorId)
+      } else if (v.status === 'VERIFIED') {
+        await this.review(vendorId, { action: 'ACTIVATE', comments: note || undefined }, actorId)
+      } else if (['SUSPENDED', 'REJECTED', 'DEACTIVATED'].includes(v.status)) {
+        await this.review(vendorId, { action: 'REINSTATE', comments: note || undefined }, actorId)
+      } else {
+        await query(`UPDATE vendors SET is_active = TRUE, updated_at = NOW() WHERE id = $1`, [vendorId])
+        await query(`UPDATE shops SET is_active = TRUE WHERE vendor_id = $1 AND deleted_at IS NULL`, [vendorId])
+      }
+    } else {
+      if (!['ACTIVE', 'VERIFIED'].includes(v.status)) throw err(409, 'This vendor is not active, so there is nothing to switch off', 'INVALID_TRANSITION')
+      await this.review(vendorId, { action: 'SUSPEND', comments: note || 'Deactivated by Dealkr' }, actorId)
+      await query(`UPDATE shops SET is_active = FALSE WHERE vendor_id = $1 AND deleted_at IS NULL`, [vendorId])
+    }
+    return this.detail(vendorId)
+  },
+
+  async setShopActive(vendorId, shopId, active) {
+    const { rowCount } = await query(`UPDATE shops SET is_active = $3 WHERE id = $1 AND vendor_id = $2 AND deleted_at IS NULL`, [shopId, vendorId, Boolean(active)])
+    if (!rowCount) throw err(404, 'Shop not found', 'NOT_FOUND')
     return this.detail(vendorId)
   },
 }
