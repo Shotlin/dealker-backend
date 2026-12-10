@@ -392,6 +392,16 @@ export const savePickup = (actor, id, input = {}) => tx(async (client) => {
 }).then((first) => { if (first) notifySellEvent('PICKUP_SCHEDULED', id); return getManageJourney(actor, id) })
 
 const STAGE_OF = { PICKED_UP: 'PICKED_UP', IN_TRANSIT: 'IN_TRANSIT', RECEIVED: 'RECEIVED' }
+/** Stages where the buyer's team can still be at the seller's door with the phone not yet received. */
+const AT_PICKUP = ['PICKUP_REQUESTED', 'PICKUP_SCHEDULED', 'PICKED_UP', 'IN_TRANSIT']
+
+/** A lower price proposed at the door must be accepted by the seller before the phone moves. */
+async function assertNoPendingPriceDecision(client, id) {
+  const { rows: [q] } = await client.query('SELECT status, customer_decision FROM sell_request_qc WHERE request_id = $1', [id])
+  if (q?.status === 'PASSED' && q.customer_decision === 'PENDING') {
+    throw new SellError('PRICE_PENDING', 'Wait for the seller to accept the new price before taking the phone', 409)
+  }
+}
 const STAGE_ORDER = ['LISTED', 'OFFER_ACCEPTED', 'PICKUP_REQUESTED', 'PICKUP_SCHEDULED', 'PICKED_UP', 'IN_TRANSIT', 'RECEIVED', 'INSPECTING', 'FINAL_PRICE', 'PAYOUT_PENDING', 'PAID']
 const before = (stage, other) => STAGE_ORDER.indexOf(stage) < STAGE_ORDER.indexOf(other)
 
@@ -404,6 +414,7 @@ export async function setPickupStatus(actor, id, status, { note = null, provider
     if (!p) throw new SellError('NO_PICKUP', 'Arrange the pickup first', 409)
     if (p.status === status) return { changed: false }
     if (CLOSED.includes(r.status)) throw new SellError('INVALID_STATE', 'This request is closed', 409)
+    if (!system && ['PICKED_UP', 'IN_TRANSIT', 'RECEIVED'].includes(status)) await assertNoPendingPriceDecision(client, id)
     await client.query(
       `UPDATE sell_pickups SET status = $2, provider_status = COALESCE($3, provider_status),
               picked_up_at = CASE WHEN $2 IN ('PICKED_UP','IN_TRANSIT','RECEIVED') THEN COALESCE(picked_up_at, NOW()) ELSE picked_up_at END,
@@ -420,6 +431,7 @@ export async function setPickupStatus(actor, id, status, { note = null, provider
     return { changed: true, stage }
   })
   if (out.changed && out.stage) notifySellEvent(out.stage, id)
+  if (out.changed && out.stage === 'RECEIVED') await afterQc(id).catch(() => {})   // a phone already approved at the door moves straight on
   return system ? true : getManageJourney(actor, id)
 }
 
@@ -453,6 +465,7 @@ export const markReceived = (actor, id) => tx(async (client) => {
   if (isInPerson(r)) throw new SellError('INVALID_STATE', 'This is a face-to-face deal — complete it with the payment and selfie instead', 409)
   if (!r.fulfilment || !['PICKUP_REQUESTED', 'PICKUP_SCHEDULED', 'PICKED_UP', 'IN_TRANSIT'].includes(r.stage)) throw new SellError('INVALID_STATE', 'This request is not waiting for the phone to arrive', 409)
   if (!isStoreDeal(r) && !(await fundedOrNotRequired(client, r))) throw new SellError('VENDOR_NOT_FUNDED', 'The buyer must pay before the phone is received', 409)
+  await assertNoPendingPriceDecision(client, id)
   const { rows: [p] } = await client.query('SELECT * FROM sell_pickups WHERE request_id = $1 FOR UPDATE', [id])
   if (p && p.status !== 'RECEIVED') {
     await client.query(`UPDATE sell_pickups SET status = 'RECEIVED', picked_up_at = COALESCE(picked_up_at, NOW()), received_at = NOW(), updated_at = NOW() WHERE id = $1`, [p.id])
@@ -460,7 +473,7 @@ export const markReceived = (actor, id) => tx(async (client) => {
   }
   await client.query(`UPDATE sell_requests SET stage = 'RECEIVED', updated_at = NOW() WHERE id = $1`, [id])
   await addEvent(client, id, 'RECEIVED', r.fulfilment === 'DROP_OFF' ? 'Device received at the store' : 'Device received by the buyer', actor)
-}).then(() => { notifySellEvent('RECEIVED', id); return getManageJourney(actor, id) })
+}).then(async () => { notifySellEvent('RECEIVED', id); await afterQc(id).catch(() => {}); return getManageJourney(actor, id) })
 
 // ── 5b · Face-to-face deal: pay the seller directly, then record proof ──
 
@@ -545,6 +558,10 @@ export async function afterQc(id) {
     const { rows: [q] } = await client.query('SELECT * FROM sell_request_qc WHERE request_id = $1 FOR UPDATE', [id])
     if (!q) return null
     let notify = null
+    let closedAtPickup = false
+    // The phone was checked at the door (before it left the seller): the decision is recorded, but nothing moves
+    // and no money is released until the buyer actually has the phone (see markReceived / setPickupStatus).
+    const atPickup = AT_PICKUP.includes(r.stage)
     if (['INSPECTION_PENDING', 'INSPECTION_COMPLETE', 'RECHECK'].includes(q.status) && ['RECEIVED', 'INSPECTING', 'FINAL_PRICE'].includes(r.stage)) {
       if (r.stage !== 'INSPECTING') {
         await client.query(`UPDATE sell_requests SET stage = 'INSPECTING', updated_at = NOW() WHERE id = $1`, [id])
@@ -558,7 +575,9 @@ export async function afterQc(id) {
         await client.query(`INSERT INTO sell_request_qc_events (request_id, from_status, to_status, action, note, actor_role) VALUES ($1,'PASSED','PASSED','CUSTOMER_ACCEPTED','Price unchanged — accepted automatically','SYSTEM')`, [id])
         decision = 'ACCEPTED'
       }
-      if (decision === 'ACCEPTED' && !['PAYOUT_PENDING', 'PAID'].includes(r.stage)) {
+      if (atPickup) {
+        // approved or waiting for the seller at the door: stay in the pickup stages
+      } else if (decision === 'ACCEPTED' && !['PAYOUT_PENDING', 'PAID'].includes(r.stage)) {
         const amount = money(Math.min(accepted, valuation))
         await client.query(`UPDATE sell_requests SET stage = 'PAYOUT_PENDING', status = 'APPROVED', final_price = $2, payout_amount = $2, decided_at = NOW(), updated_at = NOW() WHERE id = $1`, [id, amount])
         await addEvent(client, id, 'FINAL_PRICE_APPROVED', 'Final price approved', null, { amount })
@@ -568,14 +587,21 @@ export async function afterQc(id) {
         await addEvent(client, id, 'FINAL_PRICE_PROPOSED', 'Price revised after inspection', null, { amount: valuation })
         notify = 'PRICE_REVISED'
       }
+    } else if (q.status === 'FAILED' && ['PICKUP_REQUESTED', 'PICKUP_SCHEDULED'].includes(r.stage)) {
+      // Turned down at the door: the phone never left the seller, so the deal simply ends (and any held money goes back).
+      await client.query(`UPDATE sell_requests SET status = 'CANCELLED', admin_note = COALESCE(admin_note, 'Phone not accepted at pickup'), updated_at = NOW() WHERE id = $1`, [id])
+      await client.query(`UPDATE sell_request_offers SET status = 'DECLINED', updated_at = NOW() WHERE request_id = $1 AND status IN ('OPEN','ACCEPTED')`, [id])
+      await addEvent(client, id, 'QC_REJECTED_AT_PICKUP', 'Phone not accepted at pickup — the sale is cancelled', null)
+      closedAtPickup = true
     } else if (q.status === 'FAILED' && !['RETURNING', 'CLOSED'].includes(r.stage)) {
       await client.query(`UPDATE sell_requests SET stage = 'RETURNING', updated_at = NOW() WHERE id = $1`, [id])
       await addEvent(client, id, 'RETURNING', 'Inspection failed — device will be returned', null)
       await releaseHeld(client, r, 'Inspection failed')
     }
-    return notify
+    return { notify, closedAtPickup }
   })
-  if (out) notifySellEvent(out, id)
+  if (out?.closedAtPickup) await onClosed(id).catch((err) => logger.error({ err: err.message, id }, 'close after pickup QC failed'))
+  if (out?.notify) notifySellEvent(out.notify, id)
   await settleVendorRefunds(id).catch((err) => logger.error({ err: err.message, id }, 'refund settle failed'))
   // A customer who already chose a payout method gets paid as soon as the price is final.
   await releasePayout(null, id, { system: true }).catch(() => {})
@@ -809,6 +835,8 @@ function nextAction(r, qc, pickup) {
   if (['CANCELLED', 'REJECTED'].includes(r.status)) return r.stage === 'RETURNING' ? 'DEVICE_RETURNING' : 'CLOSED'
   if (r.stage === 'LISTED') return offerOpen(r) ? 'WAIT_FOR_OFFERS' : 'REFRESH_OFFERS'
   if (r.stage === 'OFFER_ACCEPTED') return 'CHOOSE_FULFILMENT'
+  // The buyer's team checked the phone at the door and proposed a lower price: the seller decides now.
+  if (['PICKUP_SCHEDULED', 'PICKED_UP', 'IN_TRANSIT'].includes(r.stage) && qc?.status === 'PASSED' && qc.customer_decision === 'PENDING') return 'DECIDE_FINAL_PRICE'
   if (isInPerson(r) && r.stage === 'PICKUP_REQUESTED') return r.fulfilment === 'IN_STORE' ? 'VISIT_STORE' : 'MEET_BUYER'
   if (isStoreDeal(r) && r.stage === 'PICKUP_REQUESTED' && r.fulfilment === 'DROP_OFF') return 'DROP_OFF_DEVICE'
   if (isStoreDeal(r) && r.stage === 'PAYOUT_PENDING') return r.fulfilment === 'PICKUP' ? 'GET_PAID_DIRECT' : 'GET_PAID_AT_STORE'

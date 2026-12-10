@@ -683,4 +683,69 @@ d('sell journey', () => {
       expect((await call('GET', `${S}/${a.id}/journey`, T.cust)).data).toMatchObject({ stage: 'PAID', status: 'COMPLETED', nextAction: 'DONE' })
     })
   })
+
+  describe('QC at the seller\'s door (before the phone leaves)', () => {
+    /** A booked courier pickup, buyer's team at the door: pickup scheduled, phone still with the seller. */
+    async function atDoor() {
+      const a = await accepted()
+      await bookPickup(a.id)
+      expect((await call('POST', `${M}/${a.id}/pickup`, T.winner, { provider: 'PORTER', awb: `AWB${rand()}`, courierName: 'Porter' })).status).toBe(200)
+      return a
+    }
+    const stageOf = async (id) => (await q('SELECT stage, status, final_price, payout_amount FROM sell_requests WHERE id = $1', [id])).rows[0]
+
+    it('price unchanged: approved at the door, nothing moves until the phone is received, then it goes to the payment step', async () => {
+      const a = await atDoor()
+      expect((await inspect(a.id)).status).toBe(200)
+      expect(await stageOf(a.id)).toMatchObject({ stage: 'PICKUP_SCHEDULED', status: 'IN_PROGRESS' })   // no jump to PAYOUT_PENDING
+      const j = (await call('GET', `${S}/${a.id}/journey`, T.cust)).data
+      expect(j.nextAction).toBe('WAIT_FOR_PICKUP')
+      expect(j.inspection).toMatchObject({ status: 'PASSED', customerDecision: 'ACCEPTED' })
+      for (const status of ['PICKED_UP', 'IN_TRANSIT']) expect((await call('POST', `${M}/${a.id}/pickup/status`, T.winner, { status })).status).toBe(200)
+      expect((await stageOf(a.id)).stage).toBe('IN_TRANSIT')
+      expect((await call('POST', `${M}/${a.id}/pickup/status`, T.winner, { status: 'RECEIVED' })).status).toBe(200)
+      expect(await stageOf(a.id)).toMatchObject({ stage: 'PAYOUT_PENDING', status: 'APPROVED' })   // the door check is enough: no second inspection
+    })
+
+    it('lower price: the seller is asked, the phone cannot move meanwhile, and accepting lets it go on at the new price', async () => {
+      const a = await atDoor()
+      expect((await inspect(a.id, { price: 30000 })).status).toBe(200)
+      expect(await stageOf(a.id)).toMatchObject({ stage: 'PICKUP_SCHEDULED' })
+      const j = (await call('GET', `${S}/${a.id}/journey`, T.cust)).data
+      expect(j).toMatchObject({ nextAction: 'DECIDE_FINAL_PRICE' })
+      expect(j.inspection).toMatchObject({ status: 'PASSED', customerDecision: 'PENDING', finalValuation: 30000 })
+      const blocked = await call('POST', `${M}/${a.id}/pickup/status`, T.winner, { status: 'PICKED_UP' })
+      expect(blocked.status).toBe(409)
+      expect(blocked.body.code).toBe('PRICE_PENDING')
+      expect((await call('POST', `${M}/${a.id}/received`, T.winner, {})).status).toBe(409)
+      const acc = await call('POST', `${S}/${a.id}/qc/decision`, T.cust, { decision: 'ACCEPT' })
+      expect(acc.status, JSON.stringify(acc.body)).toBe(200)
+      expect(await stageOf(a.id)).toMatchObject({ stage: 'PICKUP_SCHEDULED' })
+      expect((await call('GET', `${S}/${a.id}/journey`, T.cust)).data.nextAction).toBe('WAIT_FOR_PICKUP')
+      for (const status of ['PICKED_UP', 'IN_TRANSIT', 'RECEIVED']) expect((await call('POST', `${M}/${a.id}/pickup/status`, T.winner, { status })).status).toBe(200)
+      const done = await stageOf(a.id)
+      expect(done).toMatchObject({ stage: 'PAYOUT_PENDING', status: 'APPROVED' })
+      expect(Number(done.final_price)).toBe(30000)
+    })
+
+    it('lower price declined by the seller: the sale is cancelled and the phone never left', async () => {
+      const a = await atDoor()
+      expect((await inspect(a.id, { price: 25000 })).status).toBe(200)
+      expect((await call('POST', `${S}/${a.id}/qc/decision`, T.cust, { decision: 'DECLINE' })).status).toBe(200)
+      expect(await stageOf(a.id)).toMatchObject({ stage: 'CLOSED', status: 'CANCELLED' })
+    })
+
+    it('the buyer declines the phone at the door: the sale ends, no return trip', async () => {
+      const a = await atDoor()
+      const m1 = mp('p.png', 'image/png', PNG)
+      const up = await app.inject({ method: 'POST', url: `${M}/media`, headers: { authorization: `Bearer ${T.winner.token}`, ...m1.headers }, payload: m1.payload })
+      const media = up.json().data.files[0].media
+      await call('POST', `${M}/${a.id}/media`, T.winner, { mediaIds: [media.id], stage: 'TECHNICIAN_QC' })
+      await call('POST', `${M}/${a.id}/qc/start`, T.winner, {})
+      expect((await call('POST', `${M}/${a.id}/qc/inspection`, T.winner, { physicalCondition: 'POOR', screenCondition: 'CRACKED', imeiVerified: true, remarks: 'cracked' })).status).toBe(200)
+      expect((await call('POST', `${M}/${a.id}/qc/decision`, T.winner, { result: 'FAILED', note: 'Screen is cracked and was not declared' })).status).toBe(200)
+      expect(await stageOf(a.id)).toMatchObject({ stage: 'CLOSED', status: 'CANCELLED' })
+      expect((await call('GET', `${S}/${a.id}/journey`, T.cust)).data.nextAction).toBe('CLOSED')
+    })
+  })
 })
