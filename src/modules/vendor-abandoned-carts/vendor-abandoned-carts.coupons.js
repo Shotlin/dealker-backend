@@ -15,6 +15,7 @@
 import crypto from 'node:crypto'
 import { query } from '../../config/database.js'
 import { CartRepository } from '../cart/cart.repository.js'
+import { liveWholesaleLines } from '../b2b/wholesale-cart.service.js'
 import { CouponsRepository } from '../coupons/coupons.repository.js'
 import { NotificationsRepository } from '../notifications/notifications.repository.js'
 import { NotificationsService } from '../notifications/notifications.service.js'
@@ -81,6 +82,11 @@ export async function sendCoupon(vendorId, id, input = {}, { userId, fastify } =
   if (!ep) throw new VendorCartError('NOT_FOUND', 'Cart not found', 404)
   const line = (await repo.sliceItems(vendorId, id)).find((i) => i.product_id === input.productId)
   if (!line) throw new VendorCartError('NOT_YOUR_PRODUCT', 'You can only send a coupon for your own product in this cart', 403)
+
+  // The vendor app's B2B cart has no coupon box, so a coupon would be unusable there
+  if (ep.price_mode === 'wholesale' && (await liveWholesaleLines(ep.user_id)).length) {
+    throw new VendorCartError('B2B_NO_COUPON', 'Coupons work on customer carts only. Send a reminder for a B2B cart.', 409)
+  }
 
   // only a product still in the live cart
   const live = await cartRepository.getCart(ep.user_id, ep.price_mode === 'wholesale' ? 'wholesale' : 'retail')

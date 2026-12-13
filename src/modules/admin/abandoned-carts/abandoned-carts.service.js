@@ -19,6 +19,12 @@ const couponsService = new CouponsService(couponsRepo)
 
 const fail = (message, code) => ({ success: false, message, code })
 
+// A B2B cart belongs to the vendor app, a B2C cart to the customer app: push to the right one and open its cart.
+const target = (episode, data, deepLink) => episode.channel === 'B2B'
+  ? { app: 'vendor', data: { ...data, deepLink: '/wholesale/cart' } }
+  : { app: 'customer', data: { ...data, deepLink: deepLink || '/cart' } }
+const B2B_NO_COUPON = 'Coupons apply to customer carts only. Send a reminder for a B2B cart.'
+
 function cooldownRemainingMs(episode, now = Date.now()) {
   if (!episode.lastReminderSentAt) return 0
   const elapsed = now - new Date(episode.lastReminderSentAt).getTime()
@@ -31,8 +37,8 @@ export class AdminAbandonedCartsService {
     return repo.findAll({ offset, limit, search, status, channel, minValue, maxValue, sortBy, sortOrder })
   }
 
-  async getSummary() {
-    return repo.getSummary()
+  async getSummary(channel) {
+    return repo.getSummary(channel)
   }
 
   async getDetail(id) {
@@ -76,7 +82,7 @@ export class AdminAbandonedCartsService {
       title: renderTemplate(title, vars),
       body: renderTemplate(body, vars),
       type: 'abandoned_cart',
-      data: { abandonedCartId: id, deepLink: deepLink || '/cart', imageUrl: imageUrl || null },
+      ...target(episode, { abandonedCartId: id, imageUrl: imageUrl || null }, deepLink),
     })
 
     await repo.recordNotification(id, { notificationId: notification.id, sentBy: adminUserId })
@@ -109,6 +115,7 @@ export class AdminAbandonedCartsService {
   async issueCoupon(id, payload, actor) {
     const episode = await repo.findById(id)
     if (!episode) return fail('Abandoned cart not found', 'NOT_FOUND')
+    if (episode.channel === 'B2B') return fail(B2B_NO_COUPON, 'B2B_NO_COUPON')
     const userId = episode.user.id
 
     if (payload.couponId) {
@@ -202,7 +209,7 @@ export class AdminAbandonedCartsService {
       title: renderTemplate(payload.title, vars),
       body: renderTemplate(payload.body, vars),
       type: 'abandoned_cart',
-      data: { abandonedCartId: id, deepLink: payload.deepLink || '/cart', couponCode: extraVars?.code ?? null },
+      ...target(episode, { abandonedCartId: id, couponCode: extraVars?.code ?? null }, payload.deepLink),
     })
     await repo.recordNotification(id, { notificationId: notification.id, sentBy: adminUserId })
     return { success: true, notificationId: notification.id }

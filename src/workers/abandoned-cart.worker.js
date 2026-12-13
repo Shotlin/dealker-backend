@@ -36,6 +36,7 @@ import {
   ABANDONED_CART_PRICE_MODES,
   ABANDONED_CART_POLL_MS,
 } from '../constants/abandonedCart.js'
+import { sweepWholesaleCarts } from '../modules/b2b/wholesale-cart.service.js'
 
 let _intervalHandle = null
 let _fastify = null
@@ -111,6 +112,8 @@ async function _sweep() {
       'Abandoned cart sweep tick complete'
     )
   }
+
+  await sweepWholesaleCarts(cutoff, ABANDONED_CART_SWEEP_BATCH_LIMIT, _fastify)
 
   const expiredIds = await abandonedCartsRepository.expireStale()
   if (expiredIds.length > 0) {

@@ -15,6 +15,7 @@
 
 import { query } from '../../config/database.js'
 import { CartRepository } from '../cart/cart.repository.js'
+import { liveWholesaleLines } from '../b2b/wholesale-cart.service.js'
 import { NotificationsRepository } from '../notifications/notifications.repository.js'
 import { NotificationsService } from '../notifications/notifications.service.js'
 import {
@@ -204,7 +205,9 @@ async function prepare(vendorId, id, { templateKey, productIds }, { closeIfStale
 
   // The snapshot can be stale (the customer may have removed the item, or ordered through a path that
   // did not close the episode). Trust only the live cart.
-  const live = await cartRepository.getCart(ep.user_id, ep.price_mode === 'wholesale' ? 'wholesale' : 'retail')
+  const live = ep.price_mode === 'wholesale'
+    ? [...await cartRepository.getCart(ep.user_id, 'wholesale'), ...await liveWholesaleLines(ep.user_id)]
+    : await cartRepository.getCart(ep.user_id, 'retail')
   const liveKeys = new Set(live.map((l) => `${l.productId}:${l.shopId}`))
   const stillThere = items.filter((i) => liveKeys.has(`${i.product_id}:${i.shop_id}`))
   if (!stillThere.length) {
@@ -254,7 +257,8 @@ export async function remind(vendorId, id, input = {}, { userId, fastify }) {
       title: chosen.title,
       body: chosen.body,
       type: 'abandoned_cart',
-      data: { deepLink: '/cart', priceMode: ep.price_mode, vendorId, source: 'vendor' },
+      app: ep.price_mode === 'wholesale' ? 'vendor' : 'customer',
+      data: { deepLink: ep.price_mode === 'wholesale' ? '/wholesale/cart' : '/cart', priceMode: ep.price_mode, vendorId, source: 'vendor' },
     })
     await query(`UPDATE abandoned_cart_vendor_reminders SET notification_id = $2 WHERE id = $1`, [reminderId, notif.id])
     await query(

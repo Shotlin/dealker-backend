@@ -54,7 +54,7 @@ export class AdminAbandonedCartsRepository {
       `SELECT ac.id, ac.user_id, ac.status, ac.abandoned_at, ac.item_count, ac.total_quantity,
               ac.cart_value, ac.priority_score, ac.reminder_count, ac.last_reminder_sent_at,
               ac.recovered_at, ac.converted_at, ac.price_mode,
-              u.name AS user_name, u.phone AS user_phone, u.email AS user_email,
+              COALESCE(CASE WHEN ac.price_mode = 'wholesale' THEN (SELECT bv.name FROM vendor_users vu JOIN vendors bv ON bv.id = vu.vendor_id WHERE vu.user_id = ac.user_id LIMIT 1) END, u.name) AS user_name, u.phone AS user_phone, u.email AS user_email,
               COALESCE((SELECT array_agg(DISTINCT v.name) FROM abandoned_cart_items ci
                           JOIN shops s ON s.id = ci.shop_id JOIN vendors v ON v.id = s.vendor_id
                          WHERE ci.abandoned_cart_id = ac.id), '{}') AS vendor_names,
@@ -89,7 +89,7 @@ export class AdminAbandonedCartsRepository {
 
   async findById(id) {
     const { rows: [episode] } = await query(
-      `SELECT ac.*, u.name AS user_name, u.phone AS user_phone, u.email AS user_email,
+      `SELECT ac.*, COALESCE(CASE WHEN ac.price_mode = 'wholesale' THEN (SELECT bv.name FROM vendor_users vu JOIN vendors bv ON bv.id = vu.vendor_id WHERE vu.user_id = ac.user_id LIMIT 1) END, u.name) AS user_name, u.phone AS user_phone, u.email AS user_email,
               u.wallet_balance, u.loyalty_points
        FROM abandoned_carts ac
        JOIN users u ON u.id = ac.user_id
@@ -199,13 +199,16 @@ export class AdminAbandonedCartsRepository {
     }
   }
 
-  async getSummary() {
+  async getSummary(channel) {
+    // One channel only when asked (the dashboard has a page per channel); the value is from a fixed list.
+    const mode = channel === 'B2B' ? 'wholesale' : channel === 'B2C' ? 'retail' : null
+    const only = mode ? ` AND price_mode = '${mode}'` : ''
     const { rows: [openStats] } = await query(
       `SELECT COUNT(*)::int AS open_count, COALESCE(SUM(cart_value), 0) AS open_value,
               COALESCE(AVG(cart_value), 0) AS avg_cart_value,
               COUNT(*) FILTER (WHERE price_mode = 'wholesale')::int AS open_b2b,
               COUNT(*) FILTER (WHERE price_mode = 'retail')::int AS open_b2c
-       FROM abandoned_carts WHERE status = 'OPEN'`
+       FROM abandoned_carts WHERE status = 'OPEN'${only}`
     )
     const { rows: [todayStats] } = await query(
       `SELECT
@@ -213,19 +216,19 @@ export class AdminAbandonedCartsRepository {
          COALESCE(SUM(cart_value) FILTER (WHERE status = 'RECOVERED' AND recovered_at::date = CURRENT_DATE), 0) AS recovered_value_today,
          COUNT(*) FILTER (WHERE status = 'CONVERTED' AND converted_at::date = CURRENT_DATE)::int AS converted_today,
          COALESCE(SUM(cart_value) FILTER (WHERE status = 'CONVERTED' AND converted_at::date = CURRENT_DATE), 0) AS converted_value_today
-       FROM abandoned_carts`
+       FROM abandoned_carts WHERE TRUE${only}`
     )
     const { rows: [weekStats] } = await query(
       `SELECT
          COUNT(*) FILTER (WHERE status IN ('RECOVERED', 'CONVERTED'))::int AS recovered_or_converted,
          COUNT(*) FILTER (WHERE status != 'OPEN')::int AS closed
-       FROM abandoned_carts WHERE created_at >= NOW() - INTERVAL '7 days'`
+       FROM abandoned_carts WHERE created_at >= NOW() - INTERVAL '7 days'${only}`
     )
 
     const { rows: [extra] } = await query(
       `SELECT COALESCE(SUM(cart_value) FILTER (WHERE status IN ('RECOVERED','CONVERTED')), 0) AS recovered_value_7d,
               COALESCE(SUM(reminder_count), 0)::int AS reminders_7d
-       FROM abandoned_carts WHERE created_at >= NOW() - INTERVAL '7 days'`
+       FROM abandoned_carts WHERE created_at >= NOW() - INTERVAL '7 days'${only}`
     )
 
     const closed = weekStats.closed || 0

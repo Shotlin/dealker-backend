@@ -24,7 +24,7 @@ export class AdminAbandonedCartsController {
   }
 
   async getSummary(request, reply) {
-    const data = await svc.getSummary()
+    const data = await svc.getSummary(request.query?.channel)
     return success(data, 'Abandoned cart summary fetched')
   }
 

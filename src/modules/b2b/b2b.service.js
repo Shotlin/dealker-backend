@@ -13,6 +13,7 @@ import { VENDOR_ALERTS, VENDOR_GENERAL } from '../../utils/alert-profiles.js'
 import { BULK_FROM, demandTags, matchInventory, modelKey, parseStorage } from './demand.match.js'
 import { assertInvoiceAttached, stripInvoicePath } from '../invoices/order-invoice.js'
 import { lineAdvance } from '../partial-payment/partial-payment.service.js'
+import { markCartConverted } from '../abandoned-carts/abandoned-carts.hooks.js'
 
 const err = (statusCode, message, code = 'B2B_ERROR', extra = {}) => Object.assign(new Error(message), { statusCode, code, ...extra })
 const round2 = (n) => Math.round(Number(n) * 100) / 100
@@ -591,6 +592,8 @@ export const b2b = {
       throw x
     }
     const o = orders[0]
+    // The order exists, so this is no longer an abandoned cart (an unpaid order is tracked on its own).
+    await markCartConverted({ userId: actor.userId, orderId: null, priceMode: 'wholesale' })
     if (devices) {
       const ac = await getClient()
       try { await attachOrder(ac, listingId, devices, o.id) } finally { ac.release() }
