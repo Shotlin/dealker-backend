@@ -1,4 +1,7 @@
 import { ensureUnits, reserveUnits, attachOrder, releaseForOrder, setOrderUnits, orderUnits, releaseNos, deviceReports, maskImei } from '../listing-units/units.service.js'
+import { resolveRule } from '../commission/commission.engine.js'
+import { recordProductDue } from '../commission/product-dues.js'
+import { assertPackingProof } from '../packing-proofs/packing-proofs.service.js'
 import { quoteDevicePrices, sumDevicePrices, validateQuoteDevices } from './quote-devices.js'
 import crypto from 'node:crypto'
 import { query, getClient } from '../../config/database.js'
@@ -129,9 +132,13 @@ async function commit(client) {
   if (items?.length) setImmediate(() => { pushVendors(items).catch(() => {}) })
 }
 
-export async function commissionFor(sellerVendorId, client = { query }) {
+export async function commissionFor(sellerVendorId, client = { query }, { categoryId = null, productId = null } = {}) {
+  const rules = (await client.query(`SELECT * FROM commission_rules WHERE is_active = TRUE`))?.rows || []
+  const rule = rules.length ? resolveRule(rules, { vendorId: sellerVendorId, categoryId, productId, channel: 'B2B' }) : null
+  if (rule && rule.scope !== 'GLOBAL') return Number(rule.commission_pct)
   const o = await client.query(`SELECT b2b_commission_percent FROM vendors WHERE id = $1`, [sellerVendorId])
   if (o.rows[0]?.b2b_commission_percent != null) return Number(o.rows[0].b2b_commission_percent)
+  if (rule) return Number(rule.commission_pct)
   const d = await client.query(`SELECT value FROM app_settings WHERE key = 'b2b_commission_percent'`)
   return d.rows[0] ? Number(d.rows[0].value) : 10
 }
@@ -186,10 +193,16 @@ async function ledgerEntry(client, vendorId, amount, { reasonCode, reason, refer
 
 const lockSettlement = (client, vendorId) => client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`settlement:${vendorId}`])
 
-/** Posts commission-split settlement entries into the seller's ledger (idempotent). */
+/**
+ * Posts commission-split settlement entries into the seller's ledger (idempotent). Dealkr holds only the advance of
+ * a part-paid order (the buyer pays the rest to the seller), so the commission on the whole order comes out of it,
+ * and anything it cannot cover becomes a vendor due.
+ */
 async function postSettlement(client, order, qty) {
   const gross = paidShare(order, qty)
-  const comm = round2(gross * Number(order.commission_percent) / 100)
+  const value = orderAmount(order, qty)
+  const full = round2(value * Number(order.commission_percent) / 100)
+  const comm = Math.min(full, gross)
   await lockSettlement(client, order.seller_vendor_id)
   let balance = await ledgerBalance(client, order.seller_vendor_id)
   for (const [type, amount, key] of [['GROSS_SALES', gross, `b2b:${order.id}:GROSS`], ['COMMISSION', -comm, `b2b:${order.id}:COMM`]]) {
@@ -200,6 +213,10 @@ async function postSettlement(client, order, qty) {
       `INSERT INTO settlement_ledger (vendor_id, entry_type, amount, balance_after, reason, idempotency_key) VALUES ($1,$2,$3,$4,$5,$6)`,
       [order.seller_vendor_id, type, amount, balance, `B2B order ${order.order_number}`, key])
   }
+  await recordProductDue(client, {
+    orderRef: order.id, vendorId: order.seller_vendor_id, code: order.order_number, title: 'Commission on a wholesale order',
+    orderAmount: value, amount: full - comm,
+  })
   return { gross, comm, payable: round2(gross - comm) }
 }
 
@@ -1076,7 +1093,8 @@ export const b2b = {
         const q = (await client.query(`SELECT q.*, v.name AS seller_name FROM b2b_quotes q JOIN vendors v ON v.id=q.seller_vendor_id WHERE q.id=$1 AND q.requirement_id=$2 FOR UPDATE`, [sel.quoteId, requirementId])).rows[0]
         if (!q || ['WITHDRAWN', 'EXPIRED', 'NOT_SELECTED'].includes(q.status)) throw err(400, 'A selected quote is no longer available', 'VALIDATION_ERROR')
         if (qty > q.quantity_offered - q.quantity_awarded) throw err(400, `${q.seller_name} only has ${q.quantity_offered - q.quantity_awarded} units left on this quote`, 'VALIDATION_ERROR')
-        const pct = direct ? 0 : await commissionFor(q.seller_vendor_id, client)   // a direct deal has no Dealkr commission
+        const product = q.listing_id ? (await client.query(`SELECT p.id, p.category_id FROM shop_products sp JOIN products p ON p.id = sp.product_id WHERE sp.id = $1`, [q.listing_id])).rows[0] : null
+        const pct = direct ? 0 : await commissionFor(q.seller_vendor_id, client, { productId: product?.id, categoryId: product?.category_id || r.category_id })   // a direct deal has no Dealkr commission
         let devices = null
         if (q.device_prices) {
           const used = (await client.query(`SELECT ${awardedDeviceNos} AS nos FROM b2b_quotes q WHERE q.id=$1`, [q.id])).rows[0].nos
@@ -1177,6 +1195,7 @@ export const b2b = {
       if (o.direct && status === 'DELIVERED') throw err(409, 'The buyer confirms the delivery by checking the devices', 'INVALID_TRANSITION')
       // Packing (or dispatching straight from PAID) needs the seller's own invoice on file.
       if (['PACKED', 'DISPATCHED'].includes(status)) assertInvoiceAttached(o, { isVendor: !actor.isAdmin })
+      if (status === 'DISPATCHED') await assertPackingProof('b2b', orderId, client)
       const pickup = status === 'DISPATCHED' && fulfilmentType === 'PICKUP'
       if (status === 'DISPATCHED' && !pickup && !(courierName && awb)) throw err(400, 'Courier name and tracking number (AWB) are required', 'VALIDATION_ERROR')
       if (pickup && !(pickupAt && new Date(pickupAt) > new Date(Date.now() - 3600000))) throw err(400, 'Choose a pickup date and time in the future', 'VALIDATION_ERROR')

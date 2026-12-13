@@ -72,6 +72,7 @@ export const shippingRoutes = async function shippingAdminRoutes(fastify) {
         return { success: true, data: shipment }
       } catch (err) {
         if (err.code === 'NOT_FOUND') return reply.status(404).send({ success: false, message: err.message })
+        if (err.code === 'PACKING_PROOF_REQUIRED') return reply.status(409).send({ success: false, code: err.code, message: err.message })
         throw err
       }
     },

@@ -13,6 +13,8 @@
  *
  * @module modules/repairs/repairs.market
  */
+import { lockedCharge, sectionOn } from '../deal-fees/deal-fees.service.js'
+import { redactContacts } from '../../utils/contact-redact.js'
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { haversineKm } from '../../utils/distance.js'
@@ -21,7 +23,7 @@ import { notifyRepair } from './repairs.notify.js'
 import { pingVendors } from '../../utils/vendor-live.js'
 import { attachmentPreview, cleanAttachments, viewAttachments } from '../../utils/chat-attachments.js'
 import {
-  CATEGORIES, PROBLEMS, RepairError, addEvent, getManage, getSettings, lock, moveTo, num, patch, text, tx,
+  CATEGORIES, PROBLEMS, RepairError, addEvent, chargeShop, getManage, getSettings, lock, moveTo, num, patch, text, tx,
 } from './repairs.service.js'
 
 const LINE_KINDS = ['LABOUR', 'PART', 'OTHER']
@@ -278,10 +280,11 @@ export async function notifyNewRepairRequest(requestId) {
       if (!shopsByVendor.has(sh.vendor_id)) shopsByVendor.set(sh.vendor_id, [])
       shopsByVendor.get(sh.vendor_id).push(sh)
     }
+    const anonymous = await feesOn(req)
     for (const [vendorId, shops] of shopsByVendor) {
       const near = nearestShop(shops, req, s.search_radius_km)
       if (!near) continue
-      pingVendors([vendorId], { kind: 'repair', push: true, ...newRequestAlert(req, items, near.distanceKm) })
+      pingVendors([vendorId], { kind: 'repair', push: true, ...newRequestAlert(req, items, near.distanceKm, anonymous) })
     }
   } catch (err) {
     logger.warn({ err: err.message, repairId: requestId }, 'new repair request alert failed (non-critical)')
@@ -289,8 +292,8 @@ export async function notifyNewRepairRequest(requestId) {
 }
 
 /** What a shop may see before it wins the job (same fields as vendorRequestView): first name and device, never phone or address. */
-export function newRequestAlert(req, items, distanceKm) {
-  const customerName = String(req.customer_name || 'Customer').trim().split(/\s+/)[0]
+export function newRequestAlert(req, items, distanceKm, anonymous = false) {
+  const customerName = anonymous ? 'Customer' : String(req.customer_name || 'Customer').trim().split(/\s+/)[0]
   const first = items[0] || {}
   const device = items.length > 1 ? `${items.length} devices` : [first.brand, first.model].filter(Boolean).join(' ') || 'a device'
   const issue = items.length > 1 ? '' : TITLES[first.problem_category] || ''
@@ -319,19 +322,22 @@ function estimateFor(items, services, taxPct) {
   return sub > 0 ? { total: money.rupees(Math.round(sub * 100 * (1 + taxPct / 100))), complete: !missing } : null
 }
 
-function vendorRequestView(r, items, offer, distanceKm, estimate = null) {
-  const first = String(r.customer_name || 'Customer').trim().split(/\s+/)[0]
+const feesOn = (req) => sectionOn(req.channel === 'B2B' ? 'BULK_REPAIR' : 'REPAIR')
+
+function vendorRequestView(r, items, offer, distanceKm, estimate = null, anonymous = false) {
+  const first = anonymous ? 'Customer' : String(r.customer_name || 'Customer').trim().split(/\s+/)[0]
+  const clean = anonymous ? redactContacts : (v) => v
   return {
     id: r.id, code: r.code, status: r.status, createdAt: r.created_at.toISOString(), offersCloseAt: r.offers_close_at?.toISOString() ?? null,
     customer: { firstName: first, pincode: r.customer_pincode, completedRepairs: Number(r.customer_repairs ?? 0) },
     distanceKm,
-    description: r.description,
+    description: clean(r.description),
     items: items.map((i) => ({
       id: i.id, category: i.category, brand: i.brand, model: i.model, imeiSerial: i.imei_serial, color: i.color, problemCategories: i.problem_categories?.length ? i.problem_categories : [i.problem_category],
-      problemDescription: i.problem_description, warrantyStatus: i.warranty_status,
+      problemDescription: clean(i.problem_description), warrantyStatus: i.warranty_status,
     })),
     offer: offer ? serializeOffer(offer) : null,
-    channel: r.channel, businessName: r.channel === 'B2B' ? r.business_name : null, deviceCount: items.length,
+    channel: r.channel, businessName: r.channel === 'B2B' ? (anonymous ? 'Business customer' : r.business_name) : null, deviceCount: items.length,
     estimate,
   }
 }
@@ -370,9 +376,10 @@ export async function listIncoming(actor, f = {}) {
   const offerBy = new Map(offers.map((o) => [o.request_id, o]))
   const declined = new Set(declines.map((d) => d.request_id))
   const { rows: svcs } = await query('SELECT * FROM repair_vendor_services WHERE vendor_id = $1 AND is_active', [actor.vendorId])
+  const on = { B2C: await sectionOn('REPAIR'), B2B: await sectionOn('BULK_REPAIR') }
   const view = ({ r, near }) => {
     const its = items.filter((i) => i.request_id === r.id)
-    return vendorRequestView(r, its, offerBy.get(r.id) || null, near.distanceKm, estimateFor(its, svcs, Number(s.tax_pct)))
+    return vendorRequestView(r, its, offerBy.get(r.id) || null, near.distanceKm, estimateFor(its, svcs, Number(s.tax_pct)), on[r.channel === 'B2B' ? 'B2B' : 'B2C'])
   }
   const all = mine.filter((m) => !declined.has(m.r.id)).map(view)
   const rejected = mine.filter((m) => declined.has(m.r.id)).map(view)
@@ -397,7 +404,7 @@ export async function getIncoming(actor, id) {
   const { rows: hist } = await query(`SELECT COUNT(*)::int AS n FROM repair_requests WHERE user_id = $1 AND status = 'COMPLETED'`, [req.user_id])
   req.customer_repairs = hist[0].n
   const { rows: svcs } = await query('SELECT * FROM repair_vendor_services WHERE vendor_id = $1 AND is_active', [actor.vendorId])
-  const view = vendorRequestView(req, items, offers[0] || null, near.distanceKm, estimateFor(items, svcs, Number((await getSettings()).tax_pct)))
+  const view = vendorRequestView(req, items, offers[0] || null, near.distanceKm, estimateFor(items, svcs, Number((await getSettings()).tax_pct)), await feesOn(req))
   view.media = media.map((m) => ({ id: m.id, type: m.media_type, itemId: m.item_id }))
   return view
 }
@@ -588,14 +595,17 @@ export async function selectOffer(actor, requestId, offerId, input = {}) {
       pickup_address: fulfilment === 'PICKUP_DELIVERY' ? address : r.pickup_address,
       pickup_slot: slot, appointment_at: appointment,
     }, { offerId, vendorId: o.vendor_id, total: Number(o.total), fulfilment })
+    await chargeShop(client, r, o.vendor_id, { total: o.total, lines: o.lines })
     if (slot) await addEvent(client, requestId, 'PICKUP_SCHEDULED', 'Pickup scheduled', actor, { meta: { slot: slot.toISOString() } })
     if (appointment) await addEvent(client, requestId, 'APPOINTMENT_BOOKED', 'Shop appointment booked', actor, { meta: { at: appointment.toISOString() } })
     return { vendorId: o.vendor_id, vendorName: o.vendor_name, total: Number(o.total), code: r.code, customer: String(r.customer_name || 'Customer').trim().split(/\s+/)[0] }
   })
   logger.info({ requestId, offerId, vendorName: chosen.vendorName }, 'repair offer selected')
+  const unpaid = await lockedCharge(requestId, chosen.vendorId)
   pingVendors([chosen.vendorId], {
     kind: 'repair', push: true, title: 'Your repair quote was chosen',
-    body: `${chosen.code}: ${chosen.customer} accepted ₹${chosen.total.toLocaleString('en-IN')}.`,
+    body: unpaid ? `${chosen.code}: accepted at ₹${chosen.total.toLocaleString('en-IN')}. Pay the ₹${Number(unpaid.lead_fee).toLocaleString('en-IN')} lead fee to see the customer.`
+      : `${chosen.code}: ${chosen.customer} accepted ₹${chosen.total.toLocaleString('en-IN')}.`,
     data: { requestId, jobId: requestId, event: 'repair:offer_selected' },
   })
   notifyRepair('ACCEPTED', requestId, { skipCustomer: true })
@@ -818,7 +828,7 @@ export async function tracking(actor, requestId) {
     returnReason: returned ? (reason?.meta?.reason ?? r.note ?? null) : null, returnCause: returned ? (reason?.kind ?? null) : null,
     note: r.note ?? null,
     pickupSlot: r.pickupSlot, appointmentAt: r.appointmentAt,
-    serviceCenter: v[0] ? { id: r.serviceCenterId, name: v[0].name, phone: v[0].phone, technician: r.technician } : null,
+    serviceCenter: v[0] ? { id: r.serviceCenterId, name: v[0].name, phone: actor.kind === 'CUSTOMER' && await lockedCharge(requestId, r.serviceCenterId) ? null : v[0].phone, technician: r.technician } : null,
     steps,
     amount: { approvedTotal: r.money.approvedTotal, amountPaid: r.money.amountPaid, amountDue: r.money.amountDue },
     warrantyUntil: r.warrantyUntil, rating: r.rating,
@@ -1085,6 +1095,9 @@ const msgView = (m, role) => ({ id: Number(m.id), mine: m.sender_role === role, 
 async function chatParty(actor, requestId) {
   const r = await getManage(actor, requestId)   // enforces who may see this request
   if (!r.serviceCenterId) throw new RepairError('INVALID_STATE', 'Chat opens once a shop is chosen', 409)
+  if (await lockedCharge(requestId, r.serviceCenterId)) {
+    throw new RepairError(actor.kind === 'CUSTOMER' ? 'INVALID_STATE' : 'LEAD_FEE_REQUIRED', actor.kind === 'CUSTOMER' ? 'Chat opens as soon as the shop confirms your job' : 'Pay the lead fee to chat with the customer', 409)
+  }
   return { role: actor.kind === 'CUSTOMER' ? 'CUSTOMER' : 'VENDOR', request: r }
 }
 

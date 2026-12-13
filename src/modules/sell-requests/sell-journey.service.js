@@ -16,11 +16,13 @@
  *
  * @module modules/sell-requests/sell-journey.service
  */
+import { createCharge, lockedCharge, reconcileDeal } from '../deal-fees/deal-fees.service.js'
+import { redactContacts } from '../../utils/contact-redact.js'
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { decryptSecret, encryptSecret } from '../../utils/encryption.js'
 import { haversineKm } from '../../utils/distance.js'
-import { SellError, addEvent, getSettings, lock, tx } from './sell-requests.service.js'
+import { SellError, addEvent, getSettings, lock, tx, vendorPrivacy } from './sell-requests.service.js'
 import { isValidImei } from './valuation.js'
 import { notifySellEvent } from './sell-requests.notify.js'
 import { sendPayout, settleVendorRefunds } from './sell-razorpay.service.js'
@@ -221,6 +223,7 @@ export const acceptOffer = (userId, id, offerId) => tx(async (client) => {
   if (o.status !== 'OPEN') throw new SellError('OFFER_UNAVAILABLE', 'That offer is no longer available', 409)
   if (!o.live) throw new SellError('OFFER_UNAVAILABLE', 'That buyer is not available right now', 409)
   const declined = await client.query(`SELECT vendor_id FROM sell_request_offers WHERE request_id = $1 AND vendor_id <> $2 AND status = 'OPEN'`, [id, o.vendor_id])
+  await createCharge(client, { section: 'SELL', dealId: id, vendorId: o.vendor_id, code: r.code, title: `${r.model_name} ${r.variant}`, amount: o.amount })
   await client.query(`UPDATE sell_request_offers SET status = CASE WHEN id = $2 THEN 'ACCEPTED' ELSE 'DECLINED' END, updated_at = NOW() WHERE request_id = $1 AND status IN ('OPEN','ACCEPTED')`, [id, offerId])
   await client.query(
     `UPDATE sell_requests SET assigned_vendor_id = $2, final_price = $3, status = 'IN_PROGRESS', accepted_offer_id = $4, accepted_at = NOW(),
@@ -520,7 +523,7 @@ export const completeInPersonDeal = (actor, id, input = {}) => tx(async (client)
     [id, method, reference, amount, method === 'UPI' ? `Paid directly by UPI${store && r.deal_upi ? ` to ${r.deal_upi}` : ''}` : 'Paid in cash'])
   await addEvent(client, id, 'DEAL_COMPLETED', `Deal done — ₹${amount} paid ${method === 'UPI' ? 'by UPI' : 'in cash'}`, actor, { method, amount, upiId: method === 'UPI' && store ? r.deal_upi : undefined })
   await addEvent(client, id, 'COMPLETED', 'Completed', actor)
-}).then(() => { notifySellEvent('DEAL_COMPLETED', id); return getManageJourney(actor, id) })
+}).then(async () => { await reconcileDeal(id); notifySellEvent('DEAL_COMPLETED', id); return getManageJourney(actor, id) })
 
 /**
  * The seller tells the buyer where to send a UPI payment (store drop-off or face to face). Any time before the deal is
@@ -791,6 +794,7 @@ async function finishPayout(id, { method = null, reference, actor }) {
     await addEvent(client, id, 'PAYOUT_PAID', 'Payment sent', actor, { amount, method: m })
     await addEvent(client, id, 'COMPLETED', 'Completed', actor)
   })
+  await reconcileDeal(id)
   notifySellEvent('PAYOUT_PAID', id)
   await settleVendorRefunds(id).catch((err) => logger.error({ err: err.message, id }, 'refund settle failed'))
 }
@@ -908,7 +912,12 @@ async function build(r, { forCustomer }) {
 export async function getJourney(userId, id) {
   const { rows } = await query('SELECT * FROM sell_requests WHERE id = $1 AND user_id = $2 AND kind = $3', [id, userId, 'SELL'])
   if (!rows[0]) throw new SellError('NOT_FOUND', 'Sell request not found', 404)
-  return build(rows[0], { forCustomer: true })
+  const view = await build(rows[0], { forCustomer: true })
+  if (rows[0].assigned_vendor_id && await lockedCharge(id, rows[0].assigned_vendor_id)) {
+    view.awaitingBuyer = true
+    if (view.buyer) view.buyer = { ...view.buyer, phone: undefined, address: undefined }
+  }
+  return view
 }
 
 /** Dashboard / vendor view. A vendor only sees requests it was assigned (or open ones, without journey money). */
@@ -920,6 +929,12 @@ export async function getManageJourney(actor, id) {
   }
   const view = await build(r, { forCustomer: false })
   if (actor.kind === 'VENDOR' && r.assigned_vendor_id !== actor.vendorId) { view.payments = undefined; view.payout = null; view.vendorPayment = undefined; view.buyer = null }
+  // Where the customer is (and their UPI id, which is often their number) stays hidden until the lead fee is paid.
+  if (actor.kind === 'VENDOR' && (await vendorPrivacy(actor, [r]))(r).hidden) {
+    if (view.fulfilment) view.fulfilment = { ...view.fulfilment, address: null, note: redactContacts(view.fulfilment.note) }
+    if (view.deal) view.deal = { ...view.deal, sellerUpi: null }
+    view.pickup = null
+  }
   return view
 }
 

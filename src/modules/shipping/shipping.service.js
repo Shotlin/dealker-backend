@@ -6,6 +6,7 @@
  * @module modules/shipping/shipping.service
  */
 
+import { assertPackingProof } from '../packing-proofs/packing-proofs.service.js'
 import { orderDelivered } from '../../utils/live-alerts.js'
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
@@ -200,6 +201,7 @@ export class ShippingService {
       err.code = 'NOT_FOUND'
       throw err
     }
+    await assertPackingProof('seller', sellerOrderId)
     const { rows: items } = await query(
       `SELECT * FROM order_items WHERE seller_order_id = $1`, [sellerOrderId]
     )

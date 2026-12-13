@@ -15,6 +15,8 @@
  * @module modules/sell-requests/sell-requests.service
  */
 
+import { createCharge, leadViews, reconcileDeal, sectionOn } from '../deal-fees/deal-fees.service.js'
+import { redactContacts } from '../../utils/contact-redact.js'
 import { randomBytes } from 'node:crypto'
 import { getClient, query } from '../../config/database.js'
 import { notifySellEvent } from './sell-requests.notify.js'
@@ -363,9 +365,9 @@ function buildTimeline(status, events) {
  * @param {object} r      sell_requests row (+ total_requests)
  * @param {object} opts   { actor, offers, events, assignedVendorName }
  */
-function serialize(r, { actor = { kind: 'ADMIN' }, offers = [], events = [], assignedVendorName = null } = {}) {
+function serialize(r, { actor = { kind: 'ADMIN' }, offers = [], events = [], assignedVendorName = null, hidden = false, lead = null } = {}) {
   const masked = actor.kind === 'VENDOR' && r.assigned_vendor_id !== actor.vendorId
-  return {
+  const out = {
     id: r.id,
     code: r.code,
     kind: r.kind,
@@ -397,6 +399,29 @@ function serialize(r, { actor = { kind: 'ADMIN' }, offers = [], events = [], ass
     exchangeOrder: r.exchange_order_id ? { id: r.exchange_order_id, orderNumber: r.exchange_order_number, status: r.exchange_order_status, total: num(r.exchange_order_total), linkedAt: r.exchange_linked_at?.toISOString() ?? null } : null,
     timeline: buildTimeline(r.status, events),
     adminNote: actor.kind === 'VENDOR' ? undefined : r.admin_note || undefined,
+  }
+  if (lead) out.lead = lead
+  // Lead fee not paid: nothing that identifies or reaches the customer (same field types, so older apps still parse it).
+  if (hidden) {
+    out.customer = { ...out.customer, name: 'Seller', phone: '', email: '' }
+    out.device = { ...out.device, model: redactContacts(out.device.model) }
+    out.description = redactContacts(out.description)
+  }
+  return out
+}
+
+/**
+ * Which of these rows a vendor may not see the customer of: every open request while SELL fees are on, and its own
+ * accepted ones until the lead fee is paid. Exchange requests carry no fee.
+ */
+export async function vendorPrivacy(actor, rows) {
+  if (actor.kind !== 'VENDOR') return () => ({})
+  const on = await sectionOn('SELL')
+  const leads = await leadViews(rows.filter((r) => r.assigned_vendor_id === actor.vendorId).map((r) => r.id), actor.vendorId)
+  return (r) => {
+    if (r.kind !== 'SELL') return {}
+    const lead = leads.get(r.id) || null
+    return { lead, hidden: r.assigned_vendor_id === actor.vendorId ? Boolean(lead?.locked) : on }
   }
 }
 
@@ -459,7 +484,8 @@ export async function fetchOne(actor, id) {
 export async function getManage(actor, id) {
   const r = await fetchOne(actor, id)
   const [offers, events, media, qc] = await Promise.all([loadOffers(id, actor), loadEvents(id), listMedia(id), getQc(id)])
-  const out = serialize(r, { actor, offers, events, assignedVendorName: r.assigned_vendor_name })
+  const privacy = (await vendorPrivacy(actor, [r]))(r)
+  const out = serialize(r, { actor, offers, events, assignedVendorName: r.assigned_vendor_name, ...privacy })
   out.media = media
   // Vendors see the evidence but not the platform's internal QC notes.
   // The assigned buyer is the inspector, so it also gets its own checklist and the suggested price.
@@ -481,7 +507,14 @@ export async function listManage(actor, f = {}) {
   if (f.type && f.type !== 'all') add('r.type = ?', f.type)
   if (f.q) {
     params.push(`%${f.q}%`)
-    where.push(`((r.code || ' ' || r.model_name || ' ' || r.customer_name || ' ' || r.imei) ILIKE $${params.length} OR r.customer_phone ILIKE $${params.length})`)
+    const q = params.length
+    let byCustomer = `r.customer_name ILIKE $${q} OR r.customer_phone ILIKE $${q}`
+    // A vendor must not be able to find out a hidden name or number by searching for it.
+    if (actor.kind === 'VENDOR' && await sectionOn('SELL')) {
+      params.push(actor.vendorId)
+      byCustomer = `r.assigned_vendor_id = $${params.length} AND NOT EXISTS (SELECT 1 FROM deal_charges dc WHERE dc.deal_id = r.id AND dc.vendor_id = r.assigned_vendor_id AND dc.lead_status = 'DUE' AND dc.cancelled_at IS NULL) AND (${byCustomer})`
+    }
+    where.push(`((r.code || ' ' || r.model_name || ' ' || r.imei) ILIKE $${q} OR (${byCustomer}))`)
   }
   const baseWhere = where.join(' AND ')
 
@@ -510,7 +543,7 @@ export async function listManage(actor, f = {}) {
   return {
     success: true,
     data: {
-      items: rows.map((r) => serialize(r, { actor, assignedVendorName: r.assigned_vendor_name })),
+      items: await vendorPrivacy(actor, rows).then((of) => rows.map((r) => serialize(r, { actor, assignedVendorName: r.assigned_vendor_name, ...of(r) }))),
       total, page, pages, counts,
     },
   }
@@ -797,7 +830,7 @@ export const complete = (actor, id) => tx(async (client) => {
   await assertQcAllowsCompletion(client, id)
   await client.query(`UPDATE sell_requests SET status='COMPLETED', updated_at=NOW() WHERE id=$1`, [id])
   await addEvent(client, id, 'COMPLETED', 'Completed', actor)
-}).then(() => { notifySellEvent('COMPLETED', id); return getManage(actor, id) })
+}).then(async () => { await reconcileDeal(id); notifySellEvent('COMPLETED', id); return getManage(actor, id) })
 
 /** Find the order for the new product and check it can settle this customer's trade-in. */
 async function findLinkableOrder(client, key, userId) {
@@ -859,6 +892,7 @@ export const assignVendor = (actor, id, vendorId) => tx(async (client) => {
   await client.query(`UPDATE sell_request_offers SET status = CASE WHEN vendor_id = $2 THEN 'ACCEPTED' ELSE 'DECLINED' END, updated_at = NOW()
                        WHERE request_id = $1 AND status IN ('OPEN','ACCEPTED')`, [id, vendorId])
   await client.query(`UPDATE sell_requests SET assigned_vendor_id=$2, final_price=$3, status='IN_PROGRESS', updated_at=NOW() WHERE id=$1`, [id, vendorId, rows[0].amount])
+  if (r.kind === 'SELL') await createCharge(client, { section: 'SELL', dealId: id, vendorId, code: r.code, title: `${r.model_name} ${r.variant}`, amount: rows[0].amount })
   await addEvent(client, id, 'VENDOR_ASSIGNED', `Vendor Assigned: ${rows[0].name}`, actor, { vendorId, amount: num(rows[0].amount) })
   return declined.rows.map((x) => x.vendor_id)
 }).then((declinedVendorIds) => {

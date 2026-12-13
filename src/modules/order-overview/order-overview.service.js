@@ -1,4 +1,5 @@
 import { query, getClient } from '../../config/database.js'
+import { assertPackingProof } from '../packing-proofs/packing-proofs.service.js'
 import { orderDelivered } from '../../utils/live-alerts.js'
 import * as orderExchanges from '../order-exchanges/order-exchanges.service.js'
 import { VendorSettlementsService } from '../vendor-settlements/vendor-settlements.service.js'
@@ -257,13 +258,15 @@ export const shipmentTracking = {
       if (!so) throw err(404, 'Parcel not found', 'NOT_FOUND')
       orderId = so.order_id
       if (!['ORDER_PLACED', 'CONFIRMED', 'PACKED', 'READY_TO_SHIP'].includes(so.status)) throw err(409, 'A shipment can only be created before the parcel is on its way', 'INVALID_TRANSITION')
+      await assertPackingProof('seller', sellerOrderId, client)
       const dupe = await client.query(`SELECT 1 FROM shipments WHERE seller_order_id = $1 AND status NOT IN ('CANCELLED','FAILED')`, [sellerOrderId])
       if (dupe.rows[0]) throw err(409, 'This parcel already has a shipment', 'DUPLICATE')
-      const ord = (await client.query(`SELECT payment_method, total_payable FROM orders WHERE id = $1`, [orderId])).rows[0]
+      const ord = (await client.query(`SELECT payment_method, payment_plan, total_payable, advance_amount FROM orders WHERE id = $1`, [orderId])).rows[0]
+      const toCollect = ord.payment_method === 'COD' ? Number(ord.total_payable) : ord.payment_plan === 'PARTIAL' ? Math.max(0, Number(ord.total_payable) - Number(ord.advance_amount || 0)) : 0
       const sh = (await client.query(
         `INSERT INTO shipments (seller_order_id, provider, provider_order_id, awb, courier_name, shipping_charge, cod_amount, status, provider_status, estimated_delivery, tracking_url)
          VALUES ($1,$2,$3,$4,$5,$6,$7,'PICKUP_SCHEDULED','PICKUP_SCHEDULED',$8,$9) RETURNING id`,
-        [sellerOrderId, provider, `MAN-${Date.now()}`, awb?.trim() || null, courierName.trim(), so.shipping_charge ?? 0, ord.payment_method === 'COD' ? ord.total_payable : 0,
+        [sellerOrderId, provider, `MAN-${Date.now()}`, awb?.trim() || null, courierName.trim(), so.shipping_charge ?? 0, toCollect,
           eta || null, trackingUrl || null])).rows[0]
       await client.query(`INSERT INTO shipment_events (shipment_id, status, provider_status, note, event_location) VALUES ($1,'CREATED','CREATED','Shipment booked by Dealkr team',NULL), ($1,'PICKUP_SCHEDULED','PICKUP_SCHEDULED',$2,NULL)`, [sh.id, `Pickup scheduled with ${courierName.trim()}`])
       await client.query(`UPDATE seller_orders SET shipment_id = $2, shipping_provider = $3, status = CASE WHEN status IN ('ORDER_PLACED','CONFIRMED') THEN 'PACKED' ELSE status END, fulfilment_status = CASE WHEN status IN ('ORDER_PLACED','CONFIRMED') THEN 'PACKED' ELSE fulfilment_status END, updated_at = NOW() WHERE id = $1`, [sellerOrderId, sh.id, provider])

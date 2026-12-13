@@ -60,7 +60,7 @@ export async function payoutBlocks(sos) {
       hold: hold ? { reason: hold.reason, since: hold.created_at, vendor_wide: !hold.seller_order_id } : null,
       payout: link ? { id: link.payout_id, number: link.payout_number, status: link.status, amount: n(link.amount), utr: link.utr_number, paid_at: link.paid_at, created_at: link.created_at } : null,
       vendor_balance: n(bal.find((b) => b.vendor_id === so.vendor_id)?.b),
-      ledger: ledger.filter((l) => l.seller_order_id === so.id).map((l) => ({ type: l.entry_type, label: LEDGER_LABEL[l.entry_type] || l.entry_type, amount: n(l.amount), reason: l.reason, at: l.created_at })),
+      ledger: ledger.filter((l) => l.seller_order_id === so.id).map((l) => ({ type: l.entry_type, label: (l.entry_type === 'ADJUSTMENT' && l.reason) || LEDGER_LABEL[l.entry_type] || l.entry_type, amount: n(l.amount), reason: l.reason, at: l.created_at })),
     }
   }
   return out

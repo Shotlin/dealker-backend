@@ -1,4 +1,5 @@
 import { query, getClient } from '../../config/database.js'
+import { reverseProductDue } from '../commission/product-dues.js'
 import { refundCaseService } from './refund-case.service.js'
 import { ReturnJourneyService } from './return-journey.service.js'
 
@@ -110,13 +111,17 @@ export default async function adminRefundRequestRoutes(fastify) {
         if (!refundedGross || !so.vendor_id) continue
         const net = Math.round(refundedGross * (1 - Number(so.commission_rate) / 100) * 100) / 100
         const full = Math.abs(refundedGross - Number(so.item_subtotal)) < 0.01
+        const posted = (await client.query(`SELECT 1 FROM settlement_ledger WHERE idempotency_key = $1`, [`st:${so.id}:GROSS`])).rows[0]
         await client.query(`UPDATE seller_orders SET status = $2, payout_status = CASE WHEN $3 THEN 'REVERSED' ELSE payout_status END, updated_at = NOW() WHERE id = $1`, [so.id, full ? 'RETURNED' : so.status, full])
         const dupe = await client.query(`SELECT 1 FROM settlement_ledger WHERE idempotency_key = $1`, [`refund:${r.id}:${so.id}`])
-        if (!dupe.rows[0] && net > 0) {
+        // Nothing to take back from a parcel returned before the vendor was ever credited.
+        if (!dupe.rows[0] && net > 0 && (posted || !full)) {
+          const waived = posted ? await reverseProductDue(client, so.id, so.vendor_id, refundedGross / Number(so.item_subtotal || refundedGross), 'Customer refunded') : 0
+          const debit = Math.round((net + waived) * 100) / 100
           const bal = Number((await client.query(`SELECT COALESCE(SUM(amount),0) b FROM settlement_ledger WHERE vendor_id = $1`, [so.vendor_id])).rows[0].b)
           await client.query(
             `INSERT INTO settlement_ledger (seller_order_id, vendor_id, entry_type, amount, balance_after, reason, idempotency_key) VALUES ($1,$2,'REFUND',$3,$4,$5,$6)`,
-            [so.id, so.vendor_id, -net, Math.round((bal - net) * 100) / 100, `Customer refund for ${so.seller_order_number}`, `refund:${r.id}:${so.id}`])
+            [so.id, so.vendor_id, -debit, Math.round((bal - debit) * 100) / 100, `Customer refund for ${so.seller_order_number}`, `refund:${r.id}:${so.id}`])
         }
       }
       const fullOrder = r.scope === 'FULL_ORDER'

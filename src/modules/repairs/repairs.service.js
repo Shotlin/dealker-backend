@@ -11,6 +11,9 @@
  *
  * @module modules/repairs/repairs.service
  */
+import { createCharge, leadViews, reconcileDeal } from '../deal-fees/deal-fees.service.js'
+import { deviceAmounts } from '../deal-fees/deal-fees.engine.js'
+import { redactContacts } from '../../utils/contact-redact.js'
 import { getClient, query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { advanceFor, canMove, isReturnJob, computeQuote, GSTIN_RE, LINE_KINDS, money, settle, TABS, warrantyUntil } from './repairs.engine.js'
@@ -280,6 +283,29 @@ function sla(r) {
   return { inspectionDue: r.sla_inspection_due?.toISOString() ?? null, repairDue: r.sla_repair_due?.toISOString() ?? null, breached: !!(inspection || repair) }
 }
 
+/** Charge the winning shop (if fees are on for this kind of repair). Call inside the transaction that picks it. */
+export async function chargeShop(client, r, vendorId, { total, lines }) {
+  if (r.flow !== 'MARKETPLACE') return
+  const { rows: items } = await client.query('SELECT id, brand, model FROM repair_items WHERE request_id = $1 ORDER BY line_no', [r.id])
+  const title = items.length > 1 ? `${items.length} devices` : [items[0]?.brand, items[0]?.model].filter(Boolean).join(' ')
+  await createCharge(client, {
+    section: r.channel === 'B2B' ? 'BULK_REPAIR' : 'REPAIR', dealId: r.id, vendorId, code: r.code, title,
+    amount: Number(total), deviceAmounts: deviceAmounts(items, lines, Number(total)),
+  })
+}
+
+/** Lead fee not paid: nothing that identifies or reaches the customer (same field types, so older apps still parse it). */
+function hideCustomer(out) {
+  out.customer = { ...out.customer, name: 'Customer', phone: '', email: '' }
+  if (out.business) out.business = { ...out.business, name: 'Business customer', gstin: '', poReference: null, contactPerson: '' }
+  out.pickupAddress = null
+  if (out.location) out.location = { ...out.location, lat: null, lng: null }
+  out.description = redactContacts(out.description)
+  if (out.note) out.note = redactContacts(out.note)
+  out.items = out.items.map((i) => ({ ...i, model: redactContacts(i.model), problemDescription: redactContacts(i.problemDescription), accessories: redactContacts(i.accessories) }))
+  return out
+}
+
 function serialize(r, { actor, items = [], quotes = [], payments = [], events = [], media = [] } = {}) {
   const customerView = actor?.kind === 'CUSTOMER'
   const today = new Date().toISOString().slice(0, 10)
@@ -368,6 +394,14 @@ async function loadDetail(r, actor) {
     const { rows: so } = await query('SELECT lines, subtotal, tax_pct, tax_amount, total, est_days_min, est_days_max, warranty_days, note FROM repair_offers WHERE id = $1', [r.selected_offer_id])
     if (so[0]) out.selectedOffer = { lines: so[0].lines, subtotal: num(so[0].subtotal), taxPct: num(so[0].tax_pct), taxAmount: num(so[0].tax_amount), total: num(so[0].total), estDaysMin: so[0].est_days_min, estDaysMax: so[0].est_days_max, warrantyDays: so[0].warranty_days, note: so[0].note }
   }
+  if (actor.kind === 'VENDOR') {
+    const lead = (await leadViews([r.id], actor.vendorId)).get(r.id)
+    if (lead) out.lead = lead
+    if (lead?.locked) {
+      hideCustomer(out)
+      if (out.selectedOffer) out.selectedOffer.note = redactContacts(out.selectedOffer.note)
+    }
+  }
   if (r.assigned_vendor_id) {
     const { rows: un } = await query(`SELECT COUNT(*)::int AS n FROM repair_messages WHERE request_id = $1 AND sender_role = $2 AND read_at IS NULL`, [r.id, actor.kind === 'CUSTOMER' ? 'VENDOR' : 'CUSTOMER'])
     out.unreadMessages = un[0].n
@@ -395,7 +429,11 @@ export async function list(actor, f = {}) {
   if (f.overdue) where.push(`r.due_date < CURRENT_DATE AND r.approved_total > r.amount_paid`)
   if (f.q) {
     params.push(`%${String(f.q).slice(0, 100)}%`)
-    where.push(`((r.code || ' ' || r.customer_name || ' ' || r.customer_phone || ' ' || COALESCE(r.business_name,'') || ' ' || COALESCE(r.po_reference,'')) ILIKE $${params.length}
+    let byCustomer = `(r.customer_name || ' ' || r.customer_phone || ' ' || COALESCE(r.business_name,'') || ' ' || COALESCE(r.po_reference,'')) ILIKE $${params.length}`
+    // A vendor must not be able to find out a hidden name or number by searching for it.
+    if (actor.kind === 'VENDOR') byCustomer = `(${byCustomer} AND NOT EXISTS (SELECT 1 FROM deal_charges dc JOIN deal_fee_settings fs ON fs.section = dc.section
+      WHERE dc.deal_id = r.id AND dc.vendor_id = r.assigned_vendor_id AND dc.lead_status = 'DUE' AND dc.cancelled_at IS NULL AND fs.enabled))`
+    where.push(`(r.code ILIKE $${params.length} OR ${byCustomer}
       OR EXISTS (SELECT 1 FROM repair_items i WHERE i.request_id = r.id AND (i.imei_serial ILIKE $${params.length} OR i.model ILIKE $${params.length})))`)
   }
   const base = where.join(' AND ')
@@ -418,8 +456,15 @@ export async function list(actor, f = {}) {
   const ids = rows.map((r) => r.id)
   const { rows: first } = ids.length ? await query(`SELECT DISTINCT ON (request_id) request_id, brand, model FROM repair_items WHERE request_id = ANY($1) ORDER BY request_id, line_no`, [ids]) : { rows: [] }
   const firstBy = new Map(first.map((i) => [i.request_id, i]))
+  const leads = actor.kind === 'VENDOR' ? await leadViews(ids, actor.vendorId) : new Map()
+  const view = (r) => {
+    const out = serialize(r, { actor })
+    const lead = leads.get(r.id)
+    if (lead) out.lead = lead
+    return lead?.locked ? hideCustomer(out) : out
+  }
   return {
-    items: rows.map((r) => ({ ...serialize(r, { actor }), firstDevice: firstBy.has(r.id) ? `${firstBy.get(r.id).brand} ${firstBy.get(r.id).model}` : null })),
+    items: rows.map((r) => ({ ...view(r), firstDevice: firstBy.has(r.id) ? `${firstBy.get(r.id).brand} ${firstBy.get(r.id).model}` : null })),
     total, page, pages, counts,
   }
 }
@@ -504,6 +549,7 @@ export const accept = (actor, id, { vendorId, technicianId, price, priceNote } =
       cols.selected_offer_id = a.offerId
       label += ` · ₹${a.total}`
     }
+    await chargeShop(client, r, vendor.id, { total: price || 0, lines: [] })
   }
   await moveTo(client, r, 'ACCEPTED', actor, label, cols)
 }).then(() => { notifyRepair('ACCEPTED', id); if (vendorId) pingAssigned(vendorId, id); return getManage(actor, id) })
@@ -531,6 +577,7 @@ export const assign = (actor, id, { vendorId, technicianId, price, priceNote }) 
     agreed = ` · ₹${a.total}`
   }
   await patch(client, id, cols)
+  await chargeShop(client, r, vendor.id, { total: price || 0, lines: [] })
   await addEvent(client, id, 'ASSIGNED', `Assigned to ${vendor.name}${tech ? ` · ${tech.name}` : ''}${agreed}`, actor, { meta: { vendorId: vendor.id, technicianId: tech?.id } })
 }).then(() => { pingAssigned(vendorId, id); return getManage(actor, id) })
 
@@ -798,6 +845,7 @@ export const deliver = (actor, id, { itemIds } = {}) => tx(async (client) => {
   return { completed: true, returned: !repairedPath }
 }).then(async (o) => {
   if (o.completed) {
+    await reconcileDeal(id)
     notifyRepair('COMPLETED', id, { returned: o.returned })
     // Billing must never block a hand-over: if it fails the repair stays completed and the invoice can be issued
     // again from the dashboard (issuing is idempotent per repair).

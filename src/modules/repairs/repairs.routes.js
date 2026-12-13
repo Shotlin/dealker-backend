@@ -7,6 +7,7 @@
  *
  * Permissions: repairs.view · repairs.manage · repairs.finance (payments/refunds) · repairs.settings.
  */
+import { lockedCharge, lockMessage } from '../deal-fees/deal-fees.service.js'
 import fs from 'node:fs'
 import { isPlatformUser, requireVendorScope } from '../../middlewares/vendor-scope.js'
 import { evidencePath, verifyEvidence } from '../sell-requests/evidence-storage.js'
@@ -111,7 +112,15 @@ export async function repairsManageRoutes(fastify) {
     if (!request.vendorId) return reply.code(403).send({ success: false, code: 'FORBIDDEN', message: 'Service centre access required' })
   }
   const platform = (permission) => staffGuard(permission, { vendors: false })
-  const pre = (g) => [fastify.authenticate, requireVendorScope(), g]
+  /** A shop cannot move a job it has not paid the lead fee for. Quoting (before the job is won) stays open. */
+  const leadGate = async (request, reply) => {
+    const id = request.params?.id
+    if (isPlatformUser(request.user) || !request.vendorId || !id || request.method === 'GET') return
+    if (request.routeOptions.url.includes('/market/') || request.routeOptions.url.endsWith('/messages')) return
+    const charge = await lockedCharge(id, request.vendorId)
+    if (charge) return reply.code(409).send({ success: false, code: 'LEAD_FEE_REQUIRED', message: lockMessage(charge.lead_fee), chargeId: charge.id, fee: Number(charge.lead_fee) })
+  }
+  const pre = (g) => [fastify.authenticate, requireVendorScope(), g, leadGate]
   const view = staffGuard('repairs.view')
   const doStaff = staffGuard('repairs.manage')
   const doPlatform = platform('repairs.manage')

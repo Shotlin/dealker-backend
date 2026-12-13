@@ -12,6 +12,7 @@
  * @module modules/sell-requests/sell-requests.routes
  */
 
+import { lockedCharge, lockMessage } from '../deal-fees/deal-fees.service.js'
 import { requireVendorScope, isPlatformUser } from '../../middlewares/vendor-scope.js'
 import fs from 'node:fs'
 import * as svc from './sell-requests.service.js'
@@ -219,7 +220,15 @@ function manageRoutes(scopeKind) {
         return reply.code(403).send({ success: false, code: 'FORBIDDEN', message: 'Only vendors can place offers' })
       }
     }
-    const pre = (g) => [fastify.authenticate, requireVendorScope(), g]
+    /** A vendor cannot move a deal it has not paid the lead fee for. Offers and (filtered) chat stay open. */
+    const leadGate = async (request, reply) => {
+      const id = request.params?.id
+      if (scopeKind !== 'SELL' || isPlatformUser(request.user) || !request.vendorId || !id || request.method === 'GET') return
+      if (/\/(offers|messages)$/.test(request.routeOptions.url)) return
+      const charge = await lockedCharge(id, request.vendorId)
+      if (charge) return reply.code(409).send({ success: false, code: 'LEAD_FEE_REQUIRED', message: lockMessage(charge.lead_fee), chargeId: charge.id, fee: Number(charge.lead_fee) })
+    }
+    const pre = (g) => [fastify.authenticate, requireVendorScope(), g, leadGate]
     const params = { params: idParams }
 
     fastify.get('/stats', { preHandler: pre(guard(VIEW)) }, wrap(async (request) => ok(await svc.stats(actorOf(request)))))

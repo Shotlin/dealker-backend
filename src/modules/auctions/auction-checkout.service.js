@@ -144,6 +144,18 @@ export async function checkout(userId, auctionId, { addressId, paymentMethod = '
       vendorId: shop.vendor_id || a.vendor_id || null, shopCommissionRate: shop.commission_rate,
       items: [{ productId: a.product_id, total: subtotal }], discount: 0, shippingCharge: 0, channel,
     })
+    // The dashboard's auction commission, when switched on, replaces the rule-based one. It is stored on this order,
+    // so changing it later never changes this sale.
+    const { auctionCommission } = await import('../deal-fees/deal-fees.service.js')
+    const set = await auctionCommission(client, subtotal)
+    if (set != null) {
+      const taxed = fees.commission + fees.platformCharge
+      const taxRate = taxed > 0 ? fees.tax / taxed : 0
+      fees.commission = set
+      fees.tax = Number(((set + fees.platformCharge) * taxRate).toFixed(2))
+      fees.effectiveRate = subtotal > 0 ? Number(((set / subtotal) * 100).toFixed(2)) : 0
+      fees.lines = [{ base: fees.sellingPrice, commission: set, platformCharge: fees.platformCharge, tax: fees.tax, ruleId: null, productId: a.product_id, rate: fees.effectiveRate, source: 'AUCTION_SETTING' }]
+    }
     const commissionRate = fees.effectiveRate
     const commissionAmount = fees.commission
     const suffix = await ordersRepo.nextSellerOrderSuffix(client, parent.id)

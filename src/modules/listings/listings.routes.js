@@ -47,6 +47,11 @@ export async function adminListingRoutes(fastify) {
     reply.code(201).send({ success: true, data: await svc.create(req.body, scope(req)) })))
   fastify.patch('/:id', { preHandler: pre, schema: { body: bodySchema } }, wrap(async (req) =>
     ({ success: true, data: await svc.update(req.params.id, req.body, scope(req)) })))
+  // Per-device reports, so staff can watch the videos a seller added for each device.
+  fastify.get('/:id/units', { preHandler: pre }, wrap(async (req) => {
+    await svc.detail(req.params.id, scope(req))
+    return { success: true, data: await units.vendorUnits(req.params.id) }
+  }))
   fastify.post('/:id/approve', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await svc.approve(req.params.id, scope(req).actorId) })))
   fastify.post('/:id/reject', { preHandler: pre, schema: { body: { type: 'object', required: ['reason'], properties: { reason: { type: 'string', maxLength: 500 } } } } },
     wrap(async (req) => ({ success: true, data: await svc.reject(req.params.id, req.body.reason, scope(req).actorId) })))

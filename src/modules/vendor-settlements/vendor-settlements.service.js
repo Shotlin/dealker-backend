@@ -14,6 +14,7 @@
  */
 
 import { query, getClient } from '../../config/database.js'
+import { recordProductDue } from '../commission/product-dues.js'
 
 export class VendorSettlementsService {
   /**
@@ -51,6 +52,25 @@ export class VendorSettlementsService {
       ].filter((e) => e.amount !== 0)
 
       let balance = await this.#vendorBalance(client, vendorId)
+      // Cash on the doorstep is decided only when the order is first posted: a later re-run never adds to an old order.
+      const { rows: posted } = await client.query(`SELECT 1 FROM settlement_ledger WHERE idempotency_key = $1 LIMIT 1`, [`st:${sellerOrderId}:GROSS`])
+      if (!posted[0]) {
+        // A parcel returned or cancelled before it was ever posted earns nothing.
+        if (['CANCELLED', 'RETURNED', 'REFUNDED'].includes(so.status) || so.payout_status === 'REVERSED') {
+          await client.query('ROLLBACK')
+          return { sellerOrderId, net: 0 }
+        }
+        const cash = await this.#cashKeptBySeller(client, so)
+        if (cash > 0) {
+          const earned = entries.reduce((s, e) => s + e.amount, 0)
+          const taken = Number(Math.min(cash, Math.max(0, earned)).toFixed(2))
+          if (taken > 0) entries.push({ type: 'ADJUSTMENT', amount: -taken, key: `st:${sellerOrderId}:CASH`, reason: 'Cash collected from the customer on delivery' })
+          await recordProductDue(client, {
+            orderRef: sellerOrderId, vendorId, code: so.seller_order_number, title: 'Commission on a cash order',
+            orderAmount: so.item_subtotal, amount: cash - taken,
+          })
+        }
+      }
       for (const entry of entries) {
         const { rows: dupe } = await client.query(
           `SELECT id FROM settlement_ledger WHERE idempotency_key = $1 LIMIT 1`, [entry.key]
@@ -58,9 +78,9 @@ export class VendorSettlementsService {
         if (dupe[0]) continue
         balance = Number((balance + entry.amount).toFixed(2))
         await client.query(
-          `INSERT INTO settlement_ledger (seller_order_id, vendor_id, entry_type, amount, balance_after, idempotency_key)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [sellerOrderId, vendorId, entry.type, entry.amount, balance, entry.key]
+          `INSERT INTO settlement_ledger (seller_order_id, vendor_id, entry_type, amount, balance_after, idempotency_key, reason)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [sellerOrderId, vendorId, entry.type, entry.amount, balance, entry.key, entry.reason ?? null]
         )
       }
       // Cache the derived payable on the seller order (ledger is source of truth).
@@ -81,6 +101,29 @@ export class VendorSettlementsService {
     } finally {
       client.release()
     }
+  }
+
+  /**
+   * Cash the seller took from the customer for this parcel. The balance of a COD or part-paid order reaches the
+   * seller only when they delivered it themselves; couriers Dealkr books remit it to Dealkr.
+   */
+  async #cashKeptBySeller(client, so) {
+    const { rows } = await client.query(
+      `SELECT o.total_payable, o.payment_method, o.payment_plan, o.payment_status, o.advance_amount,
+              (SELECT COALESCE(SUM(amount), 0) FROM payments p WHERE p.order_id = o.id AND p.status = 'PAID') AS online,
+              EXISTS (SELECT 1 FROM order_stage_overrides x WHERE x.order_id = o.id AND x.stage = 'PAYMENT') AS marked_paid,
+              EXISTS (SELECT 1 FROM shipments s WHERE s.seller_order_id = $2 AND s.provider = 'SELF' AND s.status NOT IN ('CANCELLED', 'FAILED')) AS by_seller,
+              (SELECT COALESCE(SUM(x.item_subtotal - x.seller_discount + x.shipping_charge), 0) FROM seller_orders x WHERE x.order_id = o.id AND x.status <> 'CANCELLED') AS all_parcels
+         FROM orders o WHERE o.id = $1`, [so.order_id, so.id])
+    const o = rows[0]
+    if (!o?.by_seller || o.marked_paid) return 0
+    if (o.payment_method !== 'COD' && o.payment_plan !== 'PARTIAL') return 0
+    let online = Number(o.online)
+    if (!online && o.payment_plan === 'PARTIAL') online = Number(o.advance_amount || 0)
+    const due = Math.max(0, Number(o.total_payable) - online)
+    const all = Number(o.all_parcels)
+    const share = all > 0 ? (Number(so.item_subtotal) - Number(so.seller_discount) + Number(so.shipping_charge)) / all : 1
+    return Number((due * share).toFixed(2))
   }
 
   async #vendorBalance(client, vendorId) {

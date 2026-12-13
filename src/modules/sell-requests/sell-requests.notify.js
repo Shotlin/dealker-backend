@@ -9,6 +9,8 @@
  * @module modules/sell-requests/sell-requests.notify
  */
 
+import { lockedCharge } from '../deal-fees/deal-fees.service.js'
+import { redactContacts } from '../../utils/contact-redact.js'
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 
@@ -159,7 +161,13 @@ export function notifySellEvent(kind, requestId, extra = {}) {
             [MAX_BROADCAST_VENDORS])
           vendorIds = a.map((x) => x.id)
         }
-        const vm = forType(r, v)
+        let vm = forType(r, v)
+        // Before the lead fee is paid, a push must not carry anything the seller typed or how to reach them.
+        if (r.kind === 'SELL' && vendorIds.length === 1) {
+          const charge = await lockedCharge(r.id, vendorIds[0])
+          if (charge && kind === 'MESSAGE_FROM_CUSTOMER') vm = { ...vm, body: redactContacts(vm.body) }
+          else if (charge) vm = { title: 'Your offer was selected', body: `${r.code} · ${r.model_name} at ${rupees(r.final_price)}. Pay the ${rupees(charge.lead_fee)} lead fee to see the seller.` }
+        }
         await send(await vendorUserIds(vendorIds), 'vendor', { title: vm.title, body: vm.body, data })
       }
     } catch (err) {

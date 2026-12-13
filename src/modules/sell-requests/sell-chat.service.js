@@ -9,6 +9,8 @@
  *
  * @module modules/sell-requests/sell-chat.service
  */
+import { lockedCharge } from '../deal-fees/deal-fees.service.js'
+import { hasContact, redactContacts, splitNumber } from '../../utils/contact-redact.js'
 import { query } from '../../config/database.js'
 import { SellError, tx } from './sell-requests.service.js'
 import { notifySellEvent } from './sell-requests.notify.js'
@@ -23,19 +25,22 @@ const num = (v) => (v == null ? null : Number(v))
 
 const cleanFiles = (raw) => cleanAttachments(raw, (m) => new SellError('VALIDATION', m, 422))
 
-function cleanBody(raw, { assigned, files = [] }) {
+function cleanBody(raw, { assigned, files = [], recent = [] }) {
   const hasFiles = files.length > 0
   const body = String(raw ?? '').replace(/\s+\n/g, '\n').trim().slice(0, 1000)
   if (!body && !hasFiles) throw new SellError('VALIDATION', 'Type a message first', 422)
-  if (!assigned && PHONE_LIKE.test(body)) {
+  if (!assigned && (PHONE_LIKE.test(body) || hasContact(body) || splitNumber(recent, body))) {
     throw new SellError('NO_CONTACT_DETAILS', 'For your safety, phone numbers can be shared only after an offer is accepted.', 422)
   }
   // a file name is text the other side reads, so it follows the same rule
-  if (!assigned && files.some((f) => PHONE_LIKE.test(f.name))) {
+  if (!assigned && files.some((f) => PHONE_LIKE.test(f.name) || hasContact(f.name))) {
     throw new SellError('NO_CONTACT_DETAILS', 'For your safety, phone numbers can be shared only after an offer is accepted. Rename the file and try again.', 422)
   }
   return body
 }
+
+const recentLines = async (client, requestId, vendorId, role) => (await client.query(
+  'SELECT body FROM sell_request_messages WHERE request_id = $1 AND vendor_id = $2 AND sender_role = $3 ORDER BY id DESC LIMIT 6', [requestId, vendorId, role])).rows.map((x) => x.body).reverse()
 
 /** Why this thread cannot take a new message (null = it can). */
 function lockedReason(r, vendorId) {
@@ -120,7 +125,8 @@ export async function customerSend(userId, id, vendorId, bodyRaw, filesRaw) {
     if (!ok[0]) throw new SellError('NOT_FOUND', 'That buyer has not made an offer or written to you yet', 404)
     const { rows: c } = await client.query('SELECT COUNT(*)::int AS n FROM sell_request_messages WHERE request_id = $1 AND vendor_id = $2', [id, vendorId])
     if (c[0].n >= MAX_THREAD) throw new SellError('THREAD_FULL', 'This conversation is full', 409)
-    const body = cleanBody(bodyRaw, { assigned: r.assigned_vendor_id === vendorId, files })
+    const assigned = r.assigned_vendor_id === vendorId && !(await lockedCharge(id, vendorId))
+    const body = cleanBody(bodyRaw, { assigned, files, recent: assigned ? [] : await recentLines(client, id, vendorId, 'CUSTOMER') })
     await client.query(
       `INSERT INTO sell_request_messages (request_id, vendor_id, sender_role, sender_user_id, body, attachments, customer_read_at) VALUES ($1,$2,'CUSTOMER',$3,$4,$5::jsonb,NOW())`,
       [id, vendorId, userId, body, JSON.stringify(files)])
@@ -148,7 +154,10 @@ export async function vendorThread(actor, id) {
   const { rows: m } = await query(`SELECT * FROM sell_request_messages WHERE request_id = $1 AND vendor_id = $2 ORDER BY id LIMIT $3`, [id, actor.vendorId, MAX_THREAD])
   await query(`UPDATE sell_request_messages SET vendor_read_at = NOW() WHERE request_id = $1 AND vendor_id = $2 AND sender_role = 'CUSTOMER' AND vendor_read_at IS NULL`, [id, actor.vendorId])
   const locked = lockedReason(r, actor.vendorId)
-  return { requestId: id, code: r.code, canReply: !locked, lockedReason: locked, messages: m.map((x) => msg(x, 'VENDOR')) }
+  // Chosen but not paid for yet: the seller's earlier words are cleaned and their files are kept back.
+  const unpaid = Boolean(await lockedCharge(id, actor.vendorId))
+  const messages = m.map((x) => msg(x, 'VENDOR')).map((x) => (unpaid && x.from === 'OTHER' ? { ...x, body: redactContacts(x.body), attachments: [] } : x))
+  return { requestId: id, code: r.code, canReply: !locked, lockedReason: locked, messages }
 }
 
 export async function vendorSend(actor, id, bodyRaw, filesRaw) {
@@ -160,7 +169,8 @@ export async function vendorSend(actor, id, bodyRaw, filesRaw) {
     if (!r.user_id) throw new SellError('INVALID_STATE', 'This request has no app customer to chat with', 409)
     const { rows: c } = await client.query('SELECT COUNT(*)::int AS n FROM sell_request_messages WHERE request_id = $1 AND vendor_id = $2', [id, actor.vendorId])
     if (c[0].n >= MAX_THREAD) throw new SellError('THREAD_FULL', 'This conversation is full', 409)
-    const text = cleanBody(bodyRaw, { assigned: r.assigned_vendor_id === actor.vendorId, files })
+    const assigned = r.assigned_vendor_id === actor.vendorId && !(await lockedCharge(id, actor.vendorId))
+    const text = cleanBody(bodyRaw, { assigned, files, recent: assigned ? [] : await recentLines(client, id, actor.vendorId, 'VENDOR') })
     await client.query(
       `INSERT INTO sell_request_messages (request_id, vendor_id, sender_role, sender_user_id, body, attachments, vendor_read_at) VALUES ($1,$2,'VENDOR',$3,$4,$5::jsonb,NOW())`,
       [id, actor.vendorId, actor.userId || null, text, JSON.stringify(files)])

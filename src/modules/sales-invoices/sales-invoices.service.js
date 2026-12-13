@@ -569,7 +569,9 @@ function scope(actor, params) {
   if (actor.kind === 'ADMIN') return 'TRUE'
   if (actor.kind === 'CUSTOMER') { params.push(actor.userId); return `d.buyer_user_id = $${params.length}` }
   params.push(actor.vendorId || null)
-  return `d.issuer_vendor_id = $${params.length}`
+  // A repair invoice names the customer: not before the shop has paid that job's lead fee.
+  return `d.issuer_vendor_id = $${params.length} AND NOT EXISTS (SELECT 1 FROM deal_charges dc JOIN deal_fee_settings fs ON fs.section = dc.section
+    WHERE d.source_type = 'REPAIR' AND dc.deal_id = d.source_id AND dc.vendor_id = d.issuer_vendor_id AND dc.lead_status = 'DUE' AND dc.cancelled_at IS NULL AND fs.enabled)`
 }
 
 function filters(actor, f, params) {

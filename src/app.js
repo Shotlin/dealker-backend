@@ -385,6 +385,7 @@ export const buildApp = async () => {
   await app.register(sellerOrdersRoutes, {
     prefix: "/api/v1/seller-orders",
   });
+  await app.register(import("./modules/packing-proofs/packing-proofs.routes.js"), { prefix: "/api/v1/packing-proofs" });
 
   // Shop Transactions — read-only append-only ledger
   await app.register(
@@ -595,6 +596,11 @@ export const buildApp = async () => {
   await app.register(adminCommissionRoutes, { prefix: "/api/v1/admin/commission" });
   const { adminVendorWalletRoutes } = await import("./modules/vendor-wallet/vendor-wallet.routes.js");
   await app.register(adminVendorWalletRoutes, { prefix: "/api/v1/admin/vendor-wallet" });
+
+  // Lead fees + commissions on vendor deals
+  const { adminDealFeeRoutes, vendorDealFeeRoutes } = await import("./modules/deal-fees/deal-fees.routes.js");
+  await app.register(vendorDealFeeRoutes, { prefix: "/api/v1/manage/deal-fees" });
+  await app.register(adminDealFeeRoutes, { prefix: "/api/v1/admin/deal-fees" });
 
   // Product QC + seller invoices
   const { adminQcRoutes } = await import("./modules/qc/qc.routes.js");
