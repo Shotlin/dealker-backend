@@ -228,7 +228,7 @@ d('auction workflow B2C + B2B (real database)', () => {
     expect((await one('SELECT status FROM seller_orders WHERE id = $1', [so.id])).status).toBe('SHIPPED')
   })
 
-  it('seller and the winning buyer can chat; nobody else can; it opens only once there is a winner', async () => {
+  it('seller and the winning buyer can chat; nobody else can; it opens only after the winner has paid', async () => {
     const prod = await makeProduct(1)
     const a = await svc.admin.createAuction(U.admin, { productId: prod.productId, startPrice: 10000, registrationFee: 500, bidIncrement: 500, startsAt: new Date(Date.now() - 1000).toISOString(), durationHours: 6 })
     await q('UPDATE auctions SET vendor_id = $2 WHERE id = $1', [a.id, U.seller.id])
@@ -237,6 +237,9 @@ d('auction workflow B2C + B2B (real database)', () => {
     await expect(svc.chat.listChat(seller, a.id)).rejects.toMatchObject({ code: 'CHAT_CLOSED' })      // no winner yet
     await join(U.l1, a.id); await bid(U.l1, a.id, 12000)
     await svc.admin.endNow(seller, a.id)
+    await expect(svc.chat.sendChat(seller, a.id, { body: 'hello' })).rejects.toMatchObject({ code: 'CHAT_CLOSED' })   // won, not paid
+    await expect(svc.chat.listChat(buyer, a.id)).rejects.toMatchObject({ code: 'CHAT_CLOSED' })
+    await q(`UPDATE auctions SET status = 'SOLD' WHERE id = $1`, [a.id])   // paid
     await svc.chat.sendChat(seller, a.id, { body: 'Congratulations! When can you pay?' })
     await svc.chat.sendChat(buyer, a.id, { body: 'Paying today, please keep it packed.' })
     const asBuyer = await svc.chat.listChat(buyer, a.id)

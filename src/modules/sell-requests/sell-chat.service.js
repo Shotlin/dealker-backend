@@ -9,8 +9,8 @@
  *
  * @module modules/sell-requests/sell-chat.service
  */
-import { lockedCharge } from '../deal-fees/deal-fees.service.js'
-import { hasContact, redactContacts, splitNumber } from '../../utils/contact-redact.js'
+import { lockedCharge, sectionOn } from '../deal-fees/deal-fees.service.js'
+import { hasContact, splitNumber } from '../../utils/contact-redact.js'
 import { query } from '../../config/database.js'
 import { SellError, tx } from './sell-requests.service.js'
 import { notifySellEvent } from './sell-requests.notify.js'
@@ -49,6 +49,15 @@ function lockedReason(r, vendorId) {
   return null
 }
 
+const CHAT_LOCKED = 'Chat opens after the buyer is confirmed.'
+
+/** While sell fees are on there is no chat at all until the accepted vendor has paid its lead fee. */
+export async function chatHidden(r, vendorId) {
+  if (!(await sectionOn('SELL'))) return false
+  return r.assigned_vendor_id !== vendorId || Boolean(await lockedCharge(r.id, vendorId))
+}
+const needChat = async (r, vendorId) => { if (await chatHidden(r, vendorId)) throw new SellError('CHAT_LOCKED', CHAT_LOCKED, 409) }
+
 const msg = (m, mine) => ({ id: Number(m.id), from: m.sender_role === mine ? 'ME' : 'OTHER', body: m.body, attachments: viewAttachments(m.attachments), at: iso(m.created_at) })
 
 async function ownRequest(userId, id, client = null) {
@@ -79,10 +88,13 @@ export async function customerThreads(userId, id) {
        LEFT JOIN LATERAL (SELECT body, attachments, sender_role, created_at FROM sell_request_messages
                            WHERE request_id = $1 AND vendor_id = t.vendor_id ORDER BY id DESC LIMIT 1) lm ON TRUE
       ORDER BY lm.created_at DESC NULLS LAST, o.amount DESC NULLS LAST`, [id])
+  const hidden = await Promise.all(rows.map((x) => chatHidden(r, x.vendor_id)))
+  const open = rows.filter((_, i) => !hidden[i])
   return {
     requestId: id,
-    unread: rows.reduce((n, x) => n + x.unread, 0),
-    threads: rows.map((x) => ({
+    chatOpen: open.length > 0 || !(await sectionOn('SELL')),
+    unread: open.reduce((n, x) => n + x.unread, 0),
+    threads: open.map((x) => ({
       vendorId: x.vendor_id, vendorName: x.vendor_name, city: x.city || null, rating: Number(x.rating || 0),
       offerId: x.offer_id || null, offerAmount: num(x.offer_amount), offerStatus: x.offer_status || null,
       lastMessage: x.last_body || attachmentPreview(viewAttachments(x.last_files)) || null, lastFrom: x.last_role ? (x.last_role === 'CUSTOMER' ? 'ME' : 'OTHER') : null, lastAt: iso(x.last_at),
@@ -93,6 +105,7 @@ export async function customerThreads(userId, id) {
 
 export async function customerThread(userId, id, vendorId) {
   const r = await ownRequest(userId, id)
+  await needChat(r, vendorId)
   const { rows: v } = await query(
     `SELECT v.id, COALESCE(s.shop_name, v.name) AS name, s.city, COALESCE(s.rating, 0) AS rating
        FROM vendors v LEFT JOIN LATERAL (SELECT MIN(name) AS shop_name, MIN(city) AS city, COALESCE(MAX(seller_rating), 0) AS rating
@@ -117,6 +130,7 @@ export async function customerSend(userId, id, vendorId, bodyRaw, filesRaw) {
   const files = cleanFiles(filesRaw)
   const preview = await tx(async (client) => {
     const r = await ownRequest(userId, id, client)
+    await needChat(r, vendorId)
     const locked = lockedReason(r, vendorId)
     if (locked) throw new SellError('THREAD_CLOSED', locked, 409)
     const { rows: ok } = await client.query(
@@ -151,12 +165,11 @@ async function vendorRequest(actor, id, client = null) {
 
 export async function vendorThread(actor, id) {
   const r = await vendorRequest(actor, id)
+  await needChat(r, actor.vendorId)
   const { rows: m } = await query(`SELECT * FROM sell_request_messages WHERE request_id = $1 AND vendor_id = $2 ORDER BY id LIMIT $3`, [id, actor.vendorId, MAX_THREAD])
   await query(`UPDATE sell_request_messages SET vendor_read_at = NOW() WHERE request_id = $1 AND vendor_id = $2 AND sender_role = 'CUSTOMER' AND vendor_read_at IS NULL`, [id, actor.vendorId])
   const locked = lockedReason(r, actor.vendorId)
-  // Chosen but not paid for yet: the seller's earlier words are cleaned and their files are kept back.
-  const unpaid = Boolean(await lockedCharge(id, actor.vendorId))
-  const messages = m.map((x) => msg(x, 'VENDOR')).map((x) => (unpaid && x.from === 'OTHER' ? { ...x, body: redactContacts(x.body), attachments: [] } : x))
+  const messages = m.map((x) => msg(x, 'VENDOR'))
   return { requestId: id, code: r.code, canReply: !locked, lockedReason: locked, messages }
 }
 
@@ -164,6 +177,7 @@ export async function vendorSend(actor, id, bodyRaw, filesRaw) {
   const files = cleanFiles(filesRaw)
   const body = await tx(async (client) => {
     const r = await vendorRequest(actor, id, client)
+    await needChat(r, actor.vendorId)
     const locked = lockedReason(r, actor.vendorId)
     if (locked) throw new SellError('THREAD_CLOSED', locked, 409)
     if (!r.user_id) throw new SellError('INVALID_STATE', 'This request has no app customer to chat with', 409)

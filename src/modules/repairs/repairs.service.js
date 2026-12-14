@@ -11,7 +11,7 @@
  *
  * @module modules/repairs/repairs.service
  */
-import { createCharge, leadViews, reconcileDeal } from '../deal-fees/deal-fees.service.js'
+import { createCharge, leadViews, reconcileDeal, awaitingVendor } from '../deal-fees/deal-fees.service.js'
 import { deviceAmounts } from '../deal-fees/deal-fees.engine.js'
 import { redactContacts } from '../../utils/contact-redact.js'
 import { getClient, query } from '../../config/database.js'
@@ -402,6 +402,7 @@ async function loadDetail(r, actor) {
       if (out.selectedOffer) out.selectedOffer.note = redactContacts(out.selectedOffer.note)
     }
   }
+  if (actor.kind === 'CUSTOMER') out.awaitingVendor = await awaitingVendor(r.id, r.assigned_vendor_id)
   if (r.assigned_vendor_id) {
     const { rows: un } = await query(`SELECT COUNT(*)::int AS n FROM repair_messages WHERE request_id = $1 AND sender_role = $2 AND read_at IS NULL`, [r.id, actor.kind === 'CUSTOMER' ? 'VENDOR' : 'CUSTOMER'])
     out.unreadMessages = un[0].n

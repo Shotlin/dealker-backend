@@ -518,9 +518,12 @@ export async function listOffers(actor, requestId, { sort = 'best' } = {}) {
                            ORDER BY (s.lat - COALESCE($2::numeric, s.lat))^2 + (s.lng - COALESCE($3::numeric, s.lng))^2 LIMIT 1) sh ON TRUE
       WHERE o.request_id = $1 ${staff ? '' : `AND o.status IN ('OPEN','SELECTED') AND (o.valid_until > NOW() OR o.status = 'SELECTED')`}`,
     [requestId, detail.location?.lat ?? null, detail.location?.lng ?? null])
-  let list = rows.map((o) => serializeOffer(o, {
+  const fees = !staff && await feesOn(detail)
+  let list = rows.map((o) => serializeOffer(fees ? { ...o, note: redactContacts(o.note) } : o, {
     vendor: {
-      id: o.vendor_id, name: o.vendor_name, shopName: o.shop_name || o.vendor_name, address: o.shop_address || null,
+      id: o.vendor_id, name: o.vendor_name, shopName: o.shop_name || o.vendor_name,
+      // where the chosen shop is stays hidden until it has paid its lead fee
+      address: detail.awaitingVendor && o.status === 'SELECTED' ? null : o.shop_address || null,
       rating: o.rating != null ? Number(o.rating) : null, ratingCount: o.rating_count, completedRepairs: o.completed_repairs,
       ...(staff ? { phone: o.vendor_phone } : {}),
     },
@@ -825,6 +828,7 @@ export async function tracking(actor, requestId) {
   const { rows: v } = r.serviceCenterId ? await query('SELECT name, phone FROM vendors WHERE id = $1', [r.serviceCenterId]) : { rows: [] }
   return {
     requestId: r.id, code: r.code, status: r.status, fulfilment: r.fulfilment, closed, returned,
+    ...(actor.kind === 'CUSTOMER' ? { awaitingVendor: !!r.awaitingVendor } : {}),
     returnReason: returned ? (reason?.meta?.reason ?? r.note ?? null) : null, returnCause: returned ? (reason?.kind ?? null) : null,
     note: r.note ?? null,
     pickupSlot: r.pickupSlot, appointmentAt: r.appointmentAt,

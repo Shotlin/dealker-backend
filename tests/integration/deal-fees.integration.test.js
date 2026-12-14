@@ -135,6 +135,7 @@ d('lead fees and commissions', () => {
       noContact(detail)
       const list = await ok('GET', `${M}?limit=100`, T.buyA)
       noContact(list.items.find((x) => x.id === locked))
+      for (const url of [`${M}/stats`, `${M}/${locked}/qc`, `${M}/${locked}/messages`]) noContact((await call('GET', url, T.buyA)).body)
     })
 
     it('cannot be searched by name or number', async () => {
@@ -144,8 +145,11 @@ d('lead fees and commissions', () => {
     })
 
     it('keeps the address and UPI id back, and blocks every step', async () => {
+      // a booking made before the lock existed must still stay hidden from the vendor
+      await set('SELL', { enabled: false })
       await ok('POST', `${S}/${locked}/fulfilment`, T.cust, { fulfilment: 'PICKUP', address: 'A-101, Green Valley Apt, Sector 45, Noida', pincode: '201301', date: tomorrow(), window: '9 AM - 12 PM', note: 'ring 9876543210' })
       await call('POST', `${S}/${locked}/deal/upi`, T.cust, { upiId: 'rahul@okaxis' })
+      await set('SELL', { enabled: true })
       noContact(await ok('GET', `${M}/${locked}`, T.buyA))
       for (const [url, body] of [['pickup', { provider: 'PORTER' }], ['received', {}], ['deal/complete', { method: 'CASH' }], ['pickup/status', { status: 'PICKED_UP' }], ['qc/start', {}], ['qc/decision', { result: 'PASSED' }]]) {
         const res = await call('POST', `${M}/${locked}/${url}`, T.buyA, body)
@@ -154,13 +158,28 @@ d('lead fees and commissions', () => {
       }
     })
 
-    it('keeps phone numbers out of the chat both ways', async () => {
-      for (const [who, url] of [[T.buyA, `${M}/${locked}/messages`], [T.cust, `${S}/${locked}/threads/${T.buyA.vendorId}/messages`]]) {
-        const res = await call('POST', url, who, { body: 'my number 98765 43210' })
-        expect(res.body.code).toBe('NO_CONTACT_DETAILS')
+    it('has no chat at all, either side, until the fee is paid', async () => {
+      for (const [who, url] of [[T.buyA, `${M}/${locked}/messages`], [T.cust, `${S}/${locked}/threads/${T.buyA.vendorId}`]]) {
+        expect((await call('GET', url, who)).body.code).toBe('CHAT_LOCKED')
       }
-      await ok('POST', `${S}/${locked}/threads/${T.buyA.vendorId}/messages`, T.cust, { body: '98765' })
-      expect((await call('POST', `${S}/${locked}/threads/${T.buyA.vendorId}/messages`, T.cust, { body: '43210' })).body.code).toBe('NO_CONTACT_DETAILS')
+      for (const [who, url] of [[T.buyA, `${M}/${locked}/messages`], [T.cust, `${S}/${locked}/threads/${T.buyA.vendorId}/messages`]]) {
+        expect((await call('POST', url, who, { body: 'hello' })).body.code).toBe('CHAT_LOCKED')
+      }
+      expect((await ok('GET', `${S}/${locked}/threads`, T.cust)).threads).toHaveLength(0)
+      expect((await ok('GET', `${M}/${locked}`, T.buyA)).chatOpen).toBe(false)
+    })
+
+    it('leaves the customer waiting: no booking, no payout, no location', async () => {
+      const mine = await ok('GET', `${S}/${locked}`, T.cust)
+      expect(mine).toMatchObject({ awaitingVendor: true, chatOpen: false })
+      const j = await ok('GET', `${S}/${locked}/journey`, T.cust)
+      expect(j).toMatchObject({ awaitingVendor: true, chatOpen: false })
+      expect(j.buyer.address).toBeUndefined()
+      const offers = await ok('GET', `${S}/${locked}/offers`, T.cust)
+      expect(offers.offers.every((o) => !o.address && o.chatOpen === false)).toBe(true)
+      for (const path of ['fulfilment', 'payout', 'deal/upi']) {
+        expect((await call('POST', `${S}/${locked}/${path}`, T.cust, {})).body.code, path).toBe('AWAITING_VENDOR')
+      }
     })
 
     it('hides the shop from the customer until it pays', async () => {
@@ -187,6 +206,10 @@ d('lead fees and commissions', () => {
       const detail = await ok('GET', `${M}/${locked}`, T.buyA)
       expect(detail.customer).toMatchObject({ name: 'Rahul Sharma', phone: T.cust.phone })
       expect(detail.journey.fulfilment.address).toContain('Green Valley')
+      expect((await ok('GET', `${S}/${locked}`, T.cust))).toMatchObject({ awaitingVendor: false, chatOpen: true })
+      expect(detail.chatOpen).toBe(true)
+      await ok('POST', `${M}/${locked}/messages`, T.buyA, { body: 'On the way' })
+      await ok('GET', `${S}/${locked}/threads/${T.buyA.vendorId}`, T.cust)
     })
 
     it('another vendor cannot pay or read it', async () => {
@@ -300,6 +323,9 @@ d('lead fees and commissions', () => {
       expect(job.pickupAddress).toBeNull()
       noContact(job)
       noContact(await ok('GET', `${RM}?limit=100`, T.buyA))
+      for (const url of ['stats', 'market/incoming', `market/incoming/${id}`, `${id}/tracking`, `${id}/messages`, `${id}/recheck`, `${id}/suggested-quote`]) {
+        noContact((await call('GET', `${RM}/${url}`, T.buyA)).body)
+      }
       expect((await ok('GET', `${RM}?q=Rahul`, T.buyA)).items.map((x) => x.id)).not.toContain(id)
       for (const [url, body] of [['schedule-pickup', {}], ['create-pickup', { partner: 'PORTER' }], ['picked-up', {}], ['receive', {}], ['quotes', { lines: [] }], ['update', { note: 'x' }]]) {
         expect((await call('POST', `${RM}/${id}/${url}`, T.buyA, body)).body.code, url).toBe('LEAD_FEE_REQUIRED')
@@ -307,6 +333,9 @@ d('lead fees and commissions', () => {
       expect((await call('POST', `${RM}/${id}/messages`, T.buyA, { body: 'hi' })).body.code).toBe('LEAD_FEE_REQUIRED')
       expect((await call('POST', `${C}/${id}/messages`, T.cust, { body: '9876543210' })).status).toBe(409)
       expect((await ok('GET', `${C}/${id}/tracking`, T.cust)).serviceCenter.phone).toBeNull()
+      expect((await ok('GET', `${C}/${id}`, T.cust)).awaitingVendor).toBe(true)
+      expect((await ok('GET', `${C}/${id}/offers`, T.cust)).offers.every((o) => !o.vendor.address)).toBe(true)
+      expect((await call('POST', `${C}/${id}/pay/wallet`, T.cust, {})).body.code).toBe('AWAITING_VENDOR')
 
       const due = await ok('GET', F, T.buyA)
       const charge = due.items.find((c) => c.dealId === id)
@@ -337,12 +366,34 @@ d('lead fees and commissions', () => {
     })
   })
 
+  describe('a waiting customer can always get out', () => {
+    const gone = async (id) => {
+      expect((await ok('GET', F, T.buyA)).items.map((c) => c.dealId)).not.toContain(id)
+      expect((await q('SELECT cancelled_at FROM deal_charges WHERE deal_id = $1', [id])).rows[0].cancelled_at).not.toBeNull()
+    }
+    it('cancels a sale while waiting', async () => {
+      await set('SELL', { enabled: true })
+      await q(`UPDATE deal_charges SET commission_status = 'WAIVED' WHERE commission_status = 'DUE'`)
+      const id = await accepted(T.buyA)
+      expect((await ok('GET', `${S}/${id}`, T.cust)).awaitingVendor).toBe(true)
+      await ok('POST', `${S}/${id}/cancel`, T.cust, { reason: 'Cancelled while waiting for the buyer' })
+      await gone(id)
+    })
+    it('cancels a repair while waiting', async () => {
+      await set('REPAIR', { enabled: true })
+      const id = await repairWon(repairBody(), [4000])
+      expect((await ok('GET', `${C}/${id}`, T.cust)).awaitingVendor).toBe(true)
+      await ok('POST', `${C}/${id}/cancel`, T.cust, { reason: 'Cancelled while waiting for the shop' })
+      await gone(id)
+    })
+  })
+
   describe('settings', () => {
     it('validates and needs commission.manage', async () => {
       expect((await call('PUT', `${A}/settings/SELL`, T.admin, { leadSlabs: [{ upTo: null, fee: -1 }] })).status).toBe(422)
       expect((await call('PUT', `${A}/settings/SELL`, T.buyA, { enabled: false })).status).toBe(403)
       const all = await ok('GET', `${A}/settings`, T.admin)
-      expect(all.map((s) => s.section)).toEqual(['SELL', 'REPAIR', 'BULK_REPAIR', 'AUCTION'])
+      expect(all.map((s) => s.section)).toEqual(['SELL', 'REPAIR', 'BULK_REPAIR', 'AUCTION', 'DEMAND'])
     })
     it('auction override applies only when on', async () => {
       const svc = await import('../../src/modules/deal-fees/deal-fees.service.js')

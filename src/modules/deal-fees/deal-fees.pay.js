@@ -10,7 +10,7 @@ import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { razorpay, getRazorpayKeyId, getRazorpayKeySecret } from '../../config/razorpay.js'
 import { WalletRepository } from '../wallet/wallet.repository.js'
-import { DealFeeError, addEvent, overdue, reconcile, tx } from './deal-fees.service.js'
+import { DealFeeError, addEvent, notifyUnlocked, overdue, reconcile, tx } from './deal-fees.service.js'
 
 const walletRepo = new WalletRepository()
 const paise = (n) => Math.round(Number(n) * 100)
@@ -70,7 +70,7 @@ export async function options(vendorId, userId) {
 
 export async function payWallet(vendorId, userId, { chargeIds, kind } = {}) {
   await reconcile({ vendorId })
-  return tx(async (client) => {
+  const paid = await tx(async (client) => {
     const p = await payable(client, vendorId, chargeIds, kind)
     const wallet = await walletRepo.getForUpdate(client, userId)
     if (!wallet || Number(wallet.balance) < p.total) {
@@ -78,8 +78,10 @@ export async function payWallet(vendorId, userId, { chargeIds, kind } = {}) {
     }
     await walletRepo.debit(client, wallet.id, p.total, kind === 'LEAD' ? `Dealkr lead fee ${p.rows.map((r) => r.deal_code).join(', ')}`.slice(0, 200) : `Dealkr commission ${p.rows.map((r) => r.deal_code).join(', ')}`.slice(0, 200), p.ids[0], { subType: 'DEAL_FEE', sourceId: p.ids[0] })
     await settle(client, vendorId, p.ids, kind, userId, 'WALLET')
-    return { status: 'PAID', amount: p.total }
+    return { status: 'PAID', amount: p.total, ids: p.ids }
   })
+  if (kind === 'LEAD') await notifyUnlocked(paid.ids)
+  return { status: paid.status, amount: paid.amount }
 }
 
 export async function createOrder(vendorId, userId, { chargeIds, kind } = {}) {
@@ -120,7 +122,7 @@ async function complete(orderId, paymentId) {
   if (p.order_id !== orderId || Number(p.amount) !== paise(o.amount)) throw new DealFeeError('PAYMENT_VERIFICATION_FAILED', 'This payment does not match the order', 400)
   if (p.status === 'authorized') p = await razorpay.payments.capture(paymentId, paise(o.amount), 'INR')
   if (p.status !== 'captured') throw new DealFeeError('PAYMENT_NOT_COMPLETE', `The payment is ${p.status}`, 409)
-  return tx(async (client) => {
+  const result = await tx(async (client) => {
     const { rows: [row] } = await client.query('SELECT * FROM deal_charge_orders WHERE id = $1 FOR UPDATE', [o.id])
     if (row.status === 'PAID' || row.status === 'NEEDS_REVIEW') return row.status
     const done = await settle(client, row.vendor_id, row.charge_ids, row.kind, row.user_id, 'RAZORPAY', paymentId)
@@ -129,6 +131,8 @@ async function complete(orderId, paymentId) {
     await client.query(`UPDATE deal_charge_orders SET status = $2, razorpay_payment_id = $3, note = $4, paid_at = NOW(), updated_at = NOW() WHERE id = $1`, [o.id, status, paymentId, note])
     return status
   })
+  if (o.kind === 'LEAD') await notifyUnlocked(o.charge_ids)
+  return result
 }
 
 async function ownOrder(vendorId, orderId) {

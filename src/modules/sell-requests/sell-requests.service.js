@@ -15,7 +15,7 @@
  * @module modules/sell-requests/sell-requests.service
  */
 
-import { createCharge, leadViews, reconcileDeal, sectionOn } from '../deal-fees/deal-fees.service.js'
+import { awaitingVendor, createCharge, leadViews, reconcileDeal, sectionOn } from '../deal-fees/deal-fees.service.js'
 import { redactContacts } from '../../utils/contact-redact.js'
 import { randomBytes } from 'node:crypto'
 import { getClient, query } from '../../config/database.js'
@@ -365,7 +365,7 @@ function buildTimeline(status, events) {
  * @param {object} r      sell_requests row (+ total_requests)
  * @param {object} opts   { actor, offers, events, assignedVendorName }
  */
-function serialize(r, { actor = { kind: 'ADMIN' }, offers = [], events = [], assignedVendorName = null, hidden = false, lead = null } = {}) {
+function serialize(r, { actor = { kind: 'ADMIN' }, offers = [], events = [], assignedVendorName = null, hidden = false, lead = null, chatOpen = undefined } = {}) {
   const masked = actor.kind === 'VENDOR' && r.assigned_vendor_id !== actor.vendorId
   const out = {
     id: r.id,
@@ -401,6 +401,7 @@ function serialize(r, { actor = { kind: 'ADMIN' }, offers = [], events = [], ass
     adminNote: actor.kind === 'VENDOR' ? undefined : r.admin_note || undefined,
   }
   if (lead) out.lead = lead
+  if (chatOpen !== undefined) out.chatOpen = chatOpen
   // Lead fee not paid: nothing that identifies or reaches the customer (same field types, so older apps still parse it).
   if (hidden) {
     out.customer = { ...out.customer, name: 'Seller', phone: '', email: '' }
@@ -421,7 +422,8 @@ export async function vendorPrivacy(actor, rows) {
   return (r) => {
     if (r.kind !== 'SELL') return {}
     const lead = leads.get(r.id) || null
-    return { lead, hidden: r.assigned_vendor_id === actor.vendorId ? Boolean(lead?.locked) : on }
+    const mine = r.assigned_vendor_id === actor.vendorId
+    return { lead, hidden: mine ? Boolean(lead?.locked) : on, chatOpen: !on || (mine && !lead?.locked) }
   }
 }
 
@@ -764,6 +766,10 @@ export async function getMine(userId, id, kind) {
     `SELECT MAX(amount) AS best FROM sell_request_offers WHERE request_id = $1 AND status IN ('OPEN','ACCEPTED')`, [id]
   )
   const out = serialize(rows[0], { events })
+  if (rows[0].kind === 'SELL') {
+    out.awaitingVendor = await awaitingVendor(id, rows[0].assigned_vendor_id)
+    out.chatOpen = !(await sectionOn('SELL')) || Boolean(rows[0].assigned_vendor_id && !out.awaitingVendor)
+  }
   out.media = await listMedia(id)
   out.qc = await getQc(id, { forCustomer: true })
   out.bestOffer = num(best[0].best)

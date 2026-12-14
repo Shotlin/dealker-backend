@@ -16,7 +16,7 @@
  *
  * @module modules/sell-requests/sell-journey.service
  */
-import { createCharge, lockedCharge, reconcileDeal } from '../deal-fees/deal-fees.service.js'
+import { createCharge, lockedCharge, reconcileDeal, sectionOn } from '../deal-fees/deal-fees.service.js'
 import { redactContacts } from '../../utils/contact-redact.js'
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
@@ -181,6 +181,8 @@ export async function listOffersForCustomer(userId, id) {
     `SELECT vendor_id, COUNT(*)::int AS n FROM sell_request_messages WHERE request_id = $1 AND sender_role = 'VENDOR' AND customer_read_at IS NULL GROUP BY vendor_id`, [id])
   const unread = new Map(un.map((x) => [x.vendor_id, x.n]))
   const open = offerOpen(r)
+  const fees = await sectionOn('SELL')
+  const waiting = Boolean(r.assigned_vendor_id && await lockedCharge(id, r.assigned_vendor_id))
   const best = rows.length ? Math.max(...rows.map((o) => Number(o.amount))) : null
   return {
     requestId: id, code: r.code, status: r.status, stage: r.stage,
@@ -188,10 +190,12 @@ export async function listOffersForCustomer(userId, id) {
     askingPrice: num(r.expected_price),
     offersCloseAt: iso(r.offers_close_at), open: open && !r.assigned_vendor_id, refreshesLeft: null, // null = unlimited (the max_offer_refreshes setting is no longer enforced)
     best,
+    chatOpen: !fees,
     offers: rows.map((o) => ({
       id: o.id, vendorId: o.vendor_id, vendorName: o.shop_name || o.vendor_name, city: o.city || null, rating: Number(o.rating || 0),
-      distanceKm: num(o.distance_km), amount: num(o.amount), note: o.note || undefined, status: o.status,
-      best: Number(o.amount) === best && rows.length > 1, address: o.status === 'ACCEPTED' ? o.address : undefined,
+      distanceKm: num(o.distance_km), amount: num(o.amount), note: (fees ? redactContacts(o.note) : o.note) || undefined, status: o.status,
+      best: Number(o.amount) === best && rows.length > 1, address: o.status === 'ACCEPTED' && !waiting ? o.address : undefined,
+      chatOpen: !fees || (o.vendor_id === r.assigned_vendor_id && !waiting),
       updatedAt: iso(o.updated_at), unread: unread.get(o.vendor_id) || 0,
     })),
   }
@@ -913,7 +917,10 @@ export async function getJourney(userId, id) {
   const { rows } = await query('SELECT * FROM sell_requests WHERE id = $1 AND user_id = $2 AND kind = $3', [id, userId, 'SELL'])
   if (!rows[0]) throw new SellError('NOT_FOUND', 'Sell request not found', 404)
   const view = await build(rows[0], { forCustomer: true })
-  if (rows[0].assigned_vendor_id && await lockedCharge(id, rows[0].assigned_vendor_id)) {
+  const waiting = Boolean(rows[0].assigned_vendor_id && await lockedCharge(id, rows[0].assigned_vendor_id))
+  view.awaitingVendor = waiting
+  view.chatOpen = !(await sectionOn('SELL')) || Boolean(rows[0].assigned_vendor_id && !waiting)
+  if (waiting) {
     view.awaitingBuyer = true
     if (view.buyer) view.buyer = { ...view.buyer, phone: undefined, address: undefined }
   }

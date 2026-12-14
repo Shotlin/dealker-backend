@@ -1,6 +1,9 @@
 import { ensureUnits, reserveUnits, attachOrder, releaseForOrder, setOrderUnits, orderUnits, releaseNos, deviceReports, maskImei } from '../listing-units/units.service.js'
 import { resolveRule } from '../commission/commission.engine.js'
 import { recordProductDue } from '../commission/product-dues.js'
+import { createCharge, reconcileDeal } from '../deal-fees/deal-fees.service.js'
+import { redactContacts } from '../../utils/contact-redact.js'
+import { HIDDEN_BUYER, cleanOrderText, cleanRequirement, demandFeesOn, lockedOrders, maskRequirements, orderLeadFee, orderLock } from './demand-lock.js'
 import { assertPackingProof } from '../packing-proofs/packing-proofs.service.js'
 import { quoteDevicePrices, sumDevicePrices, validateQuoteDevices } from './quote-devices.js'
 import crypto from 'node:crypto'
@@ -431,11 +434,12 @@ export const b2b = {
       const tags = demandTags(req)
       const range = priceRange(req)
       const data = { requirementId: req.id, kind: 'B2B_REQUIREMENT' }
+      const named = redactContacts(req.product_name) // no phone numbers in alerts to sellers
       const generic = vendors.filter((v) => !matches.has(v))
       await notifyVendors(client, generic, tags.includes('URGENT') ? 'Urgent buying requirement' : 'New buying requirement',
-        `${req.quantity_needed} × ${req.product_name}${range ? ` · ${range}` : ''} — send your offer`, data, { push: tags.includes('URGENT') })
+        `${req.quantity_needed} × ${named}${range ? ` · ${range}` : ''} — send your offer`, data, { push: tags.includes('URGENT') })
       for (const [vendorId, m] of matches) {
-        await notifyVendors(client, [vendorId], `Match found: you have ${m.stock} × ${req.product_name}`,
+        await notifyVendors(client, [vendorId], `Match found: you have ${m.stock} × ${named}`,
           `A buyer needs ${req.quantity_needed}${range ? ` at ${range}` : ''}. Send your offer now.`, { ...data, match: true, matchStock: m.stock })
       }
       await commit(client)
@@ -808,7 +812,7 @@ export const b2b = {
     if (scope === 'matched') {
       const inv = await inventoryFor(vendorId)
       const { rows } = await query(`${base} ORDER BY r.created_at DESC LIMIT 300`, params)
-      const hits = rows.map((r) => mapRow(r, inv)).filter((r) => r.my_match?.level === 'EXACT' && !r.my_quote)
+      const hits = await maskRequirements(vendorId, rows.map((r) => mapRow(r, inv)).filter((r) => r.my_match?.level === 'EXACT' && !r.my_quote))
       return { data: hits.slice((pg - 1) * lim, pg * lim), pagination: { page: pg, limit: lim, total: hits.length } }
     }
     // Independent reads: run them together instead of paying three sequential round-trips.
@@ -817,7 +821,7 @@ export const b2b = {
       query(`${base} ORDER BY ${scope === 'quoted' ? 'q.updated_at' : 'r.created_at'} DESC LIMIT ${lim} OFFSET ${(pg - 1) * lim}`, params),
       scope === 'mine' ? null : inventoryFor(vendorId),
     ])
-    return { data: rows.map((r) => mapRow(r, inv)), pagination: { page: pg, limit: lim, total: cnt.rows[0].n } }
+    return { data: await maskRequirements(vendorId, rows.map((r) => mapRow(r, inv))), pagination: { page: pg, limit: lim, total: cnt.rows[0].n } }
   },
 
   /** Counts that drive the hub tabs, the home banner and "needs your action". */
@@ -866,8 +870,9 @@ export const b2b = {
 
   /** Screen "Match Found": which of my listings fit this requirement, what I can supply and what I'd earn. */
   async matchFor(requirementId, vendorId) {
-    const r = (await query(`${REQ_CARD()} WHERE r.id = $1`, [requirementId])).rows[0]
-    if (!r) throw err(404, 'Requirement not found', 'NOT_FOUND')
+    const found = (await query(`${REQ_CARD()} WHERE r.id = $1`, [requirementId])).rows[0]
+    if (!found) throw err(404, 'Requirement not found', 'NOT_FOUND')
+    const [r] = await maskRequirements(vendorId, [found])
     const inv = await inventoryFor(vendorId)
     const demand = (await query(
       `SELECT sp.id, p.name, p.brand, p.condition, p.battery_health, p.specifications->>'storage' AS storage, p.thumbnail_url, sp.stock_quantity AS stock,
@@ -989,13 +994,22 @@ export const b2b = {
     if (!full) { delete out.best_price; delete out.quantity_offered_total; delete out.quote_count }
     const toNum = (o) => ({ ...o, unit_price: Number(o.unit_price), subtotal: o.subtotal != null ? Number(o.subtotal) : undefined, commission_amount: o.commission_amount != null ? Number(o.commission_amount) : undefined,
       seller_payable: o.seller_payable != null ? Number(o.seller_payable) : undefined, commission_percent: o.commission_percent != null ? Number(o.commission_percent) : undefined, released_amount: o.released_amount != null ? Number(o.released_amount) : null })
+    const fees = !isAdmin && await demandFeesOn()
+    const locked = fees ? await lockedOrders(orows) : new Set()
+    const card = fees && !isBuyer ? (await maskRequirements(viewer.vendorId, [out]))[0] : out
     const mine = viewer.vendorId && !isBuyer && !isAdmin ? qrows.find((q) => q.seller_vendor_id === viewer.vendorId) : null
     const quotes = []
     for (const q of qrows) {
-      quotes.push({ ...quoteWithTotal(toNum(q)), offer_state: offerState(q), ...(full ? { devices: await offeredDevices(q) } : {}) })
+      quotes.push({ ...quoteWithTotal(toNum(q)), ...(fees ? { note: redactContacts(q.note) } : {}), offer_state: offerState(q), ...(full ? { devices: await offeredDevices(q) } : {}) })
     }
     return {
-      requirement: out, quotes, orders: orows.map(toNum), events,
+      requirement: card, quotes, events: fees ? events.map((e) => ({ ...e, note: redactContacts(e.note) })) : events,
+      orders: orows.map((o) => {
+        if (!fees) return toNum(o)
+        const view = { ...cleanOrderText(toNum(o)), locked: locked.has(o.id) }
+        if (view.locked) Object.assign(view, { seller_upi: null, direct_pay_reference: null }, isBuyer ? {} : { buyer_name: HIDDEN_BUYER })
+        return view
+      }),
       payment: payment ? { ...payment, amount: Number(payment.amount) } : null,
       viewer: { isBuyer: Boolean(isBuyer), isAdmin, myQuoteId: mine?.id ?? null },
     }
@@ -1122,8 +1136,11 @@ export const b2b = {
         }
         const awarded = q.quantity_awarded + qty
         await client.query(`UPDATE b2b_quotes SET quantity_awarded=$2, status=$3, updated_at=NOW() WHERE id=$1`, [q.id, awarded, awarded >= q.quantity_offered ? 'SELECTED' : 'PARTIALLY_SELECTED'])
+        // Demand deal: the chosen seller owes the lead fee before it sees the buyer (nothing while the switch is off).
+        const charge = direct ? await createCharge(client, { section: 'DEMAND', dealId: o.id, vendorId: q.seller_vendor_id, code: o.order_number, title: `${qty} × ${r.product_name}`, amount: subtotal }) : null
+        const fee = charge?.lead_status === 'DUE' ? Number(charge.lead_fee) : 0
         await event(client, requirementId, o.id, 'AWARDED', actor, `${qty} × from ${q.seller_name} for ${inr(subtotal)}`)
-        await notifyVendors(client, [q.seller_vendor_id], 'Offer accepted', direct ? `${qty} × ${r.product_name} — pack it and create the pickup. The buyer pays you directly after checking every device.` : `${qty} × ${r.product_name} — waiting for the buyer's payment`, { requirementId, orderId: o.id, kind: 'B2B_AWARDED' })
+        await notifyVendors(client, [q.seller_vendor_id], 'Offer accepted', fee ? `${qty} × ${r.product_name} — pay the ${inr(fee)} lead fee under Dealkr Fees to see the buyer and continue.` : direct ? `${qty} × ${r.product_name} — pack it and create the pickup. The buyer pays you directly after checking every device.` : `${qty} × ${r.product_name} — waiting for the buyer's payment`, { requirementId, orderId: o.id, kind: 'B2B_AWARDED' })
         created.push(o)
       }
       const newAwarded = r.quantity_awarded + total
@@ -1222,6 +1239,7 @@ export const b2b = {
   /** Seller (or admin) cannot fulfil a paid order: buyer is refunded and the units go back on the requirement. */
   async cancelPaidOrder(orderId, vendorId, reason, actor) {
     if (!reason?.trim()) throw err(400, 'Please tell the buyer why', 'VALIDATION_ERROR')
+    if (await demandFeesOn()) reason = redactContacts(reason)
     const client = await getClient()
     try {
       await client.query('BEGIN')
@@ -1249,6 +1267,7 @@ export const b2b = {
       }
       await finishRequirementIfDone(client, r.id)
       await commit(client)
+      await reconcileDeal(orderId)
       return { refunded }
     } catch (x) { await client.query('ROLLBACK').catch(() => {}); throw x } finally { client.release() }
   },
@@ -1342,6 +1361,7 @@ export const b2b = {
       if (!needsSeller) await agree(client, o, actor)
       else await notifyVendors(client, [o.seller_vendor_id], 'Buyer checked your devices', `${o.order_number}: some devices have a lower price. Open the order to accept or decline each one.`, { orderId, kind: 'B2B_QC_DECISION' })
       await commit(client)
+      await reconcileDeal(orderId)
     } catch (x) { await client.query('ROLLBACK').catch(() => {}); throw x } finally { client.release() }
   },
 
@@ -1367,6 +1387,7 @@ export const b2b = {
       await event(client, o.requirement_id, o.id, 'QC_DECIDED', actor, `Seller answered ${decisions.length} lowered price${decisions.length === 1 ? '' : 's'}`)
       if (!left) await agree(client, o, actor)
       await commit(client)
+      await reconcileDeal(orderId)
     } catch (x) { await client.query('ROLLBACK').catch(() => {}); throw x } finally { client.release() }
   },
 
@@ -1402,6 +1423,7 @@ export const b2b = {
       await notifyVendors(client, [o.seller_vendor_id], 'Payment received', `${inr(Number(o.final_amount))} for ${o.order_number} was paid to you ${m === 'UPI' ? 'by UPI' : 'in cash'}. Please check your account.`, { orderId, kind: 'B2B_RELEASED' })
       await finishRequirementIfDone(client, o.requirement_id)
       await commit(client)
+      await reconcileDeal(orderId)
     } catch (x) { await client.query('ROLLBACK').catch(() => {}); throw x } finally { client.release() }
   },
 
@@ -1454,7 +1476,9 @@ export const b2b = {
                   AND (' ' || btrim(regexp_replace(lower(p.name), '[^a-z0-9]+', ' ', 'g')) || ' ') LIKE '% ' || r.model_key || ' %' LIMIT 1) AS thumbnail_url
          ${base} ORDER BY (o.status='DISPUTED') DESC, o.created_at DESC LIMIT ${lim} OFFSET ${off}`, params)
     const n = (x) => (x == null ? x : Number(x))
-    return { data: rows.map((o) => ({ ...stripInvoicePath(o), unit_price: n(o.unit_price), subtotal: n(o.subtotal), commission_percent: n(o.commission_percent), commission_amount: n(o.commission_amount), seller_payable: n(o.seller_payable), released_amount: n(o.released_amount) })), pagination: { page: Number(page), limit: lim, total: cnt.rows[0].n } }
+    const locked = vendorId && await demandFeesOn() ? await lockedOrders(rows) : new Set()
+    const hide = (o) => (locked.has(o.id) ? { ...cleanOrderText(o), product_name: redactContacts(o.product_name), locked: true, seller_upi: null, direct_pay_reference: null, ...(role === 'selling' ? { buyer_name: HIDDEN_BUYER } : {}) } : o)
+    return { data: rows.map(hide).map((o) => ({ ...stripInvoicePath(o), unit_price: n(o.unit_price), subtotal: n(o.subtotal), commission_percent: n(o.commission_percent), commission_amount: n(o.commission_amount), seller_payable: n(o.seller_payable), released_amount: n(o.released_amount) })), pagination: { page: Number(page), limit: lim, total: cnt.rows[0].n } }
   },
 
   /** Order tracking: the order, its requirement, who the other party is (revealed once paid), payment and event trail. */
@@ -1469,7 +1493,9 @@ export const b2b = {
       `SELECT v.id, v.name, v.phone, s.city, s.pincode, s.address_line1 AS address FROM vendors v
          LEFT JOIN LATERAL (SELECT city, pincode, address_line1 FROM shops WHERE vendor_id = v.id ORDER BY created_at LIMIT 1) s ON true WHERE v.id=$1`, [o.seller_vendor_id])).rows[0]
     const buyer = o.buyer_vendor_id ? (await query(`SELECT id, name, phone FROM vendors WHERE id=$1`, [o.buyer_vendor_id])).rows[0] : null
-    const paid = !['PENDING_PAYMENT', 'CANCELLED'].includes(o.status)
+    const fees = !viewer.isAdmin && await demandFeesOn()
+    const locked = fees ? Boolean(await orderLock(o)) : false
+    const paid = !locked && !['PENDING_PAYMENT', 'CANCELLED'].includes(o.status)
     const events = (await query(
       `SELECT type, actor_label, note, created_at FROM b2b_events
         WHERE requirement_id=$1 AND (order_id=$2 OR (order_id IS NULL AND type IN ('POSTED','PAID'))) ORDER BY created_at`, [o.requirement_id, orderId])).rows
@@ -1483,12 +1509,14 @@ export const b2b = {
     }))
     return {
       devices,
-      order: { ...stripInvoicePath(o), unit_price: n(o.unit_price), subtotal: n(o.subtotal), commission_percent: n(o.commission_percent), commission_amount: n(o.commission_amount), seller_payable: n(o.seller_payable), released_amount: n(o.released_amount) },
-      requirement: num(r),
+      order: { ...stripInvoicePath(locked ? { ...cleanOrderText(o), seller_upi: null, direct_pay_reference: null } : o), unit_price: n(o.unit_price), subtotal: n(o.subtotal), commission_percent: n(o.commission_percent), commission_amount: n(o.commission_amount), seller_payable: n(o.seller_payable), released_amount: n(o.released_amount) },
+      requirement: locked ? { ...cleanRequirement(num(r)), ...(isSeller ? { buyer_name: HIDDEN_BUYER } : {}) } : num(r),
       seller: { name: seller?.name, ...(paid && !isSeller ? { phone: seller?.phone, city: seller?.city, pincode: seller?.pincode, address: seller?.address } : { city: seller?.city }) },
-      buyer: buyer ? { name: buyer.name, ...(paid && !isBuyer ? { phone: buyer.phone } : {}) } : { name: 'Dealkr' },
+      buyer: buyer ? { name: locked && isSeller ? HIDDEN_BUYER : buyer.name, ...(paid && !isBuyer ? { phone: buyer.phone } : {}) } : { name: 'Dealkr' },
+      locked,
+      leadFee: isSeller ? await orderLeadFee(o) : null,
       payment: payment ? { ...payment, amount: Number(payment.amount) } : null,
-      events,
+      events: fees ? events.map((e) => ({ ...e, note: redactContacts(e.note) })) : events,
       viewer: { isBuyer: Boolean(isBuyer), isSeller: Boolean(isSeller), isAdmin: Boolean(viewer.isAdmin) },
     }
   },

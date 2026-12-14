@@ -7,7 +7,7 @@
  *
  * Permissions: repairs.view · repairs.manage · repairs.finance (payments/refunds) · repairs.settings.
  */
-import { lockedCharge, lockMessage } from '../deal-fees/deal-fees.service.js'
+import { customerWaitGate, lockedCharge, lockMessage } from '../deal-fees/deal-fees.service.js'
 import fs from 'node:fs'
 import { isPlatformUser, requireVendorScope } from '../../middlewares/vendor-scope.js'
 import { evidencePath, verifyEvidence } from '../sell-requests/evidence-storage.js'
@@ -45,7 +45,7 @@ async function handleUpload(request, reply, actor) {
 // ── customer ────────────────────────────────────────────────────────────
 
 export async function repairsCustomerRoutes(fastify) {
-  const auth = [fastify.authenticate]
+  const auth = [fastify.authenticate, customerWaitGate('repair_requests')]
   const me = (request) => ({ kind: 'CUSTOMER', userId: request.user.id })
 
   /** What the app needs to render the booking form. */

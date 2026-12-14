@@ -1,6 +1,7 @@
 import { vendorShops, vendorShopFollow } from './vendor-shops.service.js'
 import { markPacked } from '../listing-units/units.service.js'
 import { b2b } from './b2b.service.js'
+import { demandLeadGate } from './demand-lock.js'
 import { loadWholesaleCart, saveWholesaleCart } from './wholesale-cart.service.js'
 import { requireVendorScope } from '../../middlewares/vendor-scope.js'
 import { readInvoiceUpload, attachOrderInvoice, sendOrderInvoice } from '../invoices/order-invoice.js'
@@ -46,7 +47,7 @@ const quoteBody = {
 
 /** Vendor app — /api/v1/vendor/b2b (same mobile app as customers; vendor mode) */
 export async function vendorB2bRoutes(fastify) {
-  const pre = [fastify.authenticate, requireVendorScope({ requireVendor: true })]
+  const pre = [fastify.authenticate, requireVendorScope({ requireVendor: true }), demandLeadGate]
   const actor = (req) => ({ userId: req.userId || req.user.id, vendorId: req.vendorId, label: 'Vendor' })
 
   fastify.get('/requirements', { preHandler: pre }, wrap(async (req) => ({ success: true, ...(await b2b.listForVendor(req.vendorId, req.query || {})) })))

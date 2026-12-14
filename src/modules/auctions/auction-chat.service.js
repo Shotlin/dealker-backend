@@ -2,7 +2,7 @@
  * Auction chat — the selling vendor and the winning buyer talk about the lot (pickup, delivery, payment).
  *
  * Only those two parties can read or write; admin-owned auctions have no seller to talk to. The thread opens when
- * the auction has a winner (awaiting payment or sold) and is keyed by the winner, so a re-offer to the next bidder
+ * the winner has paid (sold) and is keyed by the winner, so a re-offer to the next bidder
  * starts a clean conversation instead of leaking the previous one.
  *
  * @module modules/auctions/auction-chat.service
@@ -12,7 +12,7 @@ import { pingVendors } from '../../utils/vendor-live.js'
 import { AuctionError, notifyUser } from './auction.shared.js'
 import { attachmentPreview, cleanAttachments, viewAttachments } from '../../utils/chat-attachments.js'
 
-const OPEN = ['AWAITING_PAYMENT', 'SOLD']
+const OPEN = ['SOLD'] // only once the winner has paid
 
 /** Who is this actor on this auction? Throws unless they are the seller or the current winner. */
 async function party(actor, auctionId) {
@@ -23,7 +23,7 @@ async function party(actor, auctionId) {
   if (actor.kind === 'VENDOR' && actor.vendorId && a.vendor_id === actor.vendorId) role = 'SELLER'
   else if (actor.kind === 'BUYER' && a.winner_id && a.winner_id === actor.userId) role = 'BUYER'
   if (!role) throw new AuctionError('NOT_FOUND', 'Auction not found', 404)
-  if (!a.winner_id || !OPEN.includes(a.status)) throw new AuctionError('CHAT_CLOSED', 'Chat opens once the auction has a winner', 409)
+  if (!a.winner_id || !OPEN.includes(a.status)) throw new AuctionError('CHAT_CLOSED', 'Chat opens after the winner has paid', 409)
   return { a, role }
 }
 

@@ -12,7 +12,7 @@
  * @module modules/sell-requests/sell-requests.routes
  */
 
-import { lockedCharge, lockMessage } from '../deal-fees/deal-fees.service.js'
+import { customerWaitGate, lockedCharge, lockMessage } from '../deal-fees/deal-fees.service.js'
 import { requireVendorScope, isPlatformUser } from '../../middlewares/vendor-scope.js'
 import fs from 'node:fs'
 import * as svc from './sell-requests.service.js'
@@ -67,7 +67,7 @@ async function handleUpload(request, reply, actor) {
 
 function customerRoutes(scopeKind) {
   return async function (fastify) {
-    const auth = [fastify.authenticate]
+    const auth = [fastify.authenticate, ...(scopeKind === 'SELL' ? [customerWaitGate('sell_requests')] : [])]
     const customer = (request) => ({ kind: 'CUSTOMER', scopeKind, userId: request.user.id })
 
     // Public (guests see it on the product page): is trade-in on, and the best value a customer could get.

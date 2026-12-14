@@ -1,6 +1,7 @@
 /**
  * Dealkr lead fees and commissions on the deals a vendor wins (sell, repair, bulk repair).
  *
+ *  - Demand deals: the seller whose offer the buying vendor accepts is the one charged (deal = the order).
  *  - When a customer accepts a vendor, `createCharge` records the lead fee and copies the commission rules
  *    onto the deal (rate snapshot). No row is written while the section is off, so old deals are never locked.
  *  - A vendor is "locked" out of a deal while the section is on and its lead fee is unpaid: no customer
@@ -14,8 +15,8 @@ import { logger } from '../../config/logger.js'
 import { pingVendors } from '../../utils/vendor-live.js'
 import { cleanSlabs, commissionFor, commissionTotal, leadFee, scaleTo } from './deal-fees.engine.js'
 
-export const SECTIONS = ['SELL', 'REPAIR', 'BULK_REPAIR', 'AUCTION']
-export const SECTION_LABEL = { SELL: 'Sell requests', REPAIR: 'Repair requests', BULK_REPAIR: 'Bulk repair', AUCTION: 'Auctions', PRODUCT: 'Product orders' }
+export const SECTIONS = ['SELL', 'REPAIR', 'BULK_REPAIR', 'AUCTION', 'DEMAND']
+export const SECTION_LABEL = { SELL: 'Sell requests', REPAIR: 'Repair requests', BULK_REPAIR: 'Bulk repair', AUCTION: 'Auctions', DEMAND: 'Demand (vendor to vendor)', PRODUCT: 'Product orders' }
 
 export class DealFeeError extends Error {
   constructor(code, message, statusCode = 400, details = {}) {
@@ -145,6 +146,47 @@ export async function assertUnlocked(dealId, vendorId) {
   if (c) throw new DealFeeError('LEAD_FEE_REQUIRED', lockMessage(c.lead_fee), 409, { chargeId: c.id, fee: num(c.lead_fee) })
 }
 
+/** The customer's side of the same lock: its chosen vendor has not paid yet, so there is nothing to do but wait. */
+export const awaitingVendor = async (dealId, vendorId) => Boolean(vendorId && await lockedCharge(dealId, vendorId))
+
+export const AWAITING_MESSAGE = 'We are connecting you. This can take a few hours — we will tell you when you can continue.'
+
+/** Route guard for a customer's own request: no next step while waiting for the vendor. Reading and cancelling stay open. */
+export const customerWaitGate = (table) => async (request, reply) => {
+  const id = request.params?.id
+  if (request.method === 'GET' || !id || !/\/:id\//.test(request.routeOptions.url) || /\/(cancel|messages)$/.test(request.routeOptions.url)) return // chats have their own lock
+  if (!['sell_requests', 'repair_requests'].includes(table) || !/^[0-9a-f-]{36}$/i.test(id)) return
+  const { rows } = await query(`SELECT assigned_vendor_id FROM ${table} WHERE id = $1 AND user_id = $2`, [id, request.user.id])
+  if (await awaitingVendor(id, rows[0]?.assigned_vendor_id)) return reply.code(409).send({ success: false, code: 'AWAITING_VENDOR', message: AWAITING_MESSAGE })
+}
+
+/** Tell the waiting customer that the lead fee is in and they can continue. Never fails the payment. */
+export async function notifyUnlocked(chargeIds) {
+  try {
+    const { rows } = await query(
+      `SELECT c.section, c.deal_id, COALESCE(sr.user_id, rr.user_id) AS user_id, c.deal_code
+         FROM deal_charges c
+         LEFT JOIN sell_requests sr ON c.section = 'SELL' AND sr.id = c.deal_id
+         LEFT JOIN repair_requests rr ON c.section IN ('REPAIR', 'BULK_REPAIR') AND rr.id = c.deal_id
+        WHERE c.id = ANY($1::uuid[]) AND c.lead_status <> 'DUE' AND c.cancelled_at IS NULL`, [chargeIds])
+    if (!rows.some((r) => r.user_id)) return
+    const { NotificationsService } = await import('../notifications/notifications.service.js')
+    const { NotificationsRepository } = await import('../notifications/notifications.repository.js')
+    const notifier = new NotificationsService(new NotificationsRepository(), null)
+    for (const r of rows.filter((x) => x.user_id)) {
+      const sell = r.section === 'SELL'
+      await notifier.sendNotification(r.user_id, {
+        title: sell ? 'Your buyer is ready' : 'Your repair shop is ready',
+        body: `${r.deal_code}: you can continue now.`,
+        type: sell ? 'SELL_REQUEST' : 'REPAIR', app: 'customer',
+        data: { event: sell ? 'sell:vendor_connected' : 'repair:vendor_connected', requestId: r.deal_id, code: r.deal_code, deepLink: sell ? `/sell/${r.deal_id}` : `/repair/${r.deal_id}` },
+      })
+    }
+  } catch (err) {
+    logger.warn({ err: err.message }, 'could not tell the customer the vendor is ready')
+  }
+}
+
 /** What the vendor app is told about a deal's fee (null when the deal carries none). */
 export async function leadViews(dealIds, vendorId) {
   const out = new Map()
@@ -175,23 +217,26 @@ export async function reconcile({ vendorId = null, dealId = null } = {}) {
     `SELECT c.*,
             sr.status AS sell_status, sr.assigned_vendor_id AS sell_vendor, COALESCE(sr.payout_amount, sr.final_price) AS sell_amount,
             rr.status AS repair_status, rr.assigned_vendor_id AS repair_vendor, rr.approved_total,
-            (SELECT array_agg(i.id::text ORDER BY i.line_no) FROM repair_items i WHERE i.request_id = rr.id AND i.item_status = 'REPAIRED') AS repaired
+            (SELECT array_agg(i.id::text ORDER BY i.line_no) FROM repair_items i WHERE i.request_id = rr.id AND i.item_status = 'REPAIRED') AS repaired,
+            bo.status AS demand_status, bo.seller_vendor_id AS demand_vendor, COALESCE(bo.final_amount, bo.subtotal) AS demand_amount
        FROM deal_charges c
        LEFT JOIN sell_requests sr ON c.section = 'SELL' AND sr.id = c.deal_id
-       LEFT JOIN repair_requests rr ON c.section <> 'SELL' AND rr.id = c.deal_id
-      WHERE c.commission_status = 'PENDING' AND c.cancelled_at IS NULL
+       LEFT JOIN repair_requests rr ON c.section IN ('REPAIR', 'BULK_REPAIR') AND rr.id = c.deal_id
+       LEFT JOIN b2b_orders bo ON c.section = 'DEMAND' AND bo.id = c.deal_id
+      WHERE c.commission_status = 'PENDING' AND c.cancelled_at IS NULL AND c.section IN ('SELL', 'REPAIR', 'BULK_REPAIR', 'DEMAND')
         AND ($1::uuid IS NULL OR c.vendor_id = $1) AND ($2::uuid IS NULL OR c.deal_id = $2)
       ORDER BY c.created_at LIMIT 500`, [vendorId, dealId])
   for (const c of rows) {
     const sell = c.section === 'SELL'
-    const status = sell ? c.sell_status : c.repair_status
-    const assigned = sell ? c.sell_vendor : c.repair_vendor
-    if (!status || ['CANCELLED', 'REJECTED'].includes(status) || assigned !== c.vendor_id) { await closeCharge(c.id); continue }
+    const demand = c.section === 'DEMAND'
+    const status = sell ? c.sell_status : demand ? c.demand_status : c.repair_status
+    const assigned = sell ? c.sell_vendor : demand ? c.demand_vendor : c.repair_vendor
+    if (!status || ['CANCELLED', 'REJECTED', 'REFUNDED'].includes(status) || assigned !== c.vendor_id) { await closeCharge(c.id); continue }
     if (status !== 'COMPLETED') continue
     const slabs = c.rules.commissionSlabs
-    let base = Number(sell ? c.sell_amount : c.approved_total) || 0
+    let base = Number(sell ? c.sell_amount : demand ? c.demand_amount : c.approved_total) || 0
     let amount = 0
-    if (sell) amount = commissionFor(slabs, base)
+    if (sell || demand) amount = commissionFor(slabs, base)
     else if (!c.repaired?.length) base = 0 // returned unrepaired: no commission
     else if (c.section === 'BULK_REPAIR') amount = commissionTotal(slabs, scaleTo(base, c.repaired.map((id) => Number(c.device_amounts?.[id]) || 0)))
     else amount = commissionFor(slabs, base)
@@ -202,7 +247,7 @@ export async function reconcile({ vendorId = null, dealId = null } = {}) {
       [c.id, base, amount, amount > 0 ? 'DUE' : 'NONE', String(c.rules.graceDays ?? 7)])
     if (!upd.rows[0]) continue
     // Keep the repair's own settlement figures in step with what Dealkr actually charges.
-    if (!sell && c.repaired?.length) {
+    if (!sell && !demand && c.repaired?.length) {
       await query(
         `UPDATE repair_requests SET commission_amount = $2, commission_pct = ROUND($2 / NULLIF(approved_total, 0) * 100, 2),
                 vendor_payable = GREATEST(approved_total - $2, 0) WHERE id = $1`, [c.deal_id, amount])
@@ -322,6 +367,7 @@ export async function adminAction(actorId, chargeId, { action, part, note } = {}
       await addEvent(client, chargeId, `COMMISSION_${to}`, c.commission_amount, actorId, reason)
     }
   })
+  if (part === 'LEAD' && action !== 'REFUND') await notifyUnlocked([chargeId])
   const { rows } = await query(`SELECT c.*, s.enabled AS section_on, v.name AS vendor_name FROM deal_charges c JOIN deal_fee_settings s ON s.section = c.section JOIN vendors v ON v.id = c.vendor_id WHERE c.id = $1`, [chargeId])
   return chargeView(rows[0])
 }
