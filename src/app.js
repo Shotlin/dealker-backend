@@ -647,6 +647,8 @@ export const buildApp = async () => {
   // Customer returns on a vendor's own order lines (view, answer, chat with Dealkr Support)
   const { default: vendorReturnsRoutes } = await import("./modules/vendor-returns/vendor-returns.routes.js");
   await app.register(vendorReturnsRoutes, { prefix: "/api/v1/manage/returns" });
+  const { default: vendorChatsRoutes } = await import("./modules/vendor-chats/vendor-chats.routes.js");
+  await app.register(vendorChatsRoutes, { prefix: "/api/v1/manage/chats" });
 
   // B2B abandoned carts + follow-ups
   const { adminAbandonedB2bRoutes } = await import("./modules/abandoned-b2b/abandoned-b2b.routes.js");

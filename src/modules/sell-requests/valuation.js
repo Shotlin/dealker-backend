@@ -4,7 +4,7 @@
  *
  * @module modules/sell-requests/valuation
  */
-import { ChecklistError, derive, normalizeSelfCheck } from './qc-checklist.js'
+import { CHECKS, ChecklistError, derive, normalizeSelfCheck } from './qc-checklist.js'
 
 export const SCRATCHES = Object.freeze(['NONE', 'MINOR', 'MAJOR'])
 
@@ -88,6 +88,20 @@ export function parseQa(raw) {
     faceIdIssue: raw.faceIdIssue == null ? false : bool(raw.faceIdIssue, 'faceIdIssue'),
     cameraIssue: raw.cameraIssue == null ? false : bool(raw.cameraIssue, 'cameraIssue'),
   }
+}
+
+/**
+ * Questions the sell form asks elsewhere (or at handover), so they are not part of the seller's full phone check.
+ * Keep in step with the customer app's `QcSection._skip`.
+ */
+const SELF_CHECK_ASKED_ELSEWHERE = new Set(['icloud_lock', 'google_lock', 'screen_glass', 'body_condition', 'fingerprint', 'face_unlock', 'rear_camera', 'front_camera', 'box', 'charger', 'bill'])
+
+/** The seller's full phone check is required: every question the app shows must be answered. Turn off with SELL_FULL_CHECK_REQUIRED=false. */
+export function assertFullCheck(qa) {
+  if (process.env.SELL_FULL_CHECK_REQUIRED === 'false') return
+  const answered = qa?.selfCheck ?? {}
+  const left = Object.values(CHECKS).filter((c) => c.self && !SELF_CHECK_ASKED_ELSEWHERE.has(c.key) && !(c.key in answered))
+  if (left.length) throw new ValidationError(`Finish the full phone check first (${left.length} ${left.length === 1 ? 'question' : 'questions'} left, starting with ${left[0].label})`)
 }
 
 /** Base value of a variant: each step below the top variant loses `stepPct`. */

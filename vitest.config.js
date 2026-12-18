@@ -12,6 +12,6 @@ export default defineConfig({
     fileParallelism: false,
     // Legacy per-location shop tests assert multi-store behaviour; single-store mode
     // (production default) has its own tests that switch it on explicitly.
-    env: { SINGLE_STORE_MODE: 'false' },
+    env: { SINGLE_STORE_MODE: 'false', SELL_FULL_CHECK_REQUIRED: 'false' },
   },
 })

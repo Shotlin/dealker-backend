@@ -115,7 +115,7 @@ function customerRoutes(scopeKind) {
       fastify.post('/verify-imei', { preHandler: auth }, wrap(async (request) => ok(await journey.verifyImei(request.user.id, request.body || {}))))
       /** Price band + how many verified buyers could bid. Same engine as /quote; the final price always comes from a buyer's offer. */
       fastify.post('/estimate', { preHandler: auth }, wrap(async (request) => {
-        const q = await svc.quote(request.body || {})
+        const q = await svc.quote(request.body || {}, null, { requireFullCheck: true })
         const loc = request.body?.location || {}
         const range = journey.estimateRange(q.value, q.settings.estimate_spread_pct)
         return ok({ quote: q.value, condition: q.condition, base: q.base, deductions: q.deductions, estimateMin: range.min, estimateMax: range.max,

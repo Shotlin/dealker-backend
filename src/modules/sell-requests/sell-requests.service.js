@@ -21,7 +21,7 @@ import { randomBytes } from 'node:crypto'
 import { getClient, query } from '../../config/database.js'
 import { notifySellEvent } from './sell-requests.notify.js'
 import { assertTypeExists, creditLimit } from './exchange-programs.service.js'
-import { DEFAULT_RULES, ValidationError, isValidImei, parseQa, valuate, variantBase } from './valuation.js'
+import { DEFAULT_RULES, ValidationError, assertFullCheck, isValidImei, parseQa, valuate, variantBase } from './valuation.js'
 import { SELLER_DOC_STAGES, claimMedia, listMedia } from './evidence.service.js'
 import * as offerHistory from './offer-history.service.js'
 import { assertQcAllowsApproval, assertQcAllowsCompletion, ensureQc, getQc, getQcForBuyer } from './request-qc.service.js'
@@ -318,7 +318,7 @@ function withSellerPrice(model, c, input) {
 }
 
 /** Quote without persisting — used by the customer app before submitting. */
-export async function quote(input, client = null) {
+export async function quote(input, client = null, { requireFullCheck = false } = {}) {
   try {
     const settings = await getSettings(client)
     if (!settings.enabled) throw new SellError('DISABLED', 'Selling is currently disabled', 403)
@@ -330,6 +330,7 @@ export async function quote(input, client = null) {
       throw new SellError('VALIDATION', 'Unknown colour for this model', 422)
     }
     const qa = parseQa(input.qa)
+    if (requireFullCheck) assertFullCheck(qa)
     let base
     if (model.custom) base = Math.round(Number(model.base_price))
     else if (custom?.storage && !model.variants.includes(input.variant)) {
@@ -692,7 +693,7 @@ export async function createRequest(actor, input) {
   let created = null
   try {
     const out = await tx(async (client) => {
-      const q = await quote(input, client)
+      const q = await quote(input, client, { requireFullCheck: actor.kind === 'CUSTOMER' && input.type === 'SELL_TO_AB' })
       const images = await cleanImages(input.images, q.settings.max_images)
       const suppliedPrice = input.expectedPrice == null || input.expectedPrice === ''
         ? (input.type === 'EXCHANGE' ? null : input.custom?.expectedPrice)
