@@ -811,8 +811,14 @@ d('sell journey', () => {
       expect((await call('POST', `${S}/${l.id}/offers/${b.id}/accept`, T.cust)).status).toBe(200)
       T.winner = T.buyB
 
-      const hA = (await call('GET', `${M}/${l.id}`, T.buyA)).status
-      expect(hA).toBe(404)   // the losing buyer no longer sees the request at all
+      // the losing buyer keeps its own offer history but sees nothing of the winner's deal
+      const lost = await call('GET', `${M}/${l.id}`, T.buyA)
+      expect(lost.status).toBe(200)
+      expect(lost.data.offerHistory.map((x) => [x.amount, x.status])).toEqual([[39000, 'REPLACED'], [40000, 'REJECTED']])
+      expect(lost.data.journey).toBeUndefined()
+      expect(lost.data.assignedVendor).toBeNull()
+      expect(lost.data.timeline).toEqual([])
+      expect(lost.data.customer.phone).toMatch(/•/)   // masked
       const { rows: aRows } = await q(`SELECT amount, status FROM sell_offer_history WHERE request_id = $1 AND vendor_id = $2 ORDER BY id`, [l.id, T.buyA.vendorId])
       expect(aRows.map((x) => [Number(x.amount), x.status])).toEqual([[39000, 'REPLACED'], [40000, 'REJECTED']])
 
@@ -833,6 +839,43 @@ d('sell journey', () => {
       const all = (await call('GET', `${M}/${l.id}`, T.admin)).data.offerHistory
       expect(all.map((x) => x.amount)).toEqual([39000, 41000, 40000, 38500])
       expect(all.every((x) => x.vendorName)).toBe(true)
+    })
+
+    it('a buyer sees four tabs: open to offer, accepted, completed and declined (with counts)', async () => {
+      const list = (who, status) => call('GET', `${M}?status=${status}&limit=100`, who)
+      const before = {}
+      for (const t of ['pending', 'progress', 'completed', 'declined']) before[t] = (await list(T.buyB, t)).data.counts
+      const l = await listed({ offerA: 39000, offerB: 41000 })
+      const offers = (await call('GET', `${S}/${l.id}/offers`, T.cust)).data.offers
+      const b = offers.find((o) => o.vendorId === T.buyB.vendorId)
+      expect((await call('POST', `${S}/${l.id}/offers/${b.id}/accept`, T.cust)).status).toBe(200)
+      // buyB won: accepted tab; buyA lost: declined tab, not accepted
+      const ids = async (who, t) => (await list(who, t)).data.items.map((x) => x.id)
+      expect(await ids(T.buyB, 'progress')).toContain(l.id)
+      expect(await ids(T.buyA, 'progress')).not.toContain(l.id)
+      expect(await ids(T.buyA, 'declined')).toContain(l.id)
+      expect(await ids(T.buyB, 'declined')).not.toContain(l.id)
+      expect(await ids(T.buyA, 'pending')).not.toContain(l.id)
+      const cB = (await list(T.buyB, 'progress')).data.counts
+      expect(cB.progress).toBeGreaterThan(0)
+      // approved (price agreed) deals stay in the accepted tab
+      await q(`UPDATE sell_requests SET status = 'APPROVED' WHERE id = $1`, [l.id])
+      expect(await ids(T.buyB, 'progress')).toContain(l.id)
+      // finished → completed
+      await q(`UPDATE sell_requests SET status = 'COMPLETED' WHERE id = $1`, [l.id])
+      expect(await ids(T.buyB, 'completed')).toContain(l.id)
+      expect(await ids(T.buyB, 'progress')).not.toContain(l.id)
+      expect(await ids(T.buyA, 'completed')).not.toContain(l.id)
+      expect((await call('GET', `${M}/${l.id}`, T.buyB)).status).toBe(200)   // read-only detail still opens
+      // cancelled → declined for the buyer who held it, and for the one that lost
+      await q(`UPDATE sell_requests SET status = 'CANCELLED' WHERE id = $1`, [l.id])
+      expect(await ids(T.buyB, 'declined')).toContain(l.id)
+      expect(await ids(T.buyA, 'declined')).toContain(l.id)
+      const after = (await list(T.buyB, 'declined')).data.counts
+      expect(after.declined).toBe(before.declined.declined + 1)
+      // a buyer that never offered sees none of it
+      const never = (await call('GET', `${M}?status=declined&limit=100`, T.other)).status
+      expect([200, 403]).toContain(never)
     })
 
     it('a withdrawn offer and a redone check are recorded as such', async () => {

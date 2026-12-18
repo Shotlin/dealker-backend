@@ -139,8 +139,11 @@ d('sell requests (real database)', () => {
       await expect(svc.placeOffer(vendorA(), r.id, { amount: 32000 })).rejects.toMatchObject({ code: 'ALREADY_ASSIGNED' })
     })
 
-    it('after assignment the other vendor loses visibility; assigned vendor sees contact details', async () => {
-      await expect(svc.getManage(vendorA(), r.id)).rejects.toMatchObject({ statusCode: 404 })
+    it('after assignment the other vendor sees only its own offer, masked; assigned vendor sees contact details', async () => {
+      const lost = await svc.getManage(vendorA(), r.id)   // it offered, so it keeps a read-only view
+      expect(lost.customer.phone).toContain('•')
+      expect(lost.offers.every((o) => o.vendorId === F.vendorA)).toBe(true)
+      expect(lost.assignedVendor).toBeNull()
       const vb = await svc.getManage(vendorB(), r.id)
       expect(vb.customer.phone).not.toContain('•')
     })
@@ -210,11 +213,12 @@ d('sell requests (real database)', () => {
     await expect(svc.listManage(admin(), { q: "'; DROP TABLE sell_requests;--" })).resolves.toBeTruthy()
   })
 
-  it('vendor list only shows open or own-assigned requests', async () => {
+  it('vendor list only shows open, own-assigned or offered-on requests', async () => {
     const list = (await svc.listManage(vendorA(), { limit: 100 })).data
     for (const i of list.items) {
       const row = (await q('SELECT status, assigned_vendor_id FROM sell_requests WHERE id=$1', [i.id])).rows[0]
-      expect(row.assigned_vendor_id === F.vendorA || (row.assigned_vendor_id === null && ['PENDING', 'IN_PROGRESS'].includes(row.status))).toBe(true)
+      const offered = (await q('SELECT 1 FROM sell_request_offers WHERE request_id=$1 AND vendor_id=$2', [i.id, F.vendorA])).rows.length > 0
+      expect(row.assigned_vendor_id === F.vendorA || offered || (row.assigned_vendor_id === null && ['PENDING', 'IN_PROGRESS'].includes(row.status))).toBe(true)
     }
   })
 

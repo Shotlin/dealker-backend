@@ -473,7 +473,10 @@ export function scope(actor, params) {
   const sectionSql = `r.kind = $${params.length}`
   if (actor.kind !== 'VENDOR') return sectionSql
   params.push(actor.vendorId)
-  return `${sectionSql} AND (r.assigned_vendor_id = $${params.length} OR (r.assigned_vendor_id IS NULL AND r.status = ANY('{PENDING,IN_PROGRESS}')))`
+  const v = `$${params.length}`
+  // Its own accepted deals, open requests, and any request it made an offer on (so past sales and lost offers stay visible, with the customer masked).
+  return `${sectionSql} AND (r.assigned_vendor_id = ${v} OR (r.assigned_vendor_id IS NULL AND r.status = ANY('{PENDING,IN_PROGRESS}'))
+    OR EXISTS (SELECT 1 FROM sell_request_offers so WHERE so.request_id = r.id AND so.vendor_id = ${v}))`
 }
 
 export async function fetchOne(actor, id) {
@@ -499,7 +502,15 @@ export async function getManage(actor, id) {
   out.qc = actor.kind !== 'VENDOR' ? qc
     : r.kind === 'SELL' && actor.vendorId && r.assigned_vendor_id === actor.vendorId ? await getQcForBuyer(id)
       : { status: qc.status }
-  if (r.kind === 'SELL') out.journey = await (await import('./sell-journey.service.js')).getManageJourney(actor, id)
+  const foreign = actor.kind === 'VENDOR' && r.assigned_vendor_id && r.assigned_vendor_id !== actor.vendorId
+  if (foreign) {
+    // Another buyer won this phone: you keep your own offer history, but nothing about their deal.
+    out.media = out.media.filter((m) => m.stage === 'CUSTOMER_SUBMISSION')
+    out.timeline = []
+    out.assignedVendor = null
+    out.finalPrice = null
+  }
+  if (r.kind === 'SELL' && !foreign) out.journey = await (await import('./sell-journey.service.js')).getManageJourney(actor, id)
   return out
 }
 
@@ -532,7 +543,27 @@ export async function listManage(actor, f = {}) {
   const counts = { all: cnt.reduce((n, c) => n + c.n, 0) }
   for (const [tab, sts] of Object.entries(TAB_STATUS)) counts[tab] = sts.reduce((n, s) => n + (byStatus[s] || 0), 0)
 
-  const tab = f.status && f.status !== 'all' ? TAB_STATUS[f.status] : null
+  // A buyer's four tabs (SELL): open to offer, accepted (in progress / paid-out pending), completed, declined
+  // (cancelled or rejected deals of its own, and requests where another buyer was chosen).
+  const vendorTabs = actor.kind === 'VENDOR' && !!f.status && ['pending', 'progress', 'completed', 'declined'].includes(f.status)
+  let vendorSql = null
+  if (actor.kind === 'VENDOR') {
+    const vi = params.indexOf(actor.vendorId) + 1
+    const mine = `r.assigned_vendor_id = $${vi}`
+    const myOffer = `EXISTS (SELECT 1 FROM sell_request_offers so WHERE so.request_id = r.id AND so.vendor_id = $${vi})`
+    vendorSql = {
+      pending: `r.status = 'PENDING' AND r.assigned_vendor_id IS NULL`,
+      progress: `${mine} AND r.status IN ('IN_PROGRESS','APPROVED')`,
+      completed: `${mine} AND r.status = 'COMPLETED'`,
+      declined: `((r.status IN ('CANCELLED','REJECTED') AND (${mine} OR ${myOffer}))
+                  OR (r.assigned_vendor_id IS NOT NULL AND r.assigned_vendor_id <> $${vi} AND ${myOffer}))`,
+    }
+    const { rows: [vc] } = await query(
+      `SELECT ${Object.entries(vendorSql).map(([k, w]) => `COUNT(*) FILTER (WHERE ${w})::int AS ${k}`).join(', ')} FROM sell_requests r WHERE ${baseWhere}`, params)
+    Object.assign(counts, vc)
+  }
+
+  const tab = f.status && f.status !== 'all' ? (vendorTabs ? [] : TAB_STATUS[f.status]) : null
   if (f.status && f.status !== 'all' && !tab) throw new SellError('VALIDATION', 'Unknown status tab', 422)
   const total = tab ? counts[f.status] : counts.all
   const limit = Math.min(100, Math.max(1, Number(f.limit) || 14))
@@ -541,7 +572,8 @@ export async function listManage(actor, f = {}) {
 
   const listParams = [...params]
   let statusSql = ''
-  if (tab) { listParams.push(tab); statusSql = ` AND r.status = ANY($${listParams.length})` }
+  if (vendorTabs) statusSql = ` AND (${vendorSql[f.status]})`
+  else if (tab) { listParams.push(tab); statusSql = ` AND r.status = ANY($${listParams.length})` }
   listParams.push(limit, (page - 1) * limit)
   const { rows } = await query(
     `${SELECT_REQ} WHERE ${baseWhere}${statusSql} ORDER BY r.created_at DESC, r.id DESC
