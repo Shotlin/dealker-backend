@@ -49,6 +49,17 @@ describe('single-store mode — Dealker Official serves all of India', () => {
     expect(ids).toEqual(['platform-shop'])
   })
 
+  it('ignores a stale/empty stored allocation: a signed-in customer gets the same shop as a guest', async () => {
+    const stale = [{ id: 'a9', shop_id: 'some-old-vendor-shop', name: 'Old', distance_km: 4, matched_pincode: '110001', is_primary: true }]
+    for (const rows of [stale, []]) {
+      const { svc } = makeService({
+        findByUserId: vi.fn().mockResolvedValue(rows),
+        findPlatformShopId: vi.fn().mockResolvedValue('platform-shop'),
+      })
+      expect(await svc.getStorefrontShopIds('u-stale')).toEqual(['platform-shop'])
+    }
+  })
+
   it('does not touch allocations that already exist', async () => {
     const existing = [{ id: 'a1', shop_id: 'platform-shop', name: 'Dealker Official', distance_km: null, matched_pincode: null, is_primary: true }]
     const { svc, repo } = makeService({ findByUserId: vi.fn().mockResolvedValue(existing) })

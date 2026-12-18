@@ -134,6 +134,16 @@ export class AllocationService {
    * @returns {Promise<string[]>}
    */
   async getStorefrontShopIds(userId) {
+    // Single-store mode: the storefront is ALWAYS the platform shop, exactly
+    // what a guest gets. A signed-in customer's stored allocation must never
+    // decide it — old rows (made before single-store mode, or when the
+    // platform shop's pincode list excluded the customer's old address) left
+    // some accounts on another shop or on none, so two phones at the same
+    // place saw different products.
+    if (isSingleStoreMode() && typeof this.repo.findPlatformShopId === "function") {
+      const platformId = await this.repo.findPlatformShopId();
+      if (platformId) return [platformId];
+    }
     const data = await this.getForUser(userId);
     const shops = Array.isArray(data?.shops) ? data.shops : [];
     const primary = shops.find((shop) => shop.is_primary) ?? shops[0];

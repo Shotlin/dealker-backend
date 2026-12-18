@@ -49,6 +49,12 @@ export class AllocationRepository {
     return rows;
   }
 
+  /** The platform (official) shop id, or null. Cached 60 s in single-store.js. */
+  async findPlatformShopId() {
+    const { getPlatformShopIds } = await import("./single-store.js");
+    return (await getPlatformShopIds())[0] || null;
+  }
+
   async findByShopIds(shopIds) {
     if (!Array.isArray(shopIds) || shopIds.length === 0) return [];
     const { rows } = await query(
