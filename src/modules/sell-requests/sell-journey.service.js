@@ -549,7 +549,7 @@ export const completeInPersonDeal = (actor, id, input = {}) => tx(async (client)
     if (q.customer_decision !== 'ACCEPTED') throw new SellError('PRICE_PENDING', 'Wait for the seller to accept the new price before you pay', 409)
     if (q.final_valuation != null) amount = money(Math.min(amount, Number(q.final_valuation)))
   }
-  if (!r.seller_id_submitted_at) throw new SellError('SELLER_ID_REQUIRED', 'The seller has not submitted an ID photo and selfie yet. You can pay once they do.', 409)
+  if (!r.seller_id_submitted_at) throw new SellError('SELLER_ID_REQUIRED', 'The seller has not added their ID, selfie and phone bill yet. You can pay once they do.', 409)
   const method = input.method
   if (!DEAL_METHODS.includes(method)) throw new SellError('VALIDATION', 'Choose how you paid: UPI or cash', 422)
   const uuid = (v) => (typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v) ? v : null)
@@ -585,13 +585,14 @@ export const completeInPersonDeal = (actor, id, input = {}) => tx(async (client)
   await addEvent(client, id, 'COMPLETED', 'Completed', actor)
 }).then(async () => { await reconcileDeal(id); notifySellEvent('DEAL_COMPLETED', id); return getManageJourney(actor, id) })
 
-// ── 5c · Seller ID: a document photo and a live selfie before the seller can be paid ──
+// ── 5c · Seller documents: ID (front, + back for Aadhaar), a live selfie and the phone's bill before payment ──
 
 export const SELLER_ID_TYPES = ['AADHAAR', 'PAN', 'DRIVING_LICENCE', 'VOTER_ID', 'PASSPORT', 'OTHER']
 
 /**
- * The seller submits an ID document photo and a selfie taken with the camera. Allowed once an offer is accepted and
- * until the sale is paid; a new submission replaces the old one (the old files stay as evidence).
+ * The seller submits their documents: the ID front, the ID back (required for Aadhaar), a selfie taken with the
+ * camera and a photo of the phone's bill / invoice. Allowed once an offer is accepted and until the sale is paid;
+ * a new submission replaces the old one (the old files stay as evidence). The assigned buyer sees all of them.
  */
 export const submitSellerId = (userId, id, input = {}) => tx(async (client) => {
   const actor = { kind: 'CUSTOMER', scopeKind: 'SELL', userId }
@@ -603,17 +604,24 @@ export const submitSellerId = (userId, id, input = {}) => tx(async (client) => {
   const type = input.idType
   if (!SELLER_ID_TYPES.includes(type)) throw new SellError('VALIDATION', 'Choose the ID type: Aadhaar, PAN, driving licence, voter ID, passport or other', 422)
   const uuid = (v) => (typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v) ? v : null)
-  const docId = uuid(input.documentMediaId), selfieId = uuid(input.selfieMediaId)
-  if (!docId) throw new SellError('VALIDATION', 'Add a photo of your ID', 422)
+  const docId = uuid(input.documentMediaId), backId = uuid(input.documentBackMediaId)
+  const selfieId = uuid(input.selfieMediaId), invoiceId = uuid(input.invoiceMediaId)
+  const update = ' If you do not see this step, update the Dealkr app.'
+  if (!docId) throw new SellError('VALIDATION', 'Add a photo of the front of your ID', 422)
+  if (type === 'AADHAAR' && !backId) throw new SellError('ID_BACK_REQUIRED', `Add a photo of the back of your Aadhaar card too.${update}`, 422)
   if (!selfieId) throw new SellError('VALIDATION', 'Take a selfie', 422)
-  if (docId === selfieId) throw new SellError('VALIDATION', 'The ID photo and the selfie must be two different photos', 422)
-  const { rows: files } = await client.query('SELECT id, media_type FROM sell_request_media WHERE id = ANY($1) AND uploaded_by = $2 AND entity_id IS NULL', [[docId, selfieId], userId])
-  if (files.length !== 2) throw new SellError('NOT_FOUND', 'One or more uploads were not found — please upload again', 404)
-  if (files.some((f) => f.media_type !== 'IMAGE')) throw new SellError('VALIDATION', 'The ID and the selfie must be photos', 422)
+  if (!invoiceId) throw new SellError('INVOICE_REQUIRED', `Add a photo of the phone's bill or invoice.${update}`, 422)
+  const ids = [docId, ...(backId ? [backId] : []), selfieId, invoiceId]
+  if (new Set(ids).size !== ids.length) throw new SellError('VALIDATION', 'Each document must be a different photo', 422)
+  const { rows: files } = await client.query('SELECT id, media_type FROM sell_request_media WHERE id = ANY($1) AND uploaded_by = $2 AND entity_id IS NULL', [ids, userId])
+  if (files.length !== ids.length) throw new SellError('NOT_FOUND', 'One or more uploads were not found — please upload again', 404)
+  if (files.some((f) => f.media_type !== 'IMAGE')) throw new SellError('VALIDATION', 'Your ID, selfie and bill must be photos', 422)
   await claimMedia(client, r, actor, [docId], 'SELLER_ID')
+  if (backId) await claimMedia(client, r, actor, [backId], 'SELLER_ID_BACK')
   await claimMedia(client, r, actor, [selfieId], 'SELLER_SELFIE')
+  await claimMedia(client, r, actor, [invoiceId], 'SELLER_INVOICE')
   await client.query('UPDATE sell_requests SET seller_id_type = $2, seller_id_submitted_at = NOW(), updated_at = NOW() WHERE id = $1', [id, type])
-  await addEvent(client, id, 'SELLER_ID_SUBMITTED', r.seller_id_submitted_at ? 'Seller updated their ID and selfie' : 'Seller submitted ID and selfie', actor, { idType: type })
+  await addEvent(client, id, 'SELLER_ID_SUBMITTED', r.seller_id_submitted_at ? 'Seller updated their ID, selfie and bill' : 'Seller submitted ID, selfie and bill', actor, { idType: type })
 }).then(() => { notifySellEvent('SELLER_ID_SUBMITTED', id, { skipCustomer: true }); return getJourney(userId, id) })
 
 /**
@@ -785,7 +793,7 @@ export async function choosePayout(userId, id, input = {}) {
     if (isDirect(r)) throw new SellError('INVALID_STATE', 'The buyer pays you directly at the store. Add your UPI ID instead, or take cash.', 409)
     if (r.stage !== 'PAYOUT_PENDING' || r.payout_status === 'PAID') throw new SellError('INVALID_STATE', 'Your payout can be set once the final price is approved', 409)
     if (r.payout_status === 'PROCESSING') throw new SellError('INVALID_STATE', 'Your payout is already being processed', 409)
-    if (!r.seller_id_submitted_at) throw new SellError('SELLER_ID_REQUIRED', 'Add a photo of your ID and a selfie first. Then choose how to get paid.', 409)
+    if (!r.seller_id_submitted_at) throw new SellError('SELLER_ID_REQUIRED', 'Add your ID, a selfie and the phone bill first. Then choose how to get paid.', 409)
     const opts = await payoutOptions(userId, Number(r.payout_amount))
     const opt = opts.find((o) => o.method === method)
     if (!opt?.enabled) throw new SellError('PAYOUT_UNAVAILABLE', `${opt?.label || method} is not available for this payout`, 409)
@@ -919,7 +927,7 @@ const CUSTOMER_STEPS = {
   // has added ID + selfie, then the rider pays and takes the phone.
   PICKUP_DEAL: [
     ['Offer Accepted', 'OFFER_ACCEPTED'], ['Pickup Booked', 'PICKUP_SCHEDULED'], ['QC at Your Door', 'QC_RESULT'],
-    ['Price Agreed', 'PRICE_AGREED'], ['ID and Selfie Added', 'SELLER_ID_SUBMITTED'], ['Paid by Buyer', 'DEAL_COMPLETED'],
+    ['Price Agreed', 'PRICE_AGREED'], ['ID, Selfie and Bill Added', 'SELLER_ID_SUBMITTED'], ['Paid by Buyer', 'DEAL_COMPLETED'],
   ],
   STORE_DEAL: [
     ['Offer Accepted', 'OFFER_ACCEPTED'], ['Drop-off Chosen', 'FULFILMENT_BOOKED'], ['Received at Store', 'RECEIVED'], ['Inspection', 'INSPECTING'],

@@ -116,7 +116,7 @@ d('sell razorpay', () => {
       expect(r.statusCode, r.body).toBe(201)
       return r.json().data.files[0].media.id
     }
-    const r = await call('POST', `${S}/${id}/seller-id`, T.cust, { idType: 'AADHAAR', documentMediaId: await up(), selfieMediaId: await up() })
+    const r = await call('POST', `${S}/${id}/seller-id`, T.cust, { idType: 'AADHAAR', documentMediaId: await up(), documentBackMediaId: await up(), selfieMediaId: await up(), invoiceMediaId: await up() })
     expect(r.status, JSON.stringify(r.body)).toBe(200)
   }
   function mp(name, type, data) {

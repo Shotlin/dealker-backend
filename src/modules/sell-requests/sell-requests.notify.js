@@ -101,7 +101,7 @@ const COPY = {
     v: (r) => (storeDeal(r) ? { to: 'ASSIGNED', title: 'Final price agreed', body: `${r.code} · pay the seller ${rupees(r.payout_amount ?? r.final_price)} ${r.fulfilment === 'PICKUP' ? 'by UPI and enter the UPI reference in the app.' : 'by UPI or cash, then take the selfie.'}` } : null),
   },
   DEAL_UPI_ADDED: { v: (r) => ({ to: 'ASSIGNED', title: 'Seller added their UPI ID', body: `${r.code} · ${r.model_name}: pay ${rupees(r.final_price)} to ${r.deal_upi}.` }) },
-  SELLER_ID_SUBMITTED: { v: (r) => ({ to: 'ASSIGNED', title: 'Seller submitted ID', body: `${r.code} · ${r.model_name}: the seller added their ID and selfie. You can pay once the phone is checked.` }) },
+  SELLER_ID_SUBMITTED: { v: (r) => ({ to: 'ASSIGNED', title: 'Seller submitted ID', body: `${r.code} · ${r.model_name}: the seller added their ID, selfie and phone bill. Open the sale to check them before you pay.` }) },
   PAYOUT_PROCESSING: { c: (r) => ({ title: 'Payment is on its way', body: `${r.code}: we are sending ${rupees(r.payout_amount)} to ${r.payout_display || 'your account'}.` }) },
   PAYOUT_PAID: { c: (r) => ({ title: `${rupees(r.payout_amount)} sent`, body: `${r.code}: payment sent to ${r.payout_display || 'you'}. Thank you for selling with Dealkr.` }) },
   PAYOUT_FAILED: { c: (r) => ({ title: 'Payment could not be sent', body: `${r.code}: please check your payment details and choose again.` }) },

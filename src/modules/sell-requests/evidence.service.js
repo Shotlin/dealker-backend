@@ -14,8 +14,10 @@ import { query } from '../../config/database.js'
 import { SellError, addEvent, getSettings, lock, tx } from './sell-requests.service.js'
 import { EvidenceError, removeEvidence, saveEvidence, signEvidence } from './evidence-storage.js'
 
-export const STAGES = ['CUSTOMER_SUBMISSION', 'PICKUP_INSPECTION', 'TECHNICIAN_QC', 'FINAL_QC', 'DISPUTE', 'PAYMENT_PROOF', 'HANDOVER_SELFIE', 'SELLER_ID', 'SELLER_SELFIE']
-const CUSTOMER_STAGES = ['CUSTOMER_SUBMISSION', 'DISPUTE', 'SELLER_ID', 'SELLER_SELFIE']
+export const STAGES = ['CUSTOMER_SUBMISSION', 'PICKUP_INSPECTION', 'TECHNICIAN_QC', 'FINAL_QC', 'DISPUTE', 'PAYMENT_PROOF', 'HANDOVER_SELFIE', 'SELLER_ID', 'SELLER_SELFIE', 'SELLER_ID_BACK', 'SELLER_INVOICE']
+/** The seller's own documents: only the buyer the deal was given to (and staff) may see them. */
+export const SELLER_DOC_STAGES = ['SELLER_ID', 'SELLER_ID_BACK', 'SELLER_SELFIE', 'SELLER_INVOICE']
+const CUSTOMER_STAGES = ['CUSTOMER_SUBMISSION', 'DISPUTE', ...SELLER_DOC_STAGES]
 // The buyer (vendor) inspects the phone itself, so it records pickup and inspection evidence.
 const VENDOR_STAGES = ['PICKUP_INSPECTION', 'TECHNICIAN_QC', 'FINAL_QC', 'PAYMENT_PROOF', 'HANDOVER_SELFIE']
 const TERMINAL = ['REJECTED', 'CANCELLED', 'COMPLETED']
@@ -31,8 +33,10 @@ const STAGE_LABEL = {
   DISPUTE: 'dispute',
   PAYMENT_PROOF: 'payment proof',
   HANDOVER_SELFIE: 'handover selfie',
-  SELLER_ID: 'seller ID',
+  SELLER_ID: 'seller ID (front)',
+  SELLER_ID_BACK: 'seller ID (back)',
   SELLER_SELFIE: 'seller selfie',
+  SELLER_INVOICE: 'phone bill / invoice',
 }
 
 export function serializeMedia(m) {
@@ -239,11 +243,14 @@ export async function signedLinkFor(actor, mediaId, fetchRequest) {
   const { rows } = await query(`SELECT * FROM sell_request_media WHERE id = $1`, [mediaId])
   const m = rows[0]
   if (!m) throw new SellError('NOT_FOUND', 'Evidence not found', 404)
-  if (actor.kind === 'VENDOR' && m.evidence_stage === 'SELLER_ID') throw new SellError('NOT_FOUND', 'Evidence not found', 404)
   if (!m.entity_id) {
     if (m.uploaded_by !== actor.userId) throw new SellError('NOT_FOUND', 'Evidence not found', 404)
   } else {
-    await fetchRequest(m.entity_id) // throws NOT_FOUND unless the actor can see the request
+    const r = await fetchRequest(m.entity_id) // throws NOT_FOUND unless the actor can see the request
+    // Seller documents: only the buyer the deal was given to — never another vendor who only made an offer.
+    if (actor.kind === 'VENDOR' && SELLER_DOC_STAGES.includes(m.evidence_stage) && (!actor.vendorId || r?.assigned_vendor_id !== actor.vendorId)) {
+      throw new SellError('NOT_FOUND', 'Evidence not found', 404)
+    }
   }
   return serializeMedia(m)
 }

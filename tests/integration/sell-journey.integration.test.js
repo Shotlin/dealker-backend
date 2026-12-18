@@ -117,7 +117,7 @@ d('sell journey', () => {
   }
   /** The seller submits an ID photo and a live selfie (required before they can be paid). */
   async function sellerId(id, who = T.cust) {
-    const r = await call('POST', `${S}/${id}/seller-id`, who, { idType: 'AADHAAR', documentMediaId: await custUpload(who), selfieMediaId: await custUpload(who) })
+    const r = await call('POST', `${S}/${id}/seller-id`, who, { idType: 'AADHAAR', documentMediaId: await custUpload(who), documentBackMediaId: await custUpload(who), selfieMediaId: await custUpload(who), invoiceMediaId: await custUpload(who) })
     expect(r.status, JSON.stringify(r.body)).toBe(200)
     return r
   }
@@ -718,31 +718,41 @@ d('sell journey', () => {
       expect((await call('POST', `${S}/${a.id}/qc/decision`, T.cust, { decision: 'ACCEPT' })).status).toBe(200)
       const vj = (await call('GET', `${M}/${a.id}`, T.winner)).data.journey
       expect(vj.deal.amountDue).toBe(lower)
-      expect(vj.steps.map((x) => x.label)).toEqual(['Offer Accepted', 'Pickup Booked', 'QC at Your Door', 'Price Agreed', 'ID and Selfie Added', 'Paid by Buyer'])
+      expect(vj.steps.map((x) => x.label)).toEqual(['Offer Accepted', 'Pickup Booked', 'QC at Your Door', 'Price Agreed', 'ID, Selfie and Bill Added', 'Paid by Buyer'])
       expect(vj.steps.filter((x) => x.done).map((x) => x.label)).toEqual(['Offer Accepted', 'Pickup Booked', 'QC at Your Door', 'Price Agreed'])
 
       // the seller has not submitted an ID yet
       const proof = await upload(T.winner)
       expect((await complete({ method: 'CASH', paymentProofMediaId: proof })).body.code).toBe('SELLER_ID_REQUIRED')
 
-      // seller ID: validated, only after an offer is accepted, the document stays with Dealkr staff
+      // seller documents: Aadhaar needs front + back, every ID needs a selfie and the phone bill
       const bad = async (b2) => call('POST', `${S}/${a.id}/seller-id`, T.cust, b2)
-      const doc = await custUpload(), face = await custUpload()
-      expect((await bad({ idType: 'RATION', documentMediaId: doc, selfieMediaId: face })).status).toBe(422)
-      expect((await bad({ idType: 'PAN', documentMediaId: doc })).status).toBe(422)
-      expect((await bad({ idType: 'PAN', documentMediaId: doc, selfieMediaId: doc })).status).toBe(422)
-      expect((await call('POST', `${S}/${a.id}/seller-id`, T.other, { idType: 'PAN', documentMediaId: doc, selfieMediaId: face })).status).toBe(404)
-      const sub = await bad({ idType: 'PAN', documentMediaId: doc, selfieMediaId: face })
+      const doc = await custUpload(), back = await custUpload(), face = await custUpload(), bill = await custUpload()
+      expect((await bad({ idType: 'RATION', documentMediaId: doc, selfieMediaId: face, invoiceMediaId: bill })).status).toBe(422)
+      expect((await bad({ idType: 'PAN', documentMediaId: doc, invoiceMediaId: bill })).status).toBe(422)
+      expect((await bad({ idType: 'PAN', documentMediaId: doc, selfieMediaId: doc, invoiceMediaId: bill })).status).toBe(422)
+      expect((await bad({ idType: 'PAN', documentMediaId: doc, selfieMediaId: face })).body.code).toBe('INVOICE_REQUIRED')   // old app: no bill
+      expect((await bad({ idType: 'AADHAAR', documentMediaId: doc, selfieMediaId: face, invoiceMediaId: bill })).body.code).toBe('ID_BACK_REQUIRED')
+      expect((await call('POST', `${S}/${a.id}/seller-id`, T.other, { idType: 'PAN', documentMediaId: doc, selfieMediaId: face, invoiceMediaId: bill })).status).toBe(404)
+      const sub = await bad({ idType: 'AADHAAR', documentMediaId: doc, documentBackMediaId: back, selfieMediaId: face, invoiceMediaId: bill })
       expect(sub.status, JSON.stringify(sub.body)).toBe(200)
-      expect(sub.data.sellerId).toMatchObject({ required: true, submitted: true, type: 'PAN' })
+      expect(sub.data.sellerId).toMatchObject({ required: true, submitted: true, type: 'AADHAAR' })
+      // the assigned buyer sees every document and can open each one
       const v = (await call('GET', `${M}/${a.id}`, T.winner)).data
-      expect(v.journey.sellerId).toMatchObject({ submitted: true, type: 'PAN' })
-      expect(v.media.some((m) => m.stage === 'SELLER_ID')).toBe(false)
-      expect(v.media.filter((m) => m.stage === 'SELLER_SELFIE')).toHaveLength(1)
-      expect((await call('GET', `${M}/media/${doc}/link`, T.winner)).status).toBe(404)
-      expect((await call('GET', `${M}/media/${face}/link`, T.winner)).status).toBe(200)
+      expect(v.journey.sellerId).toMatchObject({ submitted: true, type: 'AADHAAR' })
+      for (const stage of ['SELLER_ID', 'SELLER_ID_BACK', 'SELLER_SELFIE', 'SELLER_INVOICE']) expect(v.media.filter((m) => m.stage === stage)).toHaveLength(1)
+      for (const mid of [doc, back, face, bill]) expect((await call('GET', `${M}/media/${mid}/link`, T.winner)).status).toBe(200)
+      // the other vendor who only made an offer sees none of them
+      const loser = T.winner === T.buyA ? T.buyB : T.buyA
+      for (const mid of [doc, back, face, bill]) expect((await call('GET', `${M}/media/${mid}/link`, loser)).status).toBe(404)
+      const lv = await call('GET', `${M}/${a.id}`, loser)
+      if (lv.status === 200) expect(lv.data.media.some((m) => m.stage.startsWith('SELLER_'))).toBe(false)
       expect((await call('GET', `${M}/media/${doc}/link`, T.admin)).status).toBe(200)
-      expect((await call('GET', `${M}/${a.id}`, T.admin)).data.media.some((m) => m.stage === 'SELLER_ID')).toBe(true)
+      expect((await call('GET', `${M}/${a.id}`, T.admin)).data.media.some((m) => m.stage === 'SELLER_INVOICE')).toBe(true)
+      // PAN: the front is enough (no back needed); a new submission replaces the old one
+      const sub2 = await bad({ idType: 'PAN', documentMediaId: await custUpload(), selfieMediaId: await custUpload(), invoiceMediaId: await custUpload() })
+      expect(sub2.status, JSON.stringify(sub2.body)).toBe(200)
+      expect(sub2.data.sellerId).toMatchObject({ submitted: true, type: 'PAN' })
 
       // paid at the door: a payment photo is required for cash too; no handover selfie for a pickup
       expect((await complete({ method: 'CASH' })).body.code).toBe('PAYMENT_PROOF_REQUIRED')
@@ -762,7 +772,7 @@ d('sell journey', () => {
 
     it('a seller cannot submit an ID before accepting an offer', async () => {
       const l = await listed()
-      const r = await call('POST', `${S}/${l.id}/seller-id`, T.cust, { idType: 'AADHAAR', documentMediaId: await custUpload(), selfieMediaId: await custUpload() })
+      const r = await call('POST', `${S}/${l.id}/seller-id`, T.cust, { idType: 'PAN', documentMediaId: await custUpload(), selfieMediaId: await custUpload(), invoiceMediaId: await custUpload() })
       expect(r.status).toBe(409)
     })
   })

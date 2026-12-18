@@ -22,7 +22,7 @@ import { getClient, query } from '../../config/database.js'
 import { notifySellEvent } from './sell-requests.notify.js'
 import { assertTypeExists, creditLimit } from './exchange-programs.service.js'
 import { DEFAULT_RULES, ValidationError, isValidImei, parseQa, valuate, variantBase } from './valuation.js'
-import { claimMedia, listMedia } from './evidence.service.js'
+import { SELLER_DOC_STAGES, claimMedia, listMedia } from './evidence.service.js'
 import * as offerHistory from './offer-history.service.js'
 import { assertQcAllowsApproval, assertQcAllowsCompletion, ensureQc, getQc, getQcForBuyer } from './request-qc.service.js'
 import { assertNotBlocked, countNearbyVendors, estimateRange, findPassingCheck, vendorDistanceKm } from './sell-journey.service.js'
@@ -492,9 +492,9 @@ export async function getManage(actor, id) {
   const [offers, events, media, qc] = await Promise.all([loadOffers(id, actor), loadEvents(id), listMedia(id), getQc(id)])
   const privacy = (await vendorPrivacy(actor, [r]))(r)
   const out = serialize(r, { actor, offers, events, assignedVendorName: r.assigned_vendor_name, ...privacy })
-  // The seller's ID document is for Dealkr staff only; the buyer sees the live selfie (to know who it meets).
+  // The seller's documents (ID front/back, selfie, bill) are shown only to the buyer the deal was given to.
   out.media = actor.kind === 'VENDOR'
-    ? media.filter((m) => m.stage !== 'SELLER_ID' && (m.stage !== 'SELLER_SELFIE' || r.assigned_vendor_id === actor.vendorId))
+    ? media.filter((m) => !SELLER_DOC_STAGES.includes(m.stage) || (actor.vendorId && r.assigned_vendor_id === actor.vendorId))
     : media
   if (r.kind === 'SELL') out.offerHistory = await offerHistory.listHistory(id, { vendorId: actor.kind === 'VENDOR' ? actor.vendorId : null })
   // Vendors see the evidence but not the platform's internal QC notes.
