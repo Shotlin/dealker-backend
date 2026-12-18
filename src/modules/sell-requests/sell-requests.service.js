@@ -23,6 +23,7 @@ import { notifySellEvent } from './sell-requests.notify.js'
 import { assertTypeExists, creditLimit } from './exchange-programs.service.js'
 import { DEFAULT_RULES, ValidationError, isValidImei, parseQa, valuate, variantBase } from './valuation.js'
 import { claimMedia, listMedia } from './evidence.service.js'
+import * as offerHistory from './offer-history.service.js'
 import { assertQcAllowsApproval, assertQcAllowsCompletion, ensureQc, getQc, getQcForBuyer } from './request-qc.service.js'
 import { assertNotBlocked, countNearbyVendors, estimateRange, findPassingCheck, vendorDistanceKm } from './sell-journey.service.js'
 
@@ -488,7 +489,11 @@ export async function getManage(actor, id) {
   const [offers, events, media, qc] = await Promise.all([loadOffers(id, actor), loadEvents(id), listMedia(id), getQc(id)])
   const privacy = (await vendorPrivacy(actor, [r]))(r)
   const out = serialize(r, { actor, offers, events, assignedVendorName: r.assigned_vendor_name, ...privacy })
-  out.media = media
+  // The seller's ID document is for Dealkr staff only; the buyer sees the live selfie (to know who it meets).
+  out.media = actor.kind === 'VENDOR'
+    ? media.filter((m) => m.stage !== 'SELLER_ID' && (m.stage !== 'SELLER_SELFIE' || r.assigned_vendor_id === actor.vendorId))
+    : media
+  if (r.kind === 'SELL') out.offerHistory = await offerHistory.listHistory(id, { vendorId: actor.kind === 'VENDOR' ? actor.vendorId : null })
   // Vendors see the evidence but not the platform's internal QC notes.
   // The assigned buyer is the inspector, so it also gets its own checklist and the suggested price.
   out.qc = actor.kind !== 'VENDOR' ? qc
@@ -922,13 +927,18 @@ export const placeOffer = (actor, id, input) => { let fresh = null; return tx(as
   const computed = await vendorDistanceKm(actor.vendorId, r.pickup_lat != null ? Number(r.pickup_lat) : null, r.pickup_lng != null ? Number(r.pickup_lng) : null)
   const distance = computed ?? (input.distanceKm == null ? null : Math.max(0, Math.min(999, Number(input.distanceKm) || 0)))
   const { rows: ex } = await client.query('SELECT id, status FROM sell_request_offers WHERE request_id=$1 AND vendor_id=$2 FOR UPDATE', [id, actor.vendorId])
+  let offerId
   if (ex[0]) {
+    offerId = ex[0].id
     await client.query(`UPDATE sell_request_offers SET amount=$2, note=$3, distance_km=COALESCE($4, distance_km), status='OPEN', updated_at=NOW() WHERE id=$1`, [ex[0].id, amount, noteOf(input.note) || null, distance])
+    await addEvent(client, id, 'OFFER_UPDATED', 'Offer updated', actor, { vendorId: actor.vendorId, amount })
   } else {
-    await client.query(`INSERT INTO sell_request_offers (request_id, vendor_id, amount, note, distance_km) VALUES ($1,$2,$3,$4,$5)`, [id, actor.vendorId, amount, noteOf(input.note) || null, distance])
-    await addEvent(client, id, 'QUOTE_RECEIVED', 'Quote Received', actor, { vendorId: actor.vendorId })
+    const { rows: [ins] } = await client.query(`INSERT INTO sell_request_offers (request_id, vendor_id, amount, note, distance_km) VALUES ($1,$2,$3,$4,$5) RETURNING id`, [id, actor.vendorId, amount, noteOf(input.note) || null, distance])
+    offerId = ins.id
+    await addEvent(client, id, 'QUOTE_RECEIVED', 'Quote Received', actor, { vendorId: actor.vendorId, amount })
     fresh = amount
   }
+  await offerHistory.recordOffer(client, { requestId: id, vendorId: actor.vendorId, offerId, amount, note: noteOf(input.note), actor })
 }).then(() => { if (fresh != null) notifySellEvent('OFFER_RECEIVED', id, { amount: fresh, vendorId: actor.vendorId }); return getManage(actor, id) }) }
 
 export const withdrawOffer = (actor, id) => tx(async (client) => {
@@ -937,4 +947,5 @@ export const withdrawOffer = (actor, id) => tx(async (client) => {
   if (r.assigned_vendor_id === actor.vendorId) throw new SellError('ALREADY_ASSIGNED', 'You are already assigned — ask an admin to cancel', 409)
   const { rowCount } = await client.query(`UPDATE sell_request_offers SET status='WITHDRAWN', updated_at=NOW() WHERE request_id=$1 AND vendor_id=$2 AND status='OPEN'`, [id, actor.vendorId])
   if (!rowCount) throw new SellError('OFFER_NOT_FOUND', 'You have no open offer on this request', 404)
+  await offerHistory.withdrawOffer(client, id, actor.vendorId)
 }).then(() => getManage(actor, id))

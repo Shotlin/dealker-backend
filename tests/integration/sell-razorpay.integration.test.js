@@ -108,6 +108,17 @@ d('sell razorpay', () => {
     expect(ins.status, JSON.stringify(ins.body)).toBe(200)
     return call('POST', `${M}/${id}/qc/decision`, T.winner, { result: 'PASSED', finalValuation: price })
   }
+  /** The seller submits an ID photo and a live selfie (required before any payout). */
+  async function sellerId(id) {
+    const up = async () => {
+      const m = mp('id.png', 'image/png', Buffer.concat([PNG, crypto.randomBytes(8)]))
+      const r = await app.inject({ method: 'POST', url: `${S}/media`, headers: { authorization: `Bearer ${T.cust.token}`, ...m.headers }, payload: m.payload })
+      expect(r.statusCode, r.body).toBe(201)
+      return r.json().data.files[0].media.id
+    }
+    const r = await call('POST', `${S}/${id}/seller-id`, T.cust, { idType: 'AADHAAR', documentMediaId: await up(), selfieMediaId: await up() })
+    expect(r.status, JSON.stringify(r.body)).toBe(200)
+  }
   function mp(name, type, data) {
     const b = '----t' + crypto.randomBytes(8).toString('hex')
     return { payload: Buffer.concat([Buffer.from(`--${b}\r\nContent-Disposition: form-data; name="files"; filename="${name}"\r\nContent-Type: ${type}\r\n\r\n`), data, Buffer.from(`\r\n--${b}--\r\n`)]), headers: { 'content-type': `multipart/form-data; boundary=${b}` } }
@@ -289,6 +300,7 @@ d('sell razorpay', () => {
       await bookPickup(a.id)
       expect((await call('POST', `${M}/${a.id}/pickup`, T.winner, { provider: 'PORTER', awb: `AWB${rand()}`, courierName: 'Porter' })).status).toBe(200)
       for (const status of ['PICKED_UP', 'IN_TRANSIT', 'RECEIVED']) expect((await call('POST', `${M}/${a.id}/pickup/status`, T.winner, { status })).status).toBe(200)
+      await sellerId(a.id)
       return { ...a, paymentId: p.id }
     }
 

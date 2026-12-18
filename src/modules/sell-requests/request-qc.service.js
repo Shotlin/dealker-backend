@@ -18,6 +18,7 @@ import { query } from '../../config/database.js'
 import { SellError, addEvent, cancel, lock, tx } from './sell-requests.service.js'
 import { notifySellEvent } from './sell-requests.notify.js'
 import { DEFAULT_RULES, valuate, qaFromInspection } from './valuation.js'
+import * as offerHistory from './offer-history.service.js'
 import { CHECKLIST_VERSION, ChecklistError, derive, lockedAccounts, normalizeChecklist, reportOf } from './qc-checklist.js'
 
 export const QC_TRANSITIONS = Object.freeze({
@@ -123,9 +124,12 @@ export async function getQc(requestId, { forCustomer = false } = {}) {
 /** What the assigned buyer (the inspector) gets: their own findings and the suggested price, no staff history or names. */
 export async function getQcForBuyer(requestId) {
   const q = await getQc(requestId)
+  // Who set the current result: the buyer itself, or Dealkr staff (never shown to the buyer as "you sent").
+  const decided = [...(q.history || [])].reverse().find((h) => ['QC_PASSED', 'QC_FAILED', 'QC_RECHECK'].includes(h.action))
   return {
     status: q.status, report: q.report, checklist: q.checklist, batteryHealth: q.batteryHealth, imeiVerified: q.imeiVerified,
     finalValuation: q.finalValuation, customerDecision: q.customerDecision, autoValuation: q.autoValuation,
+    decidedByRole: decided?.actorRole || null, decidedAt: q.decidedAt,
   }
 }
 
@@ -254,8 +258,12 @@ export const decide = (actor, id, { result, note, finalValuation } = {}) => {
       const locks = lockedAccounts(q.checklist?.answers)
       if (locks.length) throw new SellError('ACCOUNT_LOCKED', `The seller must remove ${locks.join(' and ')} first. Then inspect the phone again.`, 409, { locks })
       const agreed = r.accepted_offer_id && r.final_price != null ? Number(r.final_price) : null
-      const auto = finalValuation == null || finalValuation === '' ? await autoValuation(id, q).catch(() => null) : null
-      valuation = finalValuation == null || finalValuation === '' ? Number(auto?.value ?? agreed ?? r.quote) : Number(finalValuation)
+      // A sell request's price is set by the buyer's accepted offer. Before one exists there is no price to pass QC at,
+      // and a later "new price" must always be one the buyer typed (never an automatic suggestion or the system quote).
+      if (r.kind === 'SELL' && agreed == null) throw new SellError('NO_ACCEPTED_OFFER', 'The seller has not accepted an offer yet. The buyer checks the phone after that.', 409)
+      const blank = finalValuation == null || finalValuation === ''
+      const auto = blank && r.kind !== 'SELL' ? await autoValuation(id, q).catch(() => null) : null
+      valuation = blank ? Number(r.kind === 'SELL' ? agreed : (auto?.value ?? agreed ?? r.quote)) : Number(finalValuation)
       if (!Number.isFinite(valuation) || valuation < 0 || valuation > 10_000_000) throw new SellError('VALIDATION', 'Final valuation is invalid', 422)
       if (agreed != null && valuation > agreed) throw new SellError('VALIDATION', `The final price cannot be higher than the accepted offer (₹${agreed})`, 422)
       valuation = Math.round(valuation * 100) / 100
@@ -266,6 +274,9 @@ export const decide = (actor, id, { result, note, finalValuation } = {}) => {
       [id, result, valuation, n, result === 'PASSED' ? 'PENDING' : 'NONE', actor.userId]
     )
     await history(client, id, q.status, result, `QC_${result}`, actor, n || null, valuation != null ? { finalValuation: valuation, auto: finalValuation == null || finalValuation === '' } : {})
+    if (r.kind === 'SELL' && valuation != null && r.final_price != null && valuation < Number(r.final_price)) {
+      await offerHistory.recordRevisedPrice(client, { requestId: id, vendorId: r.assigned_vendor_id, amount: valuation, actor })
+    }
     await addEvent(client, id, 'QC_RESULT', `QC ${result === 'PASSED' ? 'passed' : result === 'RECHECK' ? 'needs a recheck' : 'failed'}`, actor, { finalValuation: valuation })
     return { valuation, note: n }
   }).then(({ valuation, note: n }) => {
@@ -284,6 +295,7 @@ export const reopen = (actor, id, note) => tx(async (client) => {
     throw new SellError('INVALID_STATE', 'The customer already accepted this valuation, so QC cannot be reopened', 409)
   }
   await client.query(`UPDATE sell_request_qc SET status='RECHECK', customer_decision='NONE', final_valuation=NULL, updated_at=NOW() WHERE request_id=$1`, [id])
+  await offerHistory.decideRevisedPrice(client, id, 'WITHDRAWN')
   await history(client, id, q.status, 'RECHECK', 'QC_REOPENED', actor, n)
   await addEvent(client, id, 'QC_RESULT', 'QC reopened for recheck', actor, { reason: n })
 }).then(() => done(actor, id))
@@ -307,6 +319,7 @@ export async function customerDecision(userId, scopeKind, id, decision) {
     const to = decision === 'ACCEPT' ? 'ACCEPTED' : 'DECLINED'
     await client.query(`UPDATE sell_request_qc SET customer_decision=$2, customer_decided_at=NOW(), updated_at=NOW() WHERE request_id=$1`, [id, to])
     await history(client, id, q.status, q.status, `CUSTOMER_${to}`, actor, null, { finalValuation: num(q.final_valuation) })
+    await offerHistory.decideRevisedPrice(client, id, to === 'ACCEPTED' ? 'ACCEPTED' : 'REJECTED')
     await addEvent(client, id, 'QC_CUSTOMER_DECISION', decision === 'ACCEPT' ? 'Customer accepted the final valuation' : 'Customer declined the final valuation', actor)
   })
   if (decision === 'DECLINE') await cancel(actor, id, 'Customer declined the final valuation')
