@@ -332,15 +332,31 @@ d('lead fees and commissions', () => {
       }
       expect((await call('POST', `${RM}/${id}/messages`, T.buyA, { body: 'hi' })).body.code).toBe('LEAD_FEE_REQUIRED')
       expect((await call('POST', `${C}/${id}/messages`, T.cust, { body: '9876543210' })).status).toBe(409)
-      expect((await ok('GET', `${C}/${id}/tracking`, T.cust)).serviceCenter.phone).toBeNull()
-      expect((await ok('GET', `${C}/${id}`, T.cust)).awaitingVendor).toBe(true)
-      expect((await ok('GET', `${C}/${id}/offers`, T.cust)).offers.every((o) => !o.vendor.address)).toBe(true)
+      // until the shop pays, the customer learns NOTHING about it — not its name, phone, address, technician, rating or a timeline line
+      const shop = `Store buyA`
+      const hidden = async () => {
+        const mine = await ok('GET', `${C}/${id}`, T.cust)
+        expect(mine.awaitingVendor).toBe(true)
+        expect(mine).toMatchObject({ serviceCenter: null, technician: null, technicianPhone: null })
+        const offers = await ok('GET', `${C}/${id}/offers`, T.cust)
+        expect(offers.offers.every((o) => !o.vendor.address && o.vendor.name === 'Repair shop' && o.vendor.shopName === 'Repair shop' && o.vendor.rating == null)).toBe(true)
+        const trk = await ok('GET', `${C}/${id}/tracking`, T.cust)
+        expect(trk.serviceCenter).toBeNull()
+        const listed = (await ok('GET', `${C}/mine?limit=100`, T.cust)).items.find((x) => x.id === id)
+        expect(listed).toMatchObject({ awaitingVendor: true, serviceCenter: null })
+        const names = [shop, 'Buyer buyA', 'Owner buyA']
+        for (const w of names) for (const v of [mine, offers, trk, listed]) expect(JSON.stringify(v).includes(w), `customer sees "${w}": ${JSON.stringify(v).slice(0, 200)}`).toBe(false)
+      }
+      await hidden()
       expect((await call('POST', `${C}/${id}/pay/wallet`, T.cust, {})).body.code).toBe('AWAITING_VENDOR')
 
       const due = await ok('GET', F, T.buyA)
       const charge = due.items.find((c) => c.dealId === id)
       await wallet(T.buyA, 5000)
       await ok('POST', `${F}/pay/wallet`, T.buyA, { chargeIds: [charge.id], kind: 'LEAD' })
+      const shown = await ok('GET', `${C}/${id}`, T.cust)
+      expect(shown.awaitingVendor).toBe(false)
+      expect(shown.serviceCenter).toMatch(/Buyer buyA/)
       const open = await ok('GET', `${RM}/${id}`, T.buyA)
       expect(open.customer.phone).toBe(T.cust.phone)
       expect(open.pickupAddress).toContain('Green Valley')
@@ -363,6 +379,112 @@ d('lead fees and commissions', () => {
       await q(`UPDATE repair_requests SET status = 'COMPLETED', approved_total = 4500 WHERE id = $1`, [id])
       const c = (await ok('GET', F, T.buyA)).items.find((x) => x.dealId === id)
       expect(c.commission).toBe(200)
+    })
+  })
+
+  describe('a paid lead fee comes back when the customer cancels', () => {
+    const balance = async (who) => Number((await q('SELECT balance FROM wallets WHERE user_id = $1', [who.id])).rows[0].balance)
+    const payLead = async (id, who = T.buyA) => {
+      const charge = (await ok('GET', F, who)).items.find((c) => c.dealId === id)
+      await ok('POST', `${F}/pay/wallet`, who, { chargeIds: [charge.id], kind: 'LEAD' })
+      return charge
+    }
+    const state = async (id) => (await q('SELECT lead_status FROM deal_charges WHERE deal_id = $1', [id])).rows[0].lead_status
+    const refunds = async (id) => (await q(`SELECT e.* FROM deal_charge_events e JOIN deal_charges c ON c.id = e.charge_id WHERE c.deal_id = $1 AND e.action = 'LEAD_REFUNDED'`, [id])).rows
+    beforeAll(async () => {
+      await set('REPAIR', { enabled: true, leadSlabs: [{ upTo: null, fee: 99 }] })
+      process.env.LEAD_REFUND_FROM = '2000-01-01T00:00:00Z'   // the real default is "from the day this shipped"
+    })
+    afterAll(() => { delete process.env.LEAD_REFUND_FROM })
+
+    it('customer cancels after the shop paid: the fee goes back to the vendor wallet, once', async () => {
+      const id = await repairWon(repairBody(), [4000])
+      await wallet(T.buyA, 1000)
+      await payLead(id)
+      expect(await balance(T.buyA)).toBe(901)
+      await ok('POST', `${C}/${id}/cancel`, T.cust, { reason: 'Changed my mind' })
+      expect(await balance(T.buyA)).toBe(1000)
+      expect(await state(id)).toBe('REFUNDED')
+      expect(await refunds(id)).toHaveLength(1)
+      const tx = (await q(`SELECT type, amount, sub_type FROM wallet_transactions WHERE wallet_id = (SELECT id FROM wallets WHERE user_id = $1) ORDER BY created_at DESC LIMIT 1`, [T.buyA.id])).rows[0]
+      expect(tx).toMatchObject({ type: 'CREDIT', sub_type: 'REFUND' })
+      expect(Number(tx.amount)).toBe(99)
+      const svc = await import('../../src/modules/deal-fees/deal-fees.service.js')
+      await Promise.all([svc.refundLeads(), svc.refundLeads({ dealId: id }), svc.reconcileDeal(id)])
+      expect(await balance(T.buyA)).toBe(1000)
+      expect(await refunds(id)).toHaveLength(1)
+    })
+
+    it('customer declines the price after the shop has the phone: the fee goes back too', async () => {
+      const id = await repairWon(repairBody(), [4000])
+      await wallet(T.buyA, 1000)
+      await payLead(id)
+      await q(`UPDATE repair_requests SET status = 'ESTIMATE_SENT', device_received_at = NOW() WHERE id = $1`, [id])
+      await ok('POST', `${C}/${id}/reject-estimate`, T.cust, { reason: 'Too expensive' })
+      expect(await balance(T.buyA)).toBe(1000)
+      expect(await state(id)).toBe('REFUNDED')
+    })
+
+    it('a repair that completes is not refunded, and nothing is refunded when the shop never paid', async () => {
+      const done = await repairWon(repairBody(), [4000])
+      await wallet(T.buyA, 1000)
+      await payLead(done)
+      await q(`UPDATE repair_items SET item_status = 'REPAIRED' WHERE request_id = $1`, [done])
+      await q(`UPDATE repair_requests SET status = 'COMPLETED', approved_total = 4000 WHERE id = $1`, [done])
+      const svc = await import('../../src/modules/deal-fees/deal-fees.service.js')
+      await svc.refundLeads()
+      expect(await state(done)).toBe('PAID')
+      expect(await balance(T.buyA)).toBe(901)
+
+      const unpaid = await repairWon(repairBody(), [4000])
+      await ok('POST', `${C}/${unpaid}/cancel`, T.cust, { reason: 'Cancelled while waiting for the shop' })
+      expect(await state(unpaid)).toBe('DUE')
+      expect(await refunds(unpaid)).toHaveLength(0)
+      expect(await balance(T.buyA)).toBe(901)
+    })
+
+    it('a cancel from before the start date is never refunded by the sweep (no back-pay of old deals)', async () => {
+      const id = await repairWon(repairBody(), [4000])
+      await wallet(T.buyA, 1000)
+      await payLead(id)
+      process.env.LEAD_REFUND_FROM = new Date(Date.now() + 3600_000).toISOString()   // "this shipped an hour from now"
+      try {
+        await ok('POST', `${C}/${id}/cancel`, T.cust, { reason: 'Changed my mind' })
+        const svc = await import('../../src/modules/deal-fees/deal-fees.service.js')
+        await svc.refundLeads(); await svc.reconcileDeal(id)
+        await ok('GET', F, T.buyA)   // opening the fees page runs reconcile too
+        expect(await state(id)).toBe('PAID')
+        expect(await balance(T.buyA)).toBe(901)
+        expect(await refunds(id)).toHaveLength(0)
+      } finally {
+        process.env.LEAD_REFUND_FROM = '2000-01-01T00:00:00Z'
+        await q(`UPDATE deal_charges SET lead_status = 'WAIVED' WHERE deal_id = $1`, [id])   // keep this old deal out of the next tests' sweeps
+      }
+    })
+
+    it('a decline whose job has already moved on to COMPLETED is still refunded — exactly once', async () => {
+      const id = await repairWon(repairBody(), [4000])
+      await wallet(T.buyA, 1000)
+      await payLead(id)
+      // as if the refund right after the decline had failed: the job went on (phone returned → completed) before any sweep ran
+      await q(`INSERT INTO repair_events (request_id, kind, label, from_status, to_status) VALUES ($1, 'ESTIMATE_REJECTED', 'Estimate rejected', 'ESTIMATE_SENT', 'ESTIMATE_REJECTED')`, [id])
+      await q(`UPDATE repair_requests SET status = 'COMPLETED' WHERE id = $1`, [id])
+      const svc = await import('../../src/modules/deal-fees/deal-fees.service.js')
+      await Promise.all([svc.refundLeads(), svc.refundLeads({ dealId: id })])
+      await svc.refundLeads()
+      expect(await state(id)).toBe('REFUNDED')
+      expect(await balance(T.buyA)).toBe(1000)
+      expect(await refunds(id)).toHaveLength(1)
+    })
+
+    it('a fee paid online (Razorpay) is refunded to the wallet as well', async () => {
+      const id = await repairWon(repairBody(), [4000])
+      const charge = (await ok('GET', F, T.buyA)).items.find((c) => c.dealId === id)
+      await q(`UPDATE deal_charges SET lead_status = 'PAID', lead_paid_at = NOW() WHERE id = $1`, [charge.id])
+      await q(`INSERT INTO deal_charge_events (charge_id, action, amount, actor_id, note) VALUES ($1,'LEAD_PAID',99,$2,'RAZORPAY pay_x')`, [charge.id, T.buyA.id])
+      const before = await balance(T.buyA)
+      await ok('POST', `${C}/${id}/cancel`, T.cust, { reason: 'Changed my mind' })
+      expect(await balance(T.buyA)).toBe(before + 99)
     })
   })
 

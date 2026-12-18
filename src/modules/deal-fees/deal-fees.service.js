@@ -14,6 +14,9 @@ import { getClient, query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { pingVendors } from '../../utils/vendor-live.js'
 import { cleanSlabs, commissionFor, commissionTotal, leadFee, scaleTo } from './deal-fees.engine.js'
+import { WalletRepository } from '../wallet/wallet.repository.js'
+
+const walletRepo = new WalletRepository()
 
 export const SECTIONS = ['SELL', 'REPAIR', 'BULK_REPAIR', 'AUCTION', 'DEMAND']
 export const SECTION_LABEL = { SELL: 'Sell requests', REPAIR: 'Repair requests', BULK_REPAIR: 'Bulk repair', AUCTION: 'Auctions', DEMAND: 'Demand (vendor to vendor)', PRODUCT: 'Product orders' }
@@ -149,6 +152,101 @@ export async function assertUnlocked(dealId, vendorId) {
 /** The customer's side of the same lock: its chosen vendor has not paid yet, so there is nothing to do but wait. */
 export const awaitingVendor = async (dealId, vendorId) => Boolean(vendorId && await lockedCharge(dealId, vendorId))
 
+/**
+ * Same question for a page of deals at once: `[{ id, vendorId }]` → the Set of deal ids whose chosen vendor
+ * has not paid its lead fee yet (used to hide the vendor from the customer on list screens).
+ */
+export async function awaitingDeals(deals) {
+  const list = (deals || []).filter((d) => d.id && d.vendorId)
+  if (!list.length) return new Set()
+  const { rows } = await query(
+    `SELECT c.deal_id FROM deal_charges c JOIN deal_fee_settings s ON s.section = c.section
+      WHERE c.deal_id = ANY($1::uuid[]) AND c.vendor_id = ANY($2::uuid[]) AND c.lead_status = 'DUE' AND c.cancelled_at IS NULL AND s.enabled`,
+    [list.map((d) => d.id), [...new Set(list.map((d) => d.vendorId))]])
+  const byDeal = new Map(list.map((d) => [d.id, d.vendorId]))
+  const out = new Set()
+  for (const r of rows) out.add(r.deal_id)
+  // a charge of another vendor on the same deal must not count (only the chosen vendor's lock matters)
+  const { rows: mine } = await query(
+    `SELECT c.deal_id, c.vendor_id FROM deal_charges c WHERE c.deal_id = ANY($1::uuid[]) AND c.lead_status = 'DUE' AND c.cancelled_at IS NULL`, [list.map((d) => d.id)])
+  for (const m of mine) if (byDeal.get(m.deal_id) !== m.vendor_id) out.delete(m.deal_id)
+  return out
+}
+
+// ── automatic lead-fee refund ───────────────────────────────────────────
+
+/** A repair that ends this way ended because the customer cancelled or declined it (or Dealkr refused it): the paid lead fee goes back. */
+const REFUND_EVENTS = ['CANCELLED', 'ESTIMATE_REJECTED', 'REJECTED']
+
+/**
+ * Only deals that ended AT OR AFTER this moment are refunded — the owner asked for refunds from now on, so older cancelled
+ * deals are never paid out by the sweep. Override with LEAD_REFUND_FROM (an ISO date); read on every run so tests can move it.
+ */
+const REFUND_FROM_DEFAULT = '2026-12-18T13:30:00Z'
+export const refundFrom = () => {
+  const d = new Date(process.env.LEAD_REFUND_FROM || REFUND_FROM_DEFAULT)
+  return Number.isNaN(d.getTime()) ? new Date(REFUND_FROM_DEFAULT) : d
+}
+
+/** The wallet that paid a lead fee (the user who paid it), or the shop's owner login when that is not on record. */
+async function feeWalletOwner(chargeId, vendorId) {
+  const { rows: ev } = await query(
+    `SELECT actor_id FROM deal_charge_events WHERE charge_id = $1 AND action = 'LEAD_PAID' AND actor_id IS NOT NULL ORDER BY id DESC LIMIT 1`, [chargeId])
+  if (ev[0]?.actor_id) return ev[0].actor_id
+  const { rows } = await query(
+    `SELECT user_id FROM vendor_users WHERE vendor_id = $1 AND is_active AND deleted_at IS NULL ORDER BY created_at LIMIT 1`, [vendorId])
+  return rows[0]?.user_id || null
+}
+
+/** Give one paid lead fee back to the vendor's Dealkr wallet. Runs once: the status flips PAID → REFUNDED in the same transaction as the credit. */
+async function refundOne(chargeId) {
+  const { rows: pre } = await query('SELECT vendor_id, lead_status FROM deal_charges WHERE id = $1', [chargeId])
+  if (!pre[0] || pre[0].lead_status !== 'PAID') return null
+  const userId = await feeWalletOwner(chargeId, pre[0].vendor_id)
+  if (!userId) throw new Error('no wallet owner found for the vendor')
+  await walletRepo.getOrCreate(userId)
+  const done = await tx(async (client) => {
+    const { rows: [c] } = await client.query('SELECT * FROM deal_charges WHERE id = $1 FOR UPDATE', [chargeId])
+    if (!c || c.lead_status !== 'PAID' || !(Number(c.lead_fee) > 0)) return null
+    const wallet = await walletRepo.getForUpdate(client, userId)
+    if (!wallet) throw new Error('wallet missing')
+    await client.query(`UPDATE deal_charges SET lead_status = 'REFUNDED', updated_at = NOW() WHERE id = $1`, [chargeId])
+    await walletRepo.credit(client, wallet.id, Number(c.lead_fee), `Dealkr lead fee refunded ${c.deal_code}`.slice(0, 200), chargeId, { subType: 'REFUND', sourceId: chargeId })
+    await addEvent(client, chargeId, 'LEAD_REFUNDED', c.lead_fee, null, 'The repair was cancelled or the price declined — refunded to the Dealkr wallet')
+    return { vendorId: c.vendor_id, code: c.deal_code, fee: Number(c.lead_fee), dealId: c.deal_id }
+  })
+  if (done) {
+    pingVendors([done.vendorId], {
+      kind: 'fees', push: true, title: `Lead fee refunded: ${inr(done.fee)}`,
+      body: `${done.code} was cancelled or the customer declined the price. ${inr(done.fee)} is back in your Dealkr wallet.`,
+      data: { event: 'fees:lead_refunded', chargeId, dealId: done.dealId },
+    })
+  }
+  return done
+}
+
+/**
+ * Refund every paid lead fee of a repair deal that ended without the work (customer cancelled, declined the price, or
+ * Dealkr rejected it) from refundFrom() onward. Safe to run any number of times: a refunded fee is never refunded again. Never throws.
+ */
+export async function refundLeads({ vendorId = null, dealId = null } = {}) {
+  try {
+    // Keyed off the cancel / decline EVENT (not the request's current status): a declined job moves on to "ready for delivery" and
+    // "completed", and a refund that failed the first time must still be retried then. Deals that ended before refundFrom() are left alone.
+    const { rows } = await query(
+      `SELECT c.id FROM deal_charges c
+        WHERE c.section IN ('REPAIR', 'BULK_REPAIR') AND c.lead_status = 'PAID' AND c.lead_fee > 0
+          AND EXISTS (SELECT 1 FROM repair_events e WHERE e.request_id = c.deal_id AND e.kind = ANY($3::text[]) AND e.created_at >= $4)
+          AND ($1::uuid IS NULL OR c.vendor_id = $1) AND ($2::uuid IS NULL OR c.deal_id = $2)
+        ORDER BY c.updated_at LIMIT 100`, [vendorId, dealId, REFUND_EVENTS, refundFrom()])
+    for (const { id } of rows) {
+      try { await refundOne(id) } catch (err) { logger.error({ err: err.message, chargeId: id }, 'lead fee refund failed — will retry on the next sweep') }
+    }
+  } catch (err) {
+    logger.error({ err: err.message }, 'lead fee refund sweep failed')
+  }
+}
+
 export const AWAITING_MESSAGE = 'We are connecting you. This can take a few hours — we will tell you when you can continue.'
 
 /** Route guard for a customer's own request: no next step while waiting for the vendor. Reading and cancelling stay open. */
@@ -213,6 +311,7 @@ async function closeCharge(chargeId) {
 
 /** Move finished deals to "commission due" and closed deals out of the way. Safe to run any number of times. */
 export async function reconcile({ vendorId = null, dealId = null } = {}) {
+  await refundLeads({ vendorId, dealId })   // a cancelled / declined repair gives the paid lead fee back first
   const { rows } = await query(
     `SELECT c.*,
             sr.status AS sell_status, sr.assigned_vendor_id AS sell_vendor, COALESCE(sr.payout_amount, sr.final_price) AS sell_amount,

@@ -11,7 +11,7 @@
  *
  * @module modules/repairs/repairs.service
  */
-import { createCharge, leadViews, reconcileDeal, awaitingVendor } from '../deal-fees/deal-fees.service.js'
+import { createCharge, leadViews, reconcileDeal, awaitingVendor, awaitingDeals } from '../deal-fees/deal-fees.service.js'
 import { deviceAmounts } from '../deal-fees/deal-fees.engine.js'
 import { redactContacts } from '../../utils/contact-redact.js'
 import { getClient, query } from '../../config/database.js'
@@ -315,6 +315,23 @@ function hideCustomer(out) {
   return out
 }
 
+/**
+ * The customer's mirror of hideCustomer: while the chosen shop has not paid its lead fee, the customer must not learn who it is —
+ * no name, technician, phone or address, on any screen or in the timeline (older app builds included, because this is the API).
+ */
+export function hideVendor(out, vendorName = null) {
+  out.serviceCenter = null
+  out.technician = null
+  out.technicianPhone = null
+  const scrub = (t) => (vendorName && typeof t === 'string' ? t.split(vendorName).join('the shop') : t)
+  if (Array.isArray(out.timeline)) {
+    out.timeline = out.timeline.map((e) => ({ ...e, label: ['ACCEPTED', 'ASSIGNED'].includes(e.kind) ? 'Offer accepted' : scrub(e.label) }))
+  }
+  if (out.note) out.note = scrub(out.note)
+  out.awaitingVendor = true
+  return out
+}
+
 function serialize(r, { actor, items = [], quotes = [], payments = [], events = [], media = [] } = {}) {
   const customerView = actor?.kind === 'CUSTOMER'
   const today = new Date().toISOString().slice(0, 10)
@@ -413,7 +430,10 @@ async function loadDetail(r, actor) {
       if (out.selectedOffer) out.selectedOffer.note = redactContacts(out.selectedOffer.note)
     }
   }
-  if (actor.kind === 'CUSTOMER') out.awaitingVendor = await awaitingVendor(r.id, r.assigned_vendor_id)
+  if (actor.kind === 'CUSTOMER') {
+    out.awaitingVendor = await awaitingVendor(r.id, r.assigned_vendor_id)
+    if (out.awaitingVendor) hideVendor(out, r.vendor_name)
+  }
   if (r.assigned_vendor_id) {
     const { rows: un } = await query(`SELECT COUNT(*)::int AS n FROM repair_messages WHERE request_id = $1 AND sender_role = $2 AND read_at IS NULL`, [r.id, actor.kind === 'CUSTOMER' ? 'VENDOR' : 'CUSTOMER'])
     out.unreadMessages = un[0].n
@@ -477,10 +497,12 @@ export async function list(actor, f = {}) {
   const { rows: first } = ids.length ? await query(`SELECT DISTINCT ON (request_id) request_id, brand, model FROM repair_items WHERE request_id = ANY($1) ORDER BY request_id, line_no`, [ids]) : { rows: [] }
   const firstBy = new Map(first.map((i) => [i.request_id, i]))
   const leads = actor.kind === 'VENDOR' ? await leadViews(ids, actor.vendorId) : new Map()
+  const waiting = actor.kind === 'CUSTOMER' ? await awaitingDeals(rows.map((r) => ({ id: r.id, vendorId: r.assigned_vendor_id }))) : new Set()
   const view = (r) => {
     const out = serialize(r, { actor })
     const lead = leads.get(r.id)
     if (lead) out.lead = lead
+    if (waiting.has(r.id)) return hideVendor(out, r.vendor_name)
     return lead?.locked ? hideCustomer(out) : out
   }
   return {
@@ -581,7 +603,7 @@ export const reject = (actor, id, reason) => tx(async (client) => {
   const r = await lock(client, id, actor)
   await moveTo(client, r, 'REJECTED', actor, 'Request rejected', { decision_note: note }, { reason: note })
   return note
-}).then((note) => { notifyRepair('REJECTED', id, { reason: note }); return getManage(actor, id) })
+}).then(async (note) => { await reconcileDeal(id); notifyRepair('REJECTED', id, { reason: note }); return getManage(actor, id) })
 
 export const assign = (actor, id, { vendorId, technicianId, price, priceNote }) => tx(async (client) => {
   platformOnly(actor)
@@ -608,7 +630,7 @@ export const cancel = (actor, id, reason) => tx(async (client) => {
   const r = await lock(client, id, actor)
   // Once the device has arrived it must go back through an estimate rejection or a failure, so nothing is lost.
   await moveTo(client, r, 'CANCELLED', actor, 'Request cancelled', { decision_note: note }, { reason: note })
-}).then(() => { notifyRepair('CANCELLED', id, { skipCustomer: actor.kind === 'CUSTOMER' }); return getManage(actor, id) })
+}).then(async () => { await reconcileDeal(id); notifyRepair('CANCELLED', id, { skipCustomer: actor.kind === 'CUSTOMER' }); return getManage(actor, id) })
 
 export const receiveDevice = (actor, id) => tx(async (client) => {
   staffOnly(actor)
@@ -743,7 +765,8 @@ export const rejectEstimate = (actor, id, reason) => tx(async (client) => {
   await client.query(`UPDATE repair_quotes SET status = 'REJECTED', decided_by = $2, decided_at = NOW(), decision_note = $3 WHERE request_id = $1 AND status IN ('SENT','APPROVED')`, [id, actor.userId, note])
   await moveTo(client, r, 'ESTIMATE_REJECTED', actor, 'Estimate rejected — device to be returned', { approved_total: fee, advance_required: 0, decision_note: note }, { reason: note, diagnosticFee: fee })
   return { vendorId: r.assigned_vendor_id, code: r.code, note }
-}).then((o) => {
+}).then(async (o) => {
+  await reconcileDeal(id)   // the customer declined the price: the shop's paid lead fee goes back to its wallet
   // The shop must know straight away that the phone is coming back to the customer.
   if (o?.vendorId) {
     pingVendors([o.vendorId], {

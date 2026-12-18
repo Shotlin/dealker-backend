@@ -1,5 +1,6 @@
 import { buildApp } from './app.js'
 import { startVendorGeoReconcile } from './utils/vendor-geo-reconcile.js'
+import { refundLeads } from './modules/deal-fees/deal-fees.service.js'
 import { startCatalogChangeListener, stopCatalogChangeListener } from './utils/catalog-change-listener.js'
 import { env } from './config/env.js'
 import { testConnection, closePool } from './config/database.js'
@@ -76,6 +77,11 @@ const start = async () => {
 
     // A vendor's saved map pin and their shop's pin must agree (every "nearby" feature reads the shop's); heals + clears caches.
     startVendorGeoReconcile()
+
+    // Safety net: a lead fee paid for a repair the customer then cancelled / declined always goes back to the vendor's wallet
+    // (the cancel itself triggers it at once; this catches anything that was missed). Idempotent — a refunded fee is never refunded twice.
+    setTimeout(() => refundLeads(), 30_000).unref?.()
+    setInterval(() => refundLeads(), 5 * 60 * 1000).unref?.()
 
     // Start campaign scheduler poller
     startCampaignScheduler()

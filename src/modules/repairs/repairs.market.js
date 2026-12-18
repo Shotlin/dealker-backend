@@ -521,11 +521,13 @@ export async function listOffers(actor, requestId, { sort = 'best' } = {}) {
       WHERE o.request_id = $1 ${staff ? '' : `AND o.status IN ('OPEN','SELECTED') AND (o.valid_until > NOW() OR o.status = 'SELECTED')`}`,
     [requestId, detail.location?.lat ?? null, detail.location?.lng ?? null])
   const fees = !staff && await feesOn(detail)
-  let list = rows.map((o) => serializeOffer(fees ? { ...o, note: redactContacts(o.note) } : o, {
-    vendor: {
+  let list = rows.map((o) => serializeOffer(fees || (detail.awaitingVendor && !staff) ? { ...o, note: redactContacts(o.note) } : o, {
+    // The chosen shop stays anonymous until it has paid its lead fee: no name, address, rating or notes that could identify it.
+    vendor: detail.awaitingVendor && !staff && o.status === 'SELECTED' ? {
+      id: o.vendor_id, name: 'Repair shop', shopName: 'Repair shop', address: null, rating: null, ratingCount: 0, completedRepairs: 0,
+    } : {
       id: o.vendor_id, name: o.vendor_name, shopName: o.shop_name || o.vendor_name,
-      // where the chosen shop is stays hidden until it has paid its lead fee
-      address: detail.awaitingVendor && o.status === 'SELECTED' ? null : o.shop_address || null,
+      address: o.shop_address || null,
       rating: o.rating != null ? Number(o.rating) : null, ratingCount: o.rating_count, completedRepairs: o.completed_repairs,
       ...(staff ? { phone: o.vendor_phone } : {}),
     },
@@ -851,7 +853,7 @@ export async function tracking(actor, requestId) {
     returnReason: returned ? (reason?.meta?.reason ?? r.note ?? null) : null, returnCause: returned ? (reason?.kind ?? null) : null,
     note: r.note ?? null,
     pickupSlot: r.pickupSlot, appointmentAt: r.appointmentAt,
-    serviceCenter: v[0] ? { id: r.serviceCenterId, name: v[0].name, phone: actor.kind === 'CUSTOMER' && await lockedCharge(requestId, r.serviceCenterId) ? null : v[0].phone, technician: r.technician } : null,
+    serviceCenter: v[0] && !(actor.kind === 'CUSTOMER' && r.awaitingVendor) ? { id: r.serviceCenterId, name: v[0].name, phone: actor.kind === 'CUSTOMER' && await lockedCharge(requestId, r.serviceCenterId) ? null : v[0].phone, technician: r.technician } : null,
     steps,
     amount: { approvedTotal: r.money.approvedTotal, amountPaid: r.money.amountPaid, amountDue: r.money.amountDue },
     warrantyUntil: r.warrantyUntil, rating: r.rating,
