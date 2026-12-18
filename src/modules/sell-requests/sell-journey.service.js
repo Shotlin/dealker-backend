@@ -986,6 +986,8 @@ async function build(r, { forCustomer }) {
   const p = pk[0]
   const qc = qcr[0]
   const out = {
+    // True only once the seller accepted an offer (never for an open request): apps show the deal panel only then.
+    accepted: Boolean(r.accepted_offer_id && r.assigned_vendor_id),
     stage: r.stage, status: r.status, nextAction: nextAction(r, qc, p), steps, ended,
     estimate: { min: num(r.estimate_min), max: num(r.estimate_max), quote: num(r.quote) },
     offersCloseAt: iso(r.offers_close_at), imeiVerifiedAt: iso(r.imei_verified_at),
@@ -1038,7 +1040,7 @@ export async function getManageJourney(actor, id) {
     throw new SellError('NOT_FOUND', 'Sell request not found', 404)
   }
   const view = await build(r, { forCustomer: false })
-  if (actor.kind === 'VENDOR' && r.assigned_vendor_id !== actor.vendorId) { view.payments = undefined; view.payout = null; view.vendorPayment = undefined; view.buyer = null }
+  if (actor.kind === 'VENDOR' && r.assigned_vendor_id !== actor.vendorId) { view.accepted = false; view.payments = undefined; view.payout = null; view.vendorPayment = undefined; view.buyer = null }
   // Where the customer is (and their UPI id, which is often their number) stays hidden until the lead fee is paid.
   if (actor.kind === 'VENDOR' && (await vendorPrivacy(actor, [r]))(r).hidden) {
     if (view.fulfilment) view.fulfilment = { ...view.fulfilment, address: null, note: redactContacts(view.fulfilment.note) }

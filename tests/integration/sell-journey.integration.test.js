@@ -846,9 +846,12 @@ d('sell journey', () => {
       const before = {}
       for (const t of ['pending', 'progress', 'completed', 'declined']) before[t] = (await list(T.buyB, t)).data.counts
       const l = await listed({ offerA: 39000, offerB: 41000 })
+      // an open request carries a journey view, but nothing is accepted (apps must show the offer form)
+      expect((await call('GET', `${M}/${l.id}`, T.buyA)).data.journey.accepted).toBe(false)
       const offers = (await call('GET', `${S}/${l.id}/offers`, T.cust)).data.offers
       const b = offers.find((o) => o.vendorId === T.buyB.vendorId)
       expect((await call('POST', `${S}/${l.id}/offers/${b.id}/accept`, T.cust)).status).toBe(200)
+      expect((await call('GET', `${M}/${l.id}`, T.buyB)).data.journey.accepted).toBe(true)
       // buyB won: accepted tab; buyA lost: declined tab, not accepted
       const ids = async (who, t) => (await list(who, t)).data.items.map((x) => x.id)
       expect(await ids(T.buyB, 'progress')).toContain(l.id)
