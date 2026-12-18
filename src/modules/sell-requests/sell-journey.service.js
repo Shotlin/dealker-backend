@@ -175,7 +175,7 @@ export async function listOffersForCustomer(userId, id) {
     `SELECT o.*, v.name AS vendor_name, s.city, s.rating, s.shop_name, s.address
        FROM sell_request_offers o JOIN vendors v ON v.id = o.vendor_id
        LEFT JOIN LATERAL (SELECT MIN(name) AS shop_name, MIN(city) AS city, COALESCE(MAX(seller_rating), 0) AS rating,
-                                 MIN(concat_ws(', ', address_line1, city, pincode)) AS address
+                                 MIN(concat_ws(', ', address_line1, address_line2, city, state, pincode)) AS address
                             FROM shops WHERE vendor_id = o.vendor_id AND deleted_at IS NULL AND is_active) s ON TRUE
       WHERE o.request_id = $1 AND o.status IN ('OPEN', 'ACCEPTED') ORDER BY o.amount DESC, o.created_at`, [id])
   const { rows: un } = await query(
@@ -284,7 +284,7 @@ export const bookFulfilment = (userId, id, input = {}) => tx(async (client) => {
   let address = null, pincode = null, lat = null, lng = null, date = null, win = null
   if (mode === 'IN_STORE') {
     const { rows: [shop] } = await client.query(
-      `SELECT concat_ws(', ', s.address_line1, s.city, s.pincode) AS address FROM shops s
+      `SELECT concat_ws(', ', s.address_line1, s.address_line2, s.city, s.state, s.pincode) AS address FROM shops s
         WHERE s.vendor_id = $1 AND s.deleted_at IS NULL AND s.is_active ORDER BY s.created_at LIMIT 1`, [r.assigned_vendor_id])
     if (!shop?.address) throw new SellError('FULFILMENT_UNAVAILABLE', 'This buyer has no store address on file — choose “Meet in person” instead', 409)
   }
@@ -977,7 +977,7 @@ async function build(r, { forCustomer }) {
     query('SELECT * FROM sell_payments WHERE request_id = $1 ORDER BY created_at', [r.id]),
     query('SELECT * FROM sell_request_qc WHERE request_id = $1', [r.id]),
     r.assigned_vendor_id ? query(
-      `SELECT v.name, v.phone, s.name AS shop, concat_ws(', ', s.address_line1, s.city, s.pincode) AS address
+      `SELECT v.name, v.phone, s.name AS shop, concat_ws(', ', s.address_line1, s.address_line2, s.city, s.state, s.pincode) AS address
          FROM vendors v LEFT JOIN LATERAL (SELECT * FROM shops WHERE vendor_id = v.id AND deleted_at IS NULL AND is_active ORDER BY created_at LIMIT 1) s ON TRUE WHERE v.id = $1`, [r.assigned_vendor_id]) : { rows: [] },
   ])
   const first = new Map()
