@@ -12,7 +12,8 @@ const wrap = (fn) => async (req, reply) => {
     // 502/503 are deliberate (payment gateway down / refund could not be sent): show their message instead of a generic error
     if (e?.statusCode && (e.statusCode < 500 || [502, 503].includes(e.statusCode))) {
       const wallet = e.required != null ? { required: e.required, balance: e.balance, shortfall: e.shortfall } : {}
-      return reply.code(e.statusCode).send({ success: false, message: e.message, code: e.code, ...wallet })
+      const priceChanged = e.code === 'PRICE_CHANGED' && e.data ? { data: e.data } : {}
+      return reply.code(e.statusCode).send({ success: false, message: e.message, code: e.code, ...wallet, ...priceChanged })
     }
     throw e
   }
@@ -79,13 +80,13 @@ export async function vendorB2bRoutes(fastify) {
     wrap(async (req) => ({ success: true, data: await b2b.wholesaleDetail(req.vendorId, req.params.id) })))
   fastify.post('/wholesale/:id/order', {
     preHandler: pre,
-    schema: { params: { type: 'object', properties: { id: uuid }, required: ['id'] }, body: { type: 'object', required: ['quantity'], properties: { quantity: { type: 'integer', minimum: 1, maximum: 100000 }, unitNos: { type: 'array', maxItems: 500, items: { type: 'integer', minimum: 1 } } }, additionalProperties: false } },
-  }, wrap(async (req, reply) => reply.code(201).send({ success: true, data: await b2b.wholesaleBuy(req.params.id, req.body.quantity, actor(req), req.body.unitNos) })))
+    schema: { params: { type: 'object', properties: { id: uuid }, required: ['id'] }, body: { type: 'object', required: ['quantity'], properties: { quantity: { type: 'integer', minimum: 1, maximum: 100000 }, unitNos: { type: 'array', maxItems: 500, items: { type: 'integer', minimum: 1 } }, expectedUnitPrice: { type: 'number', minimum: 0 } }, additionalProperties: false } },
+  }, wrap(async (req, reply) => reply.code(201).send({ success: true, data: await b2b.wholesaleBuy(req.params.id, req.body.quantity, actor(req), req.body.unitNos, { expectedUnitPrice: req.body.expectedUnitPrice }) })))
   // Razorpay Checkout for one or many wholesale orders (the cart pays once)
   fastify.post('/pay/razorpay/order', {
     preHandler: pre,
-    schema: { body: { type: 'object', required: ['requirementIds'], properties: { requirementIds: { type: 'array', items: uuid, minItems: 1, maxItems: 25 }, partial: { type: 'boolean' } }, additionalProperties: false } },
-  }, wrap(async (req) => ({ success: true, data: await b2b.razorpayOrder(req.body.requirementIds, actor(req), { partial: req.body.partial === true }) })))
+    schema: { body: { type: 'object', required: ['requirementIds'], properties: { requirementIds: { type: 'array', items: uuid, minItems: 1, maxItems: 25 }, partial: { type: 'boolean' }, expectedAmount: { type: 'number', minimum: 0 } }, additionalProperties: false } },
+  }, wrap(async (req) => ({ success: true, data: await b2b.razorpayOrder(req.body.requirementIds, actor(req), { partial: req.body.partial === true, expectedAmount: req.body.expectedAmount }) })))
   fastify.post('/pay/razorpay/verify', {
     preHandler: pre,
     schema: { body: { type: 'object', required: ['razorpayOrderId', 'razorpayPaymentId', 'razorpaySignature'], properties: { razorpayOrderId: { type: 'string', maxLength: 64 }, razorpayPaymentId: { type: 'string', maxLength: 64 }, razorpaySignature: { type: 'string', maxLength: 128 } }, additionalProperties: false } },

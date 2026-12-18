@@ -19,9 +19,10 @@ export class CartController {
 
   /** GET /summary */
   async getSummary(request, reply) {
-    const summary = await this.billSummaryService.getBillSummary(request.user.id, null, {
+    const summary = await this.billSummaryService.getBillSummary(request.user.id, request.query?.addressId || null, {
       quickDeliverySelected: Boolean(request.query?.quickDeliverySelected),
       priceMode: request.query?.priceMode,
+      couponCode: request.query?.couponCode || null,
     })
     return reply.code(200).send(success(summary, 'Bill summary fetched'))
   }
@@ -107,10 +108,9 @@ export class CartController {
 
   /** POST /validate */
   async validate(request, reply) {
-    const result = await this.service.validateCart(
-      request.user.id,
-      request.body?.priceMode || request.query?.priceMode
-    )
+    const mode = request.body?.priceMode || request.query?.priceMode
+    const result = await this.service.validateCart(request.user.id, mode)
+    result.cartVersion = await this.service.cartVersion(request.user.id, mode)
     return reply.code(200).send(success(result, 'Cart validated'))
   }
 

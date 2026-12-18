@@ -79,11 +79,54 @@ export class CartService {
    */
   async getCart(userId, priceMode = 'retail') {
     const mode = normalizePriceMode(priceMode)
+    // Read the version BEFORE the contents: if a write lands in between, the version we
+    // report is older than the items, so the client sees "stale" and refetches (never the reverse).
+    const cartVersion = await this._currentVersion(userId, mode)
     const cartItems = await this.repo.getCart(userId, mode)
     if (cartItems.length === 0) {
-      return this._emptyEnriched(userId, mode)
+      return this._emptyEnriched(userId, mode, cartVersion)
     }
-    return this._enrichCart(userId, cartItems, mode)
+    return this._enrichCart(userId, cartItems, mode, cartVersion)
+  }
+
+  /**
+   * Serialise every read-modify-write of one customer's cart (per price mode).
+   * Falls back to running unlocked for repositories without a lock (unit-test fakes).
+   */
+  async _locked(userId, priceMode, fn) {
+    if (typeof this.repo.withLock === 'function') {
+      return this.repo.withLock(userId, normalizePriceMode(priceMode), fn)
+    }
+    return fn()
+  }
+
+  /** Public: the current cart version (used by /cart/validate so the app learns the version it validated). */
+  async cartVersion(userId, priceMode = 'retail') {
+    return this._currentVersion(userId, priceMode)
+  }
+
+  async _currentVersion(userId, priceMode) {
+    return typeof this.repo.getVersion === 'function'
+      ? this.repo.getVersion(userId, normalizePriceMode(priceMode))
+      : 0
+  }
+
+  async addItem(userId, input = {}) {
+    return this._locked(userId, input.priceMode, () => this._addItemUnlocked(userId, input))
+  }
+
+  async updateItem(userId, productId, quantity, shopId = null, shopProductId = null, priceMode = 'retail') {
+    return this._locked(userId, priceMode, () =>
+      this._updateItemUnlocked(userId, productId, quantity, shopId, shopProductId, priceMode))
+  }
+
+  async removeItem(userId, productId, shopId = null, shopProductId = null, priceMode = 'retail') {
+    return this._locked(userId, priceMode, () =>
+      this._removeItemUnlocked(userId, productId, shopId, shopProductId, priceMode))
+  }
+
+  async validateCart(userId, priceMode = 'retail') {
+    return this._locked(userId, priceMode, () => this._validateCartUnlocked(userId, priceMode))
   }
 
   // ────────────────────────────────────────────────────────
@@ -263,7 +306,7 @@ export class CartService {
    * the shop when there is exactly one available shop for the product
    * across the user's allocations. Multiple shops → CART_SHOP_REQUIRED.
    */
-  async addItem(userId, { productId = null, shopId = null, shopProductId = null, quantity, priceMode = 'retail' }) {
+  async _addItemUnlocked(userId, { productId = null, shopId = null, shopProductId = null, quantity, priceMode = 'retail' }) {
     const mode = normalizePriceMode(priceMode)
     const qty = Number(quantity)
     if (!Number.isInteger(qty) || qty <= 0) {
@@ -384,7 +427,7 @@ export class CartService {
    * rejected with CART_ITEM_AMBIGUOUS so we never update sibling options
    * by accident.
    */
-  async updateItem(userId, productId, quantity, shopId = null, shopProductId = null, priceMode = 'retail') {
+  async _updateItemUnlocked(userId, productId, quantity, shopId = null, shopProductId = null, priceMode = 'retail') {
     const mode = normalizePriceMode(priceMode)
     const qty = Number(quantity)
     if (!Number.isInteger(qty) || qty <= 0) {
@@ -522,7 +565,7 @@ export class CartService {
    * by the new optional `shopProductId`. Ambiguous matches are rejected
    * with CART_ITEM_AMBIGUOUS so sibling options are never deleted.
    */
-  async removeItem(userId, productId, shopId = null, shopProductId = null, priceMode = 'retail') {
+  async _removeItemUnlocked(userId, productId, shopId = null, shopProductId = null, priceMode = 'retail') {
     const mode = normalizePriceMode(priceMode)
     let resolvedProductId = productId
     let resolvedShopId = shopId
@@ -585,8 +628,10 @@ export class CartService {
    */
   async clearCart(userId, priceMode = 'retail') {
     const mode = normalizePriceMode(priceMode)
-    await this.repo.clearCart(userId, mode)
-    await this.repo.clearExtras(userId, mode)
+    await this._locked(userId, mode, async () => {
+      await this.repo.clearCart(userId, mode)
+      await this.repo.clearExtras(userId, mode)
+    })
     await markCartCleared({ userId, priceMode: mode, fastify: this.fastify })
   }
 
@@ -603,7 +648,7 @@ export class CartService {
    * The cart in Redis is rewritten with only the validated items so a
    * subsequent retry by the customer reflects the current reality.
    */
-  async validateCart(userId, priceMode = 'retail') {
+  async _validateCartUnlocked(userId, priceMode = 'retail') {
     const mode = normalizePriceMode(priceMode)
     const cartItems = await this.repo.getCart(userId, mode)
     if (cartItems.length === 0) {
@@ -715,15 +760,18 @@ export class CartService {
 
     // Persist validated items back to Redis (drops failed entries so the
     // user's next view shows the current cart state).
-    await this.repo.saveCart(
-      userId,
-      validItems.map((i) => ({
-        productId: i.productId,
-        shopId: i.shopId,
-        quantity: i.quantity,
-      })),
-      mode
-    )
+    const validated = validItems.map((i) => ({
+      productId: i.productId,
+      shopId: i.shopId,
+      quantity: i.quantity,
+    }))
+    // Only a real change (a line dropped) counts as a new cart version — a clean validate
+    // at checkout must not invalidate the version the customer's bill was priced for.
+    const changed =
+      validated.length !== cartItems.length ||
+      validated.some((v, i) => v.productId !== cartItems[i].productId ||
+        v.shopId !== cartItems[i].shopId || v.quantity !== cartItems[i].quantity)
+    await this.repo.saveCart(userId, validated, mode, { bump: changed })
 
     const groupedByShop = new Map()
     for (const item of validItems) {
@@ -746,7 +794,8 @@ export class CartService {
   // Helpers
   // ────────────────────────────────────────────────────────
 
-  async _emptyEnriched(userId, priceMode = 'retail') {
+  async _emptyEnriched(userId, priceMode = 'retail', cartVersion = undefined) {
+    if (cartVersion === undefined) cartVersion = await this._currentVersion(userId, priceMode)
     const [tipAmount, deliveryInstructions] = await Promise.all([
       this.repo.getTip(userId, priceMode),
       this.repo.getInstructions(userId, priceMode),
@@ -761,12 +810,15 @@ export class CartService {
       deliveryInstructions,
       priceMode,
       shopGroups: [],
+      cartVersion,
     }
   }
 
   /** Enrich raw cart items with current product data for display. */
-  async _enrichCart(userId, cartItems, priceMode = 'retail') {
-    if (cartItems.length === 0) return this._emptyEnriched(userId, priceMode)
+  async _enrichCart(userId, cartItems, priceMode = 'retail', cartVersion = undefined) {
+    // Mutations call this inside the cart lock, so reading the version here is consistent with what they just wrote.
+    if (cartVersion === undefined) cartVersion = await this._currentVersion(userId, priceMode)
+    if (cartItems.length === 0) return this._emptyEnriched(userId, priceMode, cartVersion)
 
     const [rows, tipAmount, deliveryInstructions] = await Promise.all([
       this.repo.findShopProductsForCart(userId, cartItems),
@@ -850,6 +902,7 @@ export class CartService {
       deliveryInstructions,
       priceMode,
       shopGroups,
+      cartVersion,
     }
   }
 

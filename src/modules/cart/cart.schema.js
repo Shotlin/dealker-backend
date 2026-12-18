@@ -65,6 +65,7 @@ const cartResponse = {
         tipAmount:            { type: 'number' },
         deliveryInstructions: { type: ['string', 'null'] },
         priceMode:            { type: 'string', enum: ['retail', 'wholesale'] },
+        cartVersion:          { type: 'integer' },
         shopGroups:           { type: 'array', items: shopGroupResponse },
       },
     },
@@ -173,6 +174,7 @@ export const validateCartSchema = {
             items:    { type: 'array' },
             subtotal: { type: 'number' },
             warnings: { type: 'array', items: { type: 'string' } },
+            cartVersion: { type: 'integer' },
           },
         },
       },
@@ -208,6 +210,9 @@ export const getCartSummarySchema = {
     type: 'object',
     properties: {
       quickDeliverySelected: { type: 'boolean', default: false },
+      addressId: { type: 'string' },
+      couponCode: { type: 'string', maxLength: 50 },
+      priceMode: { type: 'string' },
     },
   },
   response: {

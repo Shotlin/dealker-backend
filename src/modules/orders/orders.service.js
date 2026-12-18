@@ -16,6 +16,7 @@ import { pingVendors } from '../../utils/vendor-live.js'
 import { getClient } from '../../config/database.js'
 import { CartRepository } from '../cart/cart.repository.js'
 import { CartService } from '../cart/cart.service.js'
+import { BillSummaryService } from '../cart/bill-summary.service.js'
 import { markCartConverted } from '../abandoned-carts/abandoned-carts.hooks.js'
 import { AddressesRepository } from '../addresses/addresses.repository.js'
 import { ShopProductsRepository } from '../shop-products/shop-products.repository.js'
@@ -58,6 +59,7 @@ export class OrdersService {
     this.deliveryCalendarService = deps?.deliveryCalendarService || null
     this.paymentSettingsService = deps?.paymentSettingsService || deps?.configService || null
     this.billSummaryService = deps?.billSummaryService || null
+    this._pricingService = null
     this.cartRepo = deps?.cartRepository || new CartRepository()
     this.cartService = deps?.cartService || new CartService(this.cartRepo)
     this.addressRepo = deps?.addressesRepository || new AddressesRepository()
@@ -92,6 +94,16 @@ export class OrdersService {
         logger.info({ customerId, clientOrderRef: payload.clientOrderRef }, 'placeOrder: idempotent replay, returning existing order(s)')
         return { order: existing[0], orders: existing }
       }
+    }
+
+    // Optional (older app builds don't send them): the cart version + total the customer last saw.
+    const expectedCartVersion = payload.cartVersion != null ? Number(payload.cartVersion) : null
+    const expectedTotal = payload.expectedTotal != null ? Number(payload.expectedTotal) : null
+    const versionBefore = typeof this.cartRepo.getVersion === 'function'
+      ? await this.cartRepo.getVersion(customerId, priceMode)
+      : null
+    if (expectedCartVersion != null && versionBefore != null && expectedCartVersion !== versionBefore) {
+      throw await this._priceChanged(customerId, payload, priceMode, { reason: 'CART_CHANGED', expectedTotal })
     }
 
     const validation = await this.cartService.validateCart(customerId, priceMode)
@@ -182,9 +194,25 @@ export class OrdersService {
       walletBalance = Number(wallet?.balance || 0)
     }
 
-    // Per-shop-group pricing. Delivery/platform fee stay the existing flat
-    // estimate (a separate, already-documented gap from TotalsEngine —
-    // out of scope here); coupon discount and the wallet slice are new.
+    // ── Price the whole cart with the SAME function the cart bill uses (fees, GST, tip, coupon, exchange).
+    const bill = await this._pricing().getBillSummary(customerId, payload.addressId, {
+      quickDeliverySelected: !!payload.quickDeliverySelected,
+      priceMode,
+      couponResult,
+    })
+    const pricing = bill.pricing || {}
+    const cartMoved =
+      (versionBefore != null && Number(bill.cartVersion) !== versionBefore) ||
+      Math.abs(Number(bill.itemTotal?.discounted ?? NaN) - combinedSubtotal) > 0.001
+    if (cartMoved) {
+      throw await this._priceChanged(customerId, payload, priceMode, { reason: 'CART_CHANGED', couponResult, expectedTotal })
+    }
+    const billTotal = Number(bill.totalPayable)
+    if (expectedTotal != null && Math.abs(billTotal - expectedTotal) > 0.001) {
+      throw await this._priceChanged(customerId, payload, priceMode, { reason: 'TOTAL_CHANGED', couponResult, expectedTotal })
+    }
+
+    const feeByShop = new Map((pricing.perShop || []).map((f) => [f.shopId, f]))
     const groupCharges = groups.map(([shopId, cartItems]) => {
       const items = cartItems.map((line) => ({
         productId: line.productId,
@@ -207,26 +235,30 @@ export class OrdersService {
         discountPercent: line.discountPercent ? Number(line.discountPercent) : 0,
       }))
       const subtotal = Number(items.reduce((sum, item) => sum + item.total, 0).toFixed(2))
-      const deliveryFee = couponFreeDelivery ? 0 : (subtotal >= 499 ? 0 : 25)
-      const platformFee = 5
-      return { shopId, items, subtotal, deliveryFee, platformFee }
+      const f = feeByShop.get(shopId) || {}
+      const deliveryFee = Number(f.deliveryFee || 0)
+      const platformFee = Number(f.platformFee || 0)
+      // handling + small-cart + surge + packaging
+      const otherFees = Number((Number(f.handlingFee || 0) + Number(f.smallCartFee || 0) + Number(f.surgeFee || 0) + Number(f.packagingFee || 0)).toFixed(2))
+      return { shopId, items, subtotal, deliveryFee, platformFee, otherFees }
     })
 
     const discountShares = this._splitProportional(couponDiscount, groupCharges.map((g) => g.subtotal))
     groupCharges.forEach((g, i) => {
       g.discount = discountShares[i]
-      g.payableBeforeWallet = Number((g.subtotal - g.discount + g.deliveryFee + g.platformFee).toFixed(2))
+      g.payableBeforeWallet = Number((g.subtotal - g.discount + g.deliveryFee + g.platformFee + g.otherFees).toFixed(2))
     })
 
-    const combinedPayableBeforeWallet = Number(
-      groupCharges.reduce((sum, g) => sum + g.payableBeforeWallet, 0).toFixed(2)
-    )
+    // Order-level charges (quick-delivery surcharge, GST, tip) live on the parent order only.
+    const combinedPayableBeforeWallet = Number(pricing.preExchangeTotal)
 
-    // ── Exchange (trade-in) credit — resolved by the SAME function the cart bill uses, so the order can never
-    // deduct more (or less) than the customer was shown. Platform-funded: the vendor's item price,
-    // commission and payout are untouched (the settlement books the full item subtotal); only the customer pays less.
+    // ── Exchange (trade-in) credit — the bill already deducted it (same resolver); here we only need the entries
+    // to freeze against the order. Platform-funded: vendor price/commission/payout untouched.
     const exchangeResolved = await orderExchanges.resolveForCart(customerId, allCartItems, { priceMode })
-    const exchangeCredit = Math.min(exchangeResolved.total, Math.max(0, combinedPayableBeforeWallet))
+    const exchangeCredit = Number(pricing.exchangeCredit || 0)
+    if (Math.abs(Math.min(exchangeResolved.total, Math.max(0, combinedPayableBeforeWallet)) - exchangeCredit) > 0.001) {
+      throw await this._priceChanged(customerId, payload, priceMode, { reason: 'EXCHANGE_CHANGED', couponResult, expectedTotal })
+    }
     const exchangeByProduct = new Map(exchangeResolved.entries.map((e) => [e.productId, e]))
     groupCharges.forEach((g) => {
       g.exchangeCredit = Number(g.items.reduce((sum, it) => sum + (exchangeByProduct.get(it.productId)?.credit || 0), 0).toFixed(2))
@@ -284,6 +316,17 @@ export class OrdersService {
       paymentPlan = 'PARTIAL'
     }
 
+    // Final guard on what is actually collected now: the remainder after wallet + points (full payment / COD), or the
+    // advance (partial). Both are optional — the app sends them only when it knows the exact number its Pay button showed.
+    const expectedPayable = payload.expectedPayable != null ? Number(payload.expectedPayable) : null
+    const expectedAdvance = payload.expectedAdvance != null ? Number(payload.expectedAdvance) : null
+    if (!isPartial && expectedPayable != null && Math.abs(expectedPayable - combinedPayable) > 0.001) {
+      throw await this._priceChanged(customerId, payload, priceMode, { reason: 'PAYABLE_CHANGED', couponResult, expectedTotal: expectedPayable })
+    }
+    if (isPartial && expectedAdvance != null && Math.abs(expectedAdvance - advanceAmount) > 0.001) {
+      throw await this._priceChanged(customerId, payload, priceMode, { reason: 'ADVANCE_CHANGED', couponResult, expectedTotal: expectedAdvance })
+    }
+
     const client = await getClient()
     const created = []
     const sellerOrders = []
@@ -311,6 +354,10 @@ export class OrdersService {
         pointsRedeemed,
         deliveryFee: Number(groupCharges.reduce((s, g) => s + g.deliveryFee, 0).toFixed(2)),
         platformFee: Number(groupCharges.reduce((s, g) => s + g.platformFee, 0).toFixed(2)),
+        // handling + small-cart + surge + packaging + quick-delivery: stored so the parts always add up to the total
+        handlingFee: Number((groupCharges.reduce((s, g) => s + g.otherFees, 0) + Number(pricing.quickDeliverySurcharge || 0)).toFixed(2)),
+        taxAmount: Number(pricing.gst || 0),
+        tipAmount: Number(pricing.tip || 0),
         totalPayable: combinedPayable,
         paymentMethod: payload.paymentMethod,
         paymentStatus: walletCoversInFull ? 'PAID' : 'PENDING',
@@ -542,6 +589,53 @@ export class OrdersService {
   }
 
   /** Splits `amount` across `weights`' proportional shares in paise, summing back to exactly `amount` (largest-remainder method). */
+  /**
+   * The ONE pricing source: the same BillSummaryService GET /cart/summary uses.
+   * (Falls back to a service built from this order service's own cart deps.)
+   */
+  _pricing() {
+    if (this.billSummaryService) return this.billSummaryService
+    if (!this._pricingService) {
+      this._pricingService = new BillSummaryService({
+        cartService: this.cartService,
+        cartRepository: this.cartRepo,
+        paymentSettingsService: this.paymentSettingsService || undefined,
+        couponsService: this.couponsService,
+      })
+    }
+    return this._pricingService
+  }
+
+  /**
+   * 409 PRICE_CHANGED — the customer confirmed one price, the server would charge another (or the cart changed).
+   * Nothing has been created yet. The response carries the fresh bill so the app can show it and ask again.
+   */
+  async _priceChanged(customerId, payload, priceMode, { reason, couponResult = null, expectedTotal = null }) {
+    let bill = null
+    try {
+      bill = await this._pricing().getBillSummary(customerId, payload.addressId, {
+        quickDeliverySelected: !!payload.quickDeliverySelected,
+        priceMode,
+        couponResult,
+        couponCode: couponResult ? null : (payload.couponCode || null),
+      })
+    } catch (err) {
+      logger.warn({ err: err.message, customerId }, 'placeOrder: could not build fresh bill for PRICE_CHANGED')
+    }
+    const err = new Error('The price changed since you last looked. Please review the new total and confirm again.')
+    err.statusCode = 409
+    err.code = 'PRICE_CHANGED'
+    err.data = {
+      reason,
+      expectedTotal: expectedTotal ?? null,
+      newTotal: bill ? Number(bill.totalPayable) : null,
+      cartVersion: bill ? Number(bill.cartVersion) : null,
+      bill,
+    }
+    logger.warn({ customerId, reason, expectedTotal, newTotal: err.data.newTotal }, 'placeOrder refused: PRICE_CHANGED')
+    return err
+  }
+
   _splitProportional(amount, weights) {
     const total = weights.reduce((sum, w) => sum + w, 0)
     if (amount <= 0 || total <= 0) {

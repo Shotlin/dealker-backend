@@ -120,6 +120,7 @@ export async function auctionsRoutes(fastify) {
     preHandler: auth,
     schema: { params: idParams, body: { type: 'object', properties: {
       addressId: { type: 'string', format: 'uuid' }, paymentMethod: { type: 'string', enum: ['WALLET', 'ONLINE'] }, notes: { type: 'string', maxLength: 500 },
+      expectedAmount: { type: 'number', minimum: 0 },
     } } },
   }, wrap(async (request) => ({
     success: true, data: await checkout(request.user.id, request.params.id, request.body),

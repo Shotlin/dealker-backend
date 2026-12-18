@@ -52,11 +52,11 @@ async function errorHandlerPlugin(fastify) {
 
     // Known HTTP errors
     if (statusCode < 500 && isTrustedAuthStatus) {
-      return reply.code(statusCode).send({
-        success: false,
-        message,
-        code: code || 'ERROR',
-      })
+      const body = { success: false, message, code: code || 'ERROR' }
+      // The fresh bill a service attaches on purpose to 409 PRICE_CHANGED (deliberately limited to that code:
+      // third-party errors can carry unrelated `data` that must never be echoed).
+      if (code === 'PRICE_CHANGED' && error.data && typeof error.data === 'object') body.data = error.data
+      return reply.code(statusCode).send(body)
     }
 
     if (statusCode < 500) {

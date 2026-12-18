@@ -151,9 +151,9 @@ export class OrdersRepository {
         delivery_fee, platform_fee, tax_amount, shipping_charge, total_payable,
         payment_method, payment_status, coupon_code, delivery_address,
         delivery_notes, estimated_delivery, wallet_amount, wallet_debited, client_order_ref,
-        payment_plan, advance_amount, amount_paid, amount_due
+        payment_plan, advance_amount, amount_paid, amount_due, handling_fee, tip_amount
       ) VALUES (
-        $1,$2,NULL,TRUE,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28
+        $1,$2,NULL,TRUE,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30
       )
       RETURNING *`,
       [
@@ -169,6 +169,7 @@ export class OrdersRepository {
         data.walletAmount || 0, !!data.walletDebited, data.clientOrderRef || null,
         data.paymentPlan || 'FULL_ONLINE', data.advanceAmount || 0,
         data.amountPaid || 0, data.amountDue || 0,
+        data.handlingFee || 0, data.tipAmount || 0,
       ]
     )
     await client.query(

@@ -9,6 +9,8 @@ import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import * as orderExchanges from '../order-exchanges/order-exchanges.service.js'
 import { resolvePartial } from '../partial-payment/partial-payment.service.js'
+import { CouponsService } from '../coupons/coupons.service.js'
+import { CouponsRepository } from '../coupons/coupons.repository.js'
 
 /**
  * Bill summary service — computes the complete cart bill breakdown for
@@ -35,7 +37,9 @@ export class BillSummaryService {
     totalsEngine = null,
     paymentSettingsService = null,
     cartMilestonesService = null,
+    couponsService = null,
   } = {}) {
+    this._couponsService = couponsService
     this.cartRepository = cartRepository ?? new CartRepository()
     this.cartService = cartService ?? new CartService(this.cartRepository)
     this.feeSettingsService = feeSettingsService ?? new FeeSettingsService()
@@ -50,17 +54,54 @@ export class BillSummaryService {
    * @param {string} userId
    * @param {string|null} [addressId] - optional selected address; defaults to the user's default address
    */
-  async getBillSummary(userId, addressId = null, { quickDeliverySelected = false, priceMode = 'retail' } = {}) {
+  get couponsService() {
+    if (!this._couponsService) this._couponsService = new CouponsService(new CouponsRepository())
+    return this._couponsService
+  }
+
+  /**
+   * THE pricing function. GET /cart/summary and POST /orders both call this, so the amount shown
+   * and the amount charged can never come from two different formulas.
+   *
+   * @param {object} [opts]
+   * @param {string} [opts.couponCode]   validated here (read-only) unless `couponResult` is supplied
+   * @param {object} [opts.couponResult] an already-validated CouponsService.validate() result (placeOrder passes its own)
+   */
+  async getBillSummary(userId, addressId = null, {
+    quickDeliverySelected = false,
+    priceMode = 'retail',
+    couponCode = null,
+    couponResult = null,
+  } = {}) {
     const cart = await this.cartService.getCart(userId, priceMode)
+    // cartService.getCart reads the version BEFORE the items, so this version is never newer than the items priced.
+    const cartVersion = Number(cart.cartVersion) || 0
     const paymentConfig = await this.paymentSettingsService.getConfig()
     if (!cart.items || cart.items.length === 0) {
-      return this._emptyBill(paymentConfig)
+      return { ...this._emptyBill(paymentConfig), cartVersion }
     }
 
     const itemTotalDiscounted = this._round(cart.subtotal)
     const itemTotalOriginal = this._round(cart.totalMrp || cart.subtotal)
     const mrpDiscount = this._round(Math.max(0, itemTotalOriginal - itemTotalDiscounted))
     const tipAmount = this._toNumber(cart.tipAmount)
+
+    // Coupon — same CouponsService.validate() placeOrder uses.
+    let coupon = null
+    if (couponResult) {
+      coupon = couponResult
+    } else if (couponCode) {
+      try {
+        coupon = await this.couponsService.validate(userId, couponCode, itemTotalDiscounted, cart.items)
+      } catch (err) {
+        coupon = { valid: false, message: err.message, code: 'COUPON_INVALID' }
+      }
+    }
+    const couponApplies = !!(coupon && coupon.valid)
+    const couponDiscountAmt = couponApplies
+      ? this._round(Math.min(Math.max(0, this._toNumber(coupon.discount)), itemTotalDiscounted))
+      : 0
+    const couponFreeDelivery = couponApplies && !!coupon.freeDelivery
 
     // Resolve delivery coordinates + per-shop distances.
     const address = await this._resolveAddress(userId, addressId)
@@ -99,6 +140,10 @@ export class BillSummaryService {
     let primaryDistanceKm = null
     let primaryStoreName = null
     let amountToUnlock = 0
+    const forceFreeDelivery = firstTimeOfferFreeDelivery || couponFreeDelivery
+    // Single discount slot total: auto first-time offer (currently always 0) + validated coupon.
+    const discountTotal = this._round(firstTimeOfferDiscount + couponDiscountAmt)
+    const perShop = []
 
     for (const group of shopGroups) {
       const meta = shopMeta.get(group.shopId) || {}
@@ -113,7 +158,17 @@ export class BillSummaryService {
         itemsSubtotal: group.subtotal,
         distanceKm,
         storeName: meta.name || group.shopName || null,
-        forceFreeDelivery: firstTimeOfferFreeDelivery,
+        forceFreeDelivery,
+      })
+      perShop.push({
+        shopId: group.shopId,
+        subtotal: this._round(group.subtotal),
+        deliveryFee: breakdown.deliveryFee,
+        handlingFee: breakdown.handlingFee,
+        platformFee: breakdown.platformFee,
+        smallCartFee: breakdown.smallCartFee,
+        surgeFee: breakdown.surgeFee,
+        packagingFee: breakdown.packagingFee,
       })
 
       deliveryFee = this._round(deliveryFee + breakdown.deliveryFee)
@@ -142,12 +197,12 @@ export class BillSummaryService {
       config,
       itemsSubtotal: itemTotalDiscounted,
       itemDiscount: mrpDiscount,
-      couponDiscount: firstTimeOfferDiscount,
+      couponDiscount: discountTotal,
       distanceKm: primaryDistanceKm,
       tipAmount,
       storeName: primaryStoreName,
       quickDeliverySelected,
-      forceFreeDelivery: firstTimeOfferFreeDelivery,
+      forceFreeDelivery,
     })
 
     // Override the aggregate's per-fee numbers with the summed per-shop values
@@ -180,7 +235,7 @@ export class BillSummaryService {
     // stale single-shop tax figure would under/over-charge on any
     // multi-shop cart.
     const preTaxTotal = this._round(
-      Math.max(0, itemTotalDiscounted - firstTimeOfferDiscount + feesTotal)
+      Math.max(0, itemTotalDiscounted - discountTotal + feesTotal)
     )
     const gstAmount = config.gst_enabled
       ? this._round((preTaxTotal * this._toNumber(config.gst_rate)) / 100)
@@ -195,9 +250,10 @@ export class BillSummaryService {
       logger.warn({ userId, err: err.message }, 'Exchange resolver failed for cart summary — no exchange applied')
     }
     const exchangeCredit = exchangeResolved.total
-    const toPayFinal = this._round(
-      Math.max(0, itemTotalDiscounted - firstTimeOfferDiscount + feesTotal + gstAmount + tipAmount - exchangeCredit)
+    const preExchangeTotal = this._round(
+      Math.max(0, itemTotalDiscounted - discountTotal + feesTotal + gstAmount + tipAmount)
     )
+    const toPayFinal = this._round(Math.max(0, preExchangeTotal - exchangeCredit))
     const toPayOriginal = this._round(
       itemTotalOriginal + deliveryFeeOriginal + handlingFee + platformFee + smallCartFee + surgeFee + packagingFee + quickDeliverySurcharge + gstAmount + tipAmount
     )
@@ -300,7 +356,7 @@ export class BillSummaryService {
       // Flutter app overlays that discount on top of / in place of this one
       // (single discount slot — a manual coupon takes priority, matching
       // OrdersService.placeOrder()'s rule).
-      couponDiscount: firstTimeOfferDiscount,
+      couponDiscount: discountTotal,
       tipAmount,
       toPay: {
         original: toPayOriginal,
@@ -346,6 +402,28 @@ export class BillSummaryService {
         description: config.small_cart_fee_description || 'Applied to small orders.',
       },
       totalPayable: toPayFinal,
+      // Version of the cart this bill priced + the exact total, so the app can drop a bill that is older than its cart
+      // and send both back with POST /orders (the server refuses with 409 PRICE_CHANGED when either differs).
+      cartVersion,
+      coupon: coupon
+        ? {
+            code: couponCode || null,
+            valid: couponApplies,
+            discount: couponDiscountAmt,
+            freeDelivery: couponFreeDelivery,
+            message: couponApplies ? null : (coupon.message || 'This coupon could not be applied.'),
+          }
+        : null,
+      // Order-level breakdown placeOrder stores (per shop where the engine charges per shop).
+      pricing: {
+        perShop,
+        quickDeliverySurcharge,
+        gst: gstAmount,
+        tip: tipAmount,
+        discount: discountTotal,
+        preExchangeTotal,
+        exchangeCredit: this._round(Math.min(exchangeCredit, preExchangeTotal)),
+      },
       // Trade-in credit deducted from totalPayable (null when none). Items say which old device on which product.
       exchange: orderExchanges.billBlock(exchangeResolved),
       paymentMethods: this._buildPaymentMethods(paymentConfig, toPayFinal, codBlockedItems),

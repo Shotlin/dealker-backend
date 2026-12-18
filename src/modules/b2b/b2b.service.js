@@ -547,7 +547,7 @@ export const b2b = {
    * listed price, awarded at once) so escrow, dispatch, receipt, disputes and commission all work unchanged. The buyer then
    * pays from the Dealkr wallet via `/requirements/:id/pay`. Nothing is broadcast to other vendors.
    */
-  async wholesaleBuy(listingId, quantity, actor, unitNos = null) {
+  async wholesaleBuy(listingId, quantity, actor, unitNos = null, { expectedUnitPrice = null } = {}) {
     const qty = Number(quantity)
     if (!Number.isInteger(qty) || qty < 1) throw err(400, 'Enter a whole number of units', 'VALIDATION_ERROR')
     const buyer = (await query(`SELECT status FROM vendors WHERE id=$1`, [actor.vendorId])).rows[0]
@@ -555,6 +555,12 @@ export const b2b = {
     const l = await this.wholesaleDetail(actor.vendorId, listingId)
     if (qty < l.moq) throw err(400, `Minimum order is ${l.moq} units`, 'BELOW_MOQ')
     if (qty > l.stock) throw err(409, `Only ${l.stock} units are in stock`, 'OUT_OF_STOCK')
+    // Price guard (optional so older app builds keep working): the buyer confirmed this unit price on screen.
+    // If the seller changed it since, refuse — before anything is reserved or created — and send the live price.
+    if (expectedUnitPrice != null && Math.abs(round2(expectedUnitPrice) - round2(l.wholesale_price)) > 0.001) {
+      throw err(409, 'The price changed since you added this to your cart. Please review the new price.', 'PRICE_CHANGED',
+        { data: { listingId, expectedUnitPrice: round2(expectedUnitPrice), unitPrice: round2(l.wholesale_price), quantity: qty, total: round2(l.wholesale_price * qty) } })
+    }
     // Used / refurbished / open-box stock is bought device by device: reserve the chosen (or first available) devices first.
     let devices = null
     if (l.condition && l.condition !== 'NEW') {
@@ -608,7 +614,7 @@ export const b2b = {
 
   // ── Razorpay Checkout for wholesale purchases ───────────────────────────
   /** Start (or resume) one Razorpay Checkout for the unpaid orders of the given requirements (all must be the caller's). */
-  async razorpayOrder(requirementIds, actor, { partial = false } = {}) {
+  async razorpayOrder(requirementIds, actor, { partial = false, expectedAmount = null } = {}) {
     if (!onlinePaymentsReady()) throw err(503, 'Online payments are not available right now', 'PAYMENTS_UNAVAILABLE')
     const ids = [...new Set((requirementIds || []).map(String).filter((i) => UUID_RE.test(i)))]
     if (!ids.length || ids.length > 25) throw err(400, 'Choose the orders you want to pay for', 'VALIDATION_ERROR')
@@ -626,6 +632,11 @@ export const b2b = {
       const pend = (await query(`SELECT * FROM b2b_orders WHERE requirement_id = ANY($1) AND status = 'PENDING_PAYMENT'`, [ids])).rows
       const adv = await advances({ query }, pend)
       amount = round2([...adv.values()].reduce((a, b) => a + b, 0))
+    }
+    // Price guard (optional): the amount the buyer saw on "Pay ₹X". A different amount is never charged silently.
+    if (expectedAmount != null && Math.abs(round2(expectedAmount) - amount) > 0.001) {
+      throw err(409, 'The amount to pay changed. Please review it and confirm again.', 'PRICE_CHANGED',
+        { data: { expectedAmount: round2(expectedAmount), amount, partial: !!partial, requirementIds: ids } })
     }
     const open = (await query(
       `SELECT * FROM b2b_razorpay_orders WHERE vendor_id = $1 AND status = 'CREATED' AND partial = $4 AND amount = $2

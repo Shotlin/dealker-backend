@@ -10,6 +10,15 @@ const CART_INSTRUCTIONS_PREFIX = 'cart-instructions:'
 // without changing the cart JSON blob's shape — a cart has no
 // updated_at/last_activity field of its own, only the Redis TTL.
 const CART_ACTIVITY_ZSET = 'cart-activity'
+// Monotonic per-user+priceMode counter bumped on every real cart-content change
+// (add / update / remove / clear / validate-that-dropped-lines). A bill or an
+// order request that carries a different version was priced for a different cart.
+const CART_VERSION_PREFIX = 'cart-ver:'
+const CART_LOCK_PREFIX = 'cart-lock:'
+const CART_LOCK_TTL_MS = 10000
+const CART_LOCK_WAIT_MS = 8000
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const RELEASE_LOCK_LUA = `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end`
 
 function normalizePriceMode(value) {
   return value === 'wholesale' ? 'wholesale' : 'retail'
@@ -75,7 +84,7 @@ export class CartRepository {
    * Save entire cart to Redis. Caller must pass the new array shape
    * `{ productId, shopId, quantity }`.
    */
-  async saveCart(userId, items, priceMode = 'retail') {
+  async saveCart(userId, items, priceMode = 'retail', { bump = true } = {}) {
     const normalized = (items || [])
       .filter((i) => i && i.productId && i.shopId && i.quantity > 0)
       .map((i) => ({
@@ -90,6 +99,7 @@ export class CartRepository {
       CART_TTL
     )
     await redis.zadd(CART_ACTIVITY_ZSET, Date.now(), userId)
+    return bump ? this.bumpVersion(userId, priceMode) : this.getVersion(userId, priceMode)
   }
 
   /**
@@ -98,6 +108,58 @@ export class CartRepository {
   async clearCart(userId, priceMode = 'retail') {
     await redis.del(cartKey(userId, priceMode))
     await redis.zrem(CART_ACTIVITY_ZSET, userId)
+    return this.bumpVersion(userId, priceMode)
+  }
+
+  /** Current cart version (0 when the cart has never been written). */
+  async getVersion(userId, priceMode = 'retail') {
+    const v = await redis.get(cartExtraKey(CART_VERSION_PREFIX, userId, priceMode))
+    const n = Number(v)
+    return Number.isFinite(n) && n > 0 ? n : 0
+  }
+
+  /** Atomically increment the cart version; returns the new value. */
+  async bumpVersion(userId, priceMode = 'retail') {
+    const key = cartExtraKey(CART_VERSION_PREFIX, userId, priceMode)
+    const v = await redis.incr(key)
+    await redis.expire(key, CART_TTL * 4)
+    return Number(v)
+  }
+
+  /**
+   * Run `fn` while holding a short per-user+priceMode Redis lock so two quick cart
+   * writes can never interleave their read-modify-write (the "lost update" bug).
+   * Waits up to ~8 s for the lock; the lock itself expires after 10 s so a crashed
+   * request can never wedge a cart.
+   */
+  async withLock(userId, priceMode, fn) {
+    const key = cartExtraKey(CART_LOCK_PREFIX, userId, priceMode)
+    const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const deadline = Date.now() + CART_LOCK_WAIT_MS
+    let acquired = false
+    while (!acquired) {
+      const ok = await redis.set(key, token, 'PX', CART_LOCK_TTL_MS, 'NX')
+      if (ok === 'OK') {
+        acquired = true
+        break
+      }
+      if (Date.now() >= deadline) {
+        const err = new Error('Your cart is busy — please try again.')
+        err.statusCode = 409
+        err.code = 'CART_BUSY'
+        throw err
+      }
+      await sleep(15 + Math.floor(Math.random() * 20))
+    }
+    try {
+      return await fn()
+    } finally {
+      try {
+        await redis.eval(RELEASE_LOCK_LUA, 1, key, token)
+      } catch {
+        // lock expires on its own
+      }
+    }
   }
 
   /**

@@ -48,7 +48,7 @@ async function businessAddressId(client, userId) {
   return ins[0].id
 }
 
-export async function checkout(userId, auctionId, { addressId, paymentMethod = 'WALLET', notes = null }) {
+export async function checkout(userId, auctionId, { addressId, paymentMethod = 'WALLET', notes = null, expectedAmount = null }) {
   if (!['WALLET', 'ONLINE'].includes(paymentMethod)) {
     throw new AuctionError('INVALID_PAYMENT_METHOD', 'Pay from your wallet or online', 400)
   }
@@ -80,6 +80,11 @@ export async function checkout(userId, auctionId, { addressId, paymentMethod = '
     const channel = a.audience === 'B2B' ? 'B2B' : 'B2C'
     const feeCredit = Number(a.fee_credit)
     const amountDue = Number(a.amount_due)
+    // Price guard (optional so older apps keep working): the amount the winner saw on the pay sheet.
+    if (expectedAmount != null && toPaise(expectedAmount) !== toPaise(amountDue)) {
+      throw new AuctionError('PRICE_CHANGED', 'The amount to pay changed. Please review it and confirm again.', 409,
+        { data: { expectedAmount: Number(expectedAmount), amount_due: amountDue } })
+    }
     const payWithWallet = paymentMethod === 'WALLET'
 
     // wallet tender (atomic: same guarded UPDATE the normal checkout uses)

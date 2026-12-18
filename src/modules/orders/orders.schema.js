@@ -39,6 +39,13 @@ export const PlaceMobileOrderSchema = {
     // mobile app retries that exact same attempt. See
     // OrdersService#placeOrder's doc comment.
     clientOrderRef: { type: 'string', format: 'uuid' },
+    // Price guard (optional so older app builds keep working): the cart version and bill total the customer
+    // saw on the last screen. If either differs from what the server would charge now → 409 PRICE_CHANGED.
+    cartVersion: { type: 'integer', minimum: 0 },
+    expectedTotal: { type: 'number', minimum: 0 },
+    // What the Pay button actually showed: the remainder after wallet/points (COD / full online) or the advance (PARTIAL).
+    expectedPayable: { type: 'number', minimum: 0 },
+    expectedAdvance: { type: 'number', minimum: 0 },
   },
   additionalProperties: false,
 }
