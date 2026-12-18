@@ -971,15 +971,16 @@ const UPDATE_STAGES = ['RECEIVED', 'DIAGNOSING', 'WAITING_FOR_PARTS', 'REPAIR_IN
 const ISSUE_STATUSES = ['STARTED', 'DONE', 'NOT_NEEDED']
 const CHECK_RESULTS = ['PASS', 'LOW', 'ISSUE']
 
-/** Device-check rows ("Screen — pass", "Battery — low"): at most 20, plain keys, one of three results. */
+/** Device-check rows ("Screen — pass", "Battery — low"): at most 80 (quick check + optional full QC), plain keys, one of three results, optional section name. */
 function cleanChecks(raw) {
   if (raw == null) return null
-  if (!Array.isArray(raw) || raw.length > 20) throw new RepairError('VALIDATION', 'Device check has too many rows', 422)
+  if (!Array.isArray(raw) || raw.length > 80) throw new RepairError('VALIDATION', 'Device check has too many rows', 422)
   return raw.map((c, n) => {
     const key = text(c?.key, 40).toUpperCase().replace(/[^A-Z0-9_]/g, '_')
     if (!key) throw new RepairError('VALIDATION', `Check ${n + 1}: name is missing`, 422)
     if (!CHECK_RESULTS.includes(c.result)) throw new RepairError('VALIDATION', `Check ${n + 1}: choose pass, low or issue`, 422)
-    return { key, label: text(c.label, 60) || key, result: c.result }
+    const group = text(c.group, 40)
+    return { key, label: text(c.label, 60) || key, result: c.result, ...(group ? { group } : {}) }
   })
 }
 
