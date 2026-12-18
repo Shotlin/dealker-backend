@@ -13,6 +13,7 @@ import { logger } from '../../config/logger.js'
 import { ShopProductsRepository } from '../shop-products/shop-products.repository.js'
 import * as orderExchanges from '../order-exchanges/order-exchanges.service.js'
 import { announceOrderStatusById } from '../orders/order-events.js'
+import { planCancelRefund, processCancelRefunds } from '../orders/order-refund.js'
 import { assertInvoiceAttached, stripInvoicePath } from '../invoices/order-invoice.js'
 
 const shopProductsRepo = new ShopProductsRepository()
@@ -303,6 +304,11 @@ export class SellerOrdersService {
         `SELECT 1 FROM seller_orders WHERE order_id = $1 AND status <> 'CANCELLED' LIMIT 1`,
         [current.order_id]
       )
+      if (left.length) {
+        // Only this vendor's part is cancelled: give back that part's share of what the customer paid.
+        const planned = await planCancelRefund(client, { orderId: current.order_id, sellerOrderId: current.id, wholeOrder: false, reason: reason || 'Cancelled by seller' })
+        refundRequired = planned.length > 0
+      }
       if (!left.length) {
         const { rows: parent } = await client.query(
           `SELECT status, payment_status FROM orders WHERE id = $1 FOR UPDATE`, [current.order_id]
@@ -318,28 +324,9 @@ export class SellerOrdersService {
             [current.order_id, o.status, actorId, reason || 'Cancelled by seller']
           )
           parentCancelled = true
-          // Wallet money goes straight back (idempotent per order); gateway money still needs a refund from finance.
-          const { rows: po } = await client.query(
-            `SELECT customer_id, wallet_amount, amount_paid FROM orders WHERE id = $1`, [current.order_id]
-          )
-          const walletBack = Number(po[0]?.wallet_amount || 0)
-          if (walletBack > 0 && po[0]?.customer_id) {
-            const { rows: done } = await client.query(
-              `SELECT 1 FROM wallet_transactions WHERE reference_id = $1 AND sub_type = 'REFUND' AND description LIKE 'Order cancelled by seller%' LIMIT 1`,
-              [String(current.order_id)]
-            )
-            if (!done[0]) {
-              await client.query('INSERT INTO wallets (user_id, balance) VALUES ($1, 0) ON CONFLICT (user_id) DO NOTHING', [po[0].customer_id])
-              const { rows: w } = await client.query('SELECT id FROM wallets WHERE user_id = $1 FOR UPDATE', [po[0].customer_id])
-              const up = await client.query('UPDATE wallets SET balance = balance + $1, updated_at = NOW() WHERE id = $2 RETURNING balance', [walletBack, w[0].id])
-              await client.query(
-                `INSERT INTO wallet_transactions (wallet_id, type, amount, description, reference_id, balance_after, sub_type, order_id)
-                 VALUES ($1, 'CREDIT', $2, 'Order cancelled by seller — wallet amount refunded', $3, $4, 'REFUND', $5)`,
-                [w[0].id, walletBack, String(current.order_id), up.rows[0].balance, current.order_id]
-              )
-            }
-          }
-          refundRequired = Number(po[0]?.amount_paid || 0) > 0
+          // Everything the customer paid (wallet + original payment method) is refunded automatically.
+          const planned = await planCancelRefund(client, { orderId: current.order_id, sellerOrderId: current.id, wholeOrder: true, reason: reason || 'Cancelled by seller' })
+          refundRequired = planned.length > 0
         }
       }
       await client.query('COMMIT')
@@ -349,7 +336,10 @@ export class SellerOrdersService {
     } finally {
       client.release()
     }
-    if (refundRequired) logger.warn({ orderId: current.order_id, sellerOrderId: current.id }, 'Seller cancelled a prepaid order — refund must be issued')
+    if (refundRequired) {
+      logger.info({ orderId: current.order_id, sellerOrderId: current.id }, 'Seller cancelled a prepaid order — refunding the customer automatically')
+      await processCancelRefunds(current.order_id)
+    }
     const row = await this.getById(current.id, vendorId)
     return { ...row, parent_cancelled: parentCancelled, refund_required: refundRequired }
   }

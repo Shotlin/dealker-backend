@@ -5,6 +5,7 @@
  * @module modules/orders/orders.service
  */
 
+import { planCancelRefund, processCancelRefunds } from './order-refund.js'
 import { hasPaidOnline } from '../../utils/payment-state.js'
 import { orderDelivered } from '../../utils/live-alerts.js'
 import { resolvePartial } from '../partial-payment/partial-payment.service.js'
@@ -875,6 +876,16 @@ export class OrdersService {
 
     const updatedOrder = await this.repository.updateOrderStatus(orderId, nextStatus)
     await this.repository.logStatusTransition(orderId, order.status, nextStatus, actorId, notes)
+    if (nextStatus === 'CANCELLED') {
+      // Prepaid money goes back to the customer automatically.
+      const rc = await getClient()
+      try {
+        await rc.query('BEGIN')
+        await planCancelRefund(rc, { orderId, wholeOrder: true, reason: notes || 'Order cancelled' })
+        await rc.query('COMMIT')
+      } catch (e) { await rc.query('ROLLBACK').catch(() => {}); logger.error({ err: e.message, orderId }, 'Could not plan the refund for a cancelled order') } finally { rc.release() }
+      await processCancelRefunds(orderId)
+    }
     await this.repository.logAudit(orderId, actorId, 'TRANSITION_STATUS', { from: order.status, to: nextStatus, notes })
 
     // Auto-create fulfilment tasks when entering PICKING or PACKING

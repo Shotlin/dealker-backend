@@ -1,4 +1,5 @@
 import { logger } from '../../config/logger.js'
+import { planCancelRefund, processCancelRefunds } from '../orders/order-refund.js'
 import { ERROR_CODES } from '../../constants/errors.js'
 import { emitInTx as emitAuditInTx } from '../../utils/audit-log.js'
 import { ShopProductsRepository } from '../shop-products/shop-products.repository.js'
@@ -348,6 +349,9 @@ export class ShopOrdersService {
         actor: { userId: actor.id || null, shopRole: actor.shopRole || null },
       })
 
+      // Prepaid money goes back to the customer automatically (wallet and original payment method).
+      await planCancelRefund(client, { orderId, wholeOrder: true, reason: reason || 'Cancelled by shop' })
+
       await emitAuditInTx(client, 'order_status_changed', {
         actor_user_id: actor.id || null,
         actor_role:
@@ -375,6 +379,8 @@ export class ShopOrdersService {
       } catch (err) {
         logger.warn({ err: err.message, shopId, orderId }, 'Cache invalidation failed after cancel (non-blocking)')
       }
+
+      await processCancelRefunds(orderId)
 
       this._emitSocket('shop_orders.cancelled', {
         shopId,

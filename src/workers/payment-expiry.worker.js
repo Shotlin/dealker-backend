@@ -33,6 +33,7 @@
 import { getClient, query } from '../config/database.js'
 import { logger } from '../config/logger.js'
 import { razorpay } from '../config/razorpay.js'
+import { retryPendingCancelRefunds } from '../modules/orders/order-refund.js'
 import { PaymentsRepository } from '../modules/payments/payments.repository.js'
 import { PaymentsService } from '../modules/payments/payments.service.js'
 
@@ -51,6 +52,7 @@ export function startPaymentExpiryWorker() {
     try {
       await _processExpiredPayments()
       await _recoverRecentlyFailedPayments()
+      await retryPendingCancelRefunds()
     } catch (err) {
       logger.error({ err: err.message }, 'Payment expiry worker poll error')
     }
