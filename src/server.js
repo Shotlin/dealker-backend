@@ -1,5 +1,6 @@
 import { buildApp } from './app.js'
 import { startVendorGeoReconcile } from './utils/vendor-geo-reconcile.js'
+import { startCatalogChangeListener, stopCatalogChangeListener } from './utils/catalog-change-listener.js'
 import { env } from './config/env.js'
 import { testConnection, closePool } from './config/database.js'
 import { closeRedis } from './config/redis.js'
@@ -58,6 +59,8 @@ const start = async () => {
 
     // Start listening
     await app.listen({ port: env.PORT, host: env.HOST })
+    // Clear product/home caches the moment listings change in the DB.
+    startCatalogChangeListener()
 
     logger.info(`🚀 ${env.APP_NAME} running on http://${env.HOST}:${env.PORT}`)
     if (env.ENABLE_SWAGGER) {
@@ -113,6 +116,8 @@ const start = async () => {
 
       // Stop wallet top-up reconciliation worker
       stopWalletTopupReconciliationWorker()
+
+      await stopCatalogChangeListener()
 
       // Close Socket.IO
       if (app.io) {

@@ -73,7 +73,9 @@ export default async function productRoutes(fastify) {
         return { shopIds: [] };
       }
     }
-    if (user.role && user.role !== "CUSTOMER") return null;
+    // Same rule as the controller: RIDER is a customer account too (rider
+    // login converts the role), so it must see the customer storefront.
+    if (user.role && user.role !== "CUSTOMER" && user.role !== "RIDER") return null;
     return { userId: user.id };
   };
 
