@@ -34,6 +34,7 @@ export const COPY = {
   OUT_FOR_DELIVERY: (r, x) => ({ title: x.returned ? 'Your phone is on its way back' : 'Out for delivery', body: `${r.code}: your phone is out for delivery${x.courier ? ` with ${x.courier}` : ''}.` }),
   COMPLETED: (r, x) => x.returned ? { title: 'Phone returned', body: `${r.code}: your phone is back with you.` } : ({ title: 'Repair completed', body: `${r.code} is complete.${r.warranty_until ? ` Warranty valid until ${r.warranty_until.toLocaleDateString('en-IN')}.` : ''}` }),
   FAILED: (r, x) => ({ title: 'We could not repair your device', body: `${r.code}: ${x.reason || 'the device could not be repaired'}. We'll arrange its return.` }),
+  PAYMENT_REMINDER: (r, x) => ({ title: 'Payment pending', body: `${r.code}: pay ${inr(x.due)} so the shop can send your phone back. Tap to pay.` }),
   UPDATE: (r) => ({ title: 'Repair update', body: `${r.code}: your repair shop posted an update on your device.` }),
   MESSAGE: (r, x) => ({ title: 'New message from your repair shop', body: x.preview || `${r.code}: your repair shop sent you a message.` }),
   CANCELLED: (r) => ({ title: 'Repair request cancelled', body: `${r.code} was cancelled.` }),
@@ -41,6 +42,7 @@ export const COPY = {
 
 export function repairDeepLink(kind, id) {
   if (kind === 'MESSAGE') return `/repair/${id}/chat`
+  if (kind === 'PAYMENT_REMINDER') return `/repair/${id}/pay`
   if (kind === 'OFFER_RECEIVED' || kind === 'OFFERS_READY') return `/repair/${id}/quotes`
   return `/repair/${id}`
 }

@@ -9,6 +9,7 @@ import { pingVendors } from '../../utils/vendor-live.js'
 import { SECTIONS } from '../sell-requests/qc-checklist.js'
 import { computeQuote, money } from './repairs.engine.js'
 import { notifyRepair } from './repairs.notify.js'
+import { claimRepairMedia } from './repairs.media.js'
 import { RepairError, addEvent, creditCheck, getManage, getSettings, lock, moveTo, patch, text, tx } from './repairs.service.js'
 
 // Account locks and box/charger/bill are resale checks, not repair checks.
@@ -83,6 +84,7 @@ export const submitRecheck = (actor, id, { checks, note } = {}) => tx(async (cli
   const open = new Set(items.map((i) => i.id))
   const seen = new Set()
   const bad = []
+  const videoIds = new Set()
   for (const c of checks) {
     const def = CHECKS.get(c?.key)
     const itemId = c?.itemId ?? (items.length === 1 ? items[0].id : null)
@@ -96,7 +98,16 @@ export const submitRecheck = (actor, id, { checks, note } = {}) => tx(async (cli
     if (!Number.isFinite(price) || price < 0 || price > 1_000_000 || c.price === '' || c.price == null || Math.abs(Math.round(price * 100) / 100 - price) > 1e-9) {
       throw new RepairError('VALIDATION', `Add the price to fix ${def.label}`, 422)
     }
-    bad.push({ itemId, checkKey: def.key, label: def.label, icon: def.icon, note: text(c.note, 200) || null, price: Math.round(price * 100) / 100 })
+    // Optional short video of this problem (uploaded first via POST /repairs/media, attached below).
+    let mediaId = null
+    if (c.mediaId != null && c.mediaId !== '') {
+      if (typeof c.mediaId !== 'string' || !/^[0-9a-f-]{36}$/i.test(c.mediaId) || videoIds.has(c.mediaId)) throw new RepairError('VALIDATION', `${def.label}: the video is not valid`, 422)
+      const { rows: vm } = await client.query('SELECT media_type, uploaded_by, entity_id FROM repair_media WHERE id = $1', [c.mediaId])
+      if (!vm[0] || vm[0].uploaded_by !== actor.userId || vm[0].entity_id || vm[0].media_type !== 'VIDEO') throw new RepairError('VALIDATION', `${def.label}: upload the video again`, 422)
+      videoIds.add(c.mediaId)
+      mediaId = c.mediaId
+    }
+    bad.push({ itemId, checkKey: def.key, label: def.label, icon: def.icon, note: text(c.note, 200) || null, price: Math.round(price * 100) / 100, mediaId })
   }
   const p = await pricing(client, r)
   const extra = computeQuote({ lines: bad.map((b) => ({ qty: 1, unitPrice: b.price })), discountPct: p.discountPct, taxPct: p.taxPct })
@@ -105,6 +116,7 @@ export const submitRecheck = (actor, id, { checks, note } = {}) => tx(async (cli
   const lines = bad.map((b, n) => ({ ...b, extra: `x${stamp}-${n + 1}` }))
   const label = lines.length ? `Quality recheck — ${lines.length} new problem${lines.length === 1 ? '' : 's'}, +₹${extra.total}` : 'Quality recheck — everything checked is working'
   await addEvent(client, id, 'QC_RECHECK', label, actor, { meta: { checked: checks.length, note: text(note, 500) || undefined, results: checks.map((c) => ({ itemId: c.itemId ?? null, key: c.key, ok: c.ok })), lines, totals: lines.length ? totals : null } })
+  for (const l of lines) if (l.mediaId) await claimRepairMedia(client, r, actor, [l.mediaId], 'RECHECK', l.itemId)
   await patch(client, id, {})
   return { count: lines.length, total: extra.total }
 }).then((x) => { if (x.count) notifyRepair('RECHECK_SENT', id, x); return getManage(actor, id) })

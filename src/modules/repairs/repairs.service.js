@@ -353,6 +353,7 @@ function serialize(r, { actor, items = [], quotes = [], payments = [], events = 
       validUntil: q.valid_until.toISOString(), expired: q.status === 'SENT' && q.valid_until.getTime() < Date.now(), createdAt: q.created_at.toISOString(),
     })),
     payments: payments.map((p) => ({ id: p.id, kind: p.kind, method: p.method, amount: num(p.amount), reference: p.reference, note: p.note, at: p.created_at.toISOString() })),
+    lastReminderAt: [...events].reverse().find((e) => e.kind === 'PAYMENT_REMINDER')?.created_at.toISOString() ?? null,
     timeline: events
       .filter((e) => !(customerView && e.kind === 'TECH_UPDATE' && e.meta?.customerVisible === false))
       .map((e) => {

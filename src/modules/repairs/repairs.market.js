@@ -24,7 +24,7 @@ import { notifyRepair } from './repairs.notify.js'
 import { pingVendors } from '../../utils/vendor-live.js'
 import { attachmentPreview, cleanAttachments, viewAttachments } from '../../utils/chat-attachments.js'
 import {
-  CATEGORIES, PROBLEMS, RepairError, addEvent, chargeShop, getManage, getSettings, lock, moveTo, num, patch, text, tx,
+  CATEGORIES, PROBLEMS, RepairError, addEvent, amountDue, chargeShop, getManage, getSettings, lock, moveTo, num, patch, text, tx,
 } from './repairs.service.js'
 
 const LINE_KINDS = ['LABOUR', 'PART', 'OTHER']
@@ -693,6 +693,8 @@ export const createDelivery = (actor, id, input = {}) => tx(async (client) => {
   if (!['ESTIMATE_REJECTED', 'FAILED', 'READY_FOR_DELIVERY'].includes(r.status)) throw new RepairError('INVALID_STATE', 'The delivery can be booked once the phone is ready to go back', 409)
   const { rows: od } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'OUT_FOR_DELIVERY' AND ${THIS_ROUND}`, [id])
   if (od[0]) throw new RepairError('INVALID_STATE', 'The phone is already out for delivery', 409)
+  // A courier is only booked once the customer has paid everything that is due.
+  if (amountDue(r) > 0) throw new RepairError('PAYMENT_PENDING', `The customer has not paid ₹${amountDue(r)} yet. Send a payment reminder; you can book the courier after they pay.`, 409, { due: amountDue(r) })
   const returned = r.status !== 'READY_FOR_DELIVERY' || (await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind IN ('ESTIMATE_REJECTED','FAILED')`, [id])).rows.length > 0
   if (r.status !== 'READY_FOR_DELIVERY') await moveTo(client, r, 'READY_FOR_DELIVERY', actor, 'Phone ready to be returned (not repaired)')
   const { meta } = parseCourierBooking({ ...input, slot: null })
@@ -705,6 +707,21 @@ export const createDelivery = (actor, id, input = {}) => tx(async (client) => {
   await patch(client, id, {})
   return { returned, courier: meta.courier }
 }).then((o) => { notifyRepair('DELIVERY_CREATED', id, o); return getManage(actor, id) })
+
+/** Nudge the customer to pay what is still due before the courier is booked. At most one reminder every 5 minutes. */
+export const remindPayment = (actor, id) => tx(async (client) => {
+  const r = await stepGuard(client, actor, id)
+  if (r.fulfilment !== 'PICKUP_DELIVERY') throw new RepairError('INVALID_STATE', 'The customer pays at the shop for this repair — nothing to remind', 409)
+  if (!['READY_FOR_DELIVERY', 'ESTIMATE_REJECTED', 'FAILED'].includes(r.status)) throw new RepairError('INVALID_STATE', 'A payment reminder can be sent once the phone is ready to go back', 409)
+  const due = amountDue(r)
+  if (due <= 0) throw new RepairError('INVALID_STATE', 'Nothing is due — the customer has already paid', 409)
+  const { rows } = await client.query(`SELECT created_at FROM repair_events WHERE request_id = $1 AND kind = 'PAYMENT_REMINDER' ORDER BY id DESC LIMIT 1`, [id])
+  const wait = rows[0] ? 300 - Math.floor((Date.now() - rows[0].created_at.getTime()) / 1000) : 0
+  if (wait > 0) throw new RepairError('TOO_SOON', `A reminder was just sent. You can send another in ${Math.ceil(wait / 60)} min.`, 429)
+  await addEvent(client, id, 'PAYMENT_REMINDER', `Payment reminder sent (₹${due} due)`, actor, { meta: { due } })
+  await patch(client, id, {})
+  return { due }
+}).then((o) => { notifyRepair('PAYMENT_REMINDER', id, o); return getManage(actor, id) })
 
 /** The device has been collected from the customer. */
 export const markPickedUp = (actor, id, { note } = {}) => tx(async (client) => {

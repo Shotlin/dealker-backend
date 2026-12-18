@@ -7,7 +7,7 @@ import { query } from '../../config/database.js'
 import { EvidenceError, removeEvidence, saveEvidence, signEvidence } from '../sell-requests/evidence-storage.js'
 import { RepairError, addEvent, getSettings, lock, tx } from './repairs.service.js'
 
-export const REPAIR_STAGES = ['CUSTOMER_SUBMISSION', 'INTAKE', 'DIAGNOSIS', 'REPAIR_PROGRESS', 'FINAL_QC', 'DELIVERY', 'DISPUTE']
+export const REPAIR_STAGES = ['CUSTOMER_SUBMISSION', 'INTAKE', 'DIAGNOSIS', 'REPAIR_PROGRESS', 'FINAL_QC', 'DELIVERY', 'DISPUTE', 'RECHECK']
 const CUSTOMER_STAGES = ['CUSTOMER_SUBMISSION', 'DISPUTE']
 const MAX_PENDING = 30
 const ORPHAN_HOURS = 24
@@ -94,7 +94,7 @@ export async function claimRepairMedia(client, request, actor, mediaIds, stage =
   const { rows: cnt } = await client.query('SELECT COUNT(*)::int AS n FROM repair_items WHERE request_id = $1', [request.id])
   const maxImages = s.max_images * Math.max(1, cnt[0].n)
   if (cur.IMAGE + add.IMAGE > maxImages) throw new RepairError('TOO_MANY_PHOTOS', `At most ${maxImages} photos are allowed for this stage`, 422)
-  if (cur.VIDEO + add.VIDEO > s.max_videos * Math.max(1, cnt[0].n)) throw new RepairError('TOO_MANY_VIDEOS', 'Too many videos for this stage', 422)
+  if (cur.VIDEO + add.VIDEO > (stage === 'RECHECK' ? 10 : s.max_videos) * Math.max(1, cnt[0].n)) throw new RepairError('TOO_MANY_VIDEOS', 'Too many videos for this stage', 422)
   await client.query('UPDATE repair_media SET entity_id = $2, claimed_at = NOW(), evidence_stage = $3, item_id = $4 WHERE id = ANY($1)', [ids, request.id, stage, itemId])
   await addEvent(client, request.id, 'EVIDENCE_ADDED', `${ids.length} file${ids.length === 1 ? '' : 's'} added (${stage.toLowerCase().replace(/_/g, ' ')})`, actor, { meta: { stage, mediaIds: ids } })
 }
