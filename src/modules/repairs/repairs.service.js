@@ -427,7 +427,15 @@ export async function getManage(actor, id) {
   const sc = scope(actor, params)
   const { rows } = await query(`${SELECT} WHERE r.id = $1 AND ${sc}`, params)
   if (!rows[0]) throw new RepairError('NOT_FOUND', 'Repair request not found', 404)
-  return loadDetail(rows[0], actor)
+  const out = await loadDetail(rows[0], actor)
+  if (actor.kind !== 'CUSTOMER' && out && typeof out === 'object') {
+    // What reached the shop's Dealkr wallet for this repair (in-app payments, commission taken off).
+    const { rows: led } = await query(
+      `SELECT COALESCE(SUM(amount) FILTER (WHERE entry_type = 'GROSS_SALES'), 0) AS gross, COALESCE(-SUM(amount) FILTER (WHERE entry_type = 'COMMISSION'), 0) AS commission,
+              COUNT(*)::int AS n FROM settlement_ledger WHERE reference_type = 'REPAIR' AND reference_id = $1`, [id])
+    out.walletPayout = led[0].n ? { gross: Number(led[0].gross), commission: Number(led[0].commission), net: Number(led[0].gross) - Number(led[0].commission) } : null
+  }
+  return out
 }
 
 export const getMine = (userId, id) => getManage({ kind: 'CUSTOMER', userId }, id)
@@ -858,6 +866,9 @@ export const deliver = (actor, id, { itemIds } = {}) => tx(async (client) => {
 }).then(async (o) => {
   if (o.completed) {
     await reconcileDeal(id)
+    // In-app payments (held by Dealkr) go to the shop's Dealkr wallet, commission taken off.
+    const { payShopForRepairSafe } = await import('./repairs.payout.js')
+    await payShopForRepairSafe(id)
     notifyRepair('COMPLETED', id, { returned: o.returned })
     // Billing must never block a hand-over: if it fails the repair stays completed and the invoice can be issued
     // again from the dashboard (issuing is idempotent per repair).

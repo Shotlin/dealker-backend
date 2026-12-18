@@ -125,6 +125,10 @@ d('repair return & balance journeys', () => {
     expect(t0.steps.find((s) => s.current).label).toBe('Return Booked')
     expect((await call('GET', `${C}/${j.id}/pay`, T.cust)).data.payNow).toMatchObject({ amount: 200 })
 
+    // the courier is only booked once the customer has paid what is due
+    expect((await call('POST', `${M}/${j.id}/create-delivery`, w, { partner: 'PORTER', bookingId: 'PRT-778899' })).body.code).toBe('PAYMENT_PENDING')
+    expect((await call('POST', `${M}/${j.id}/payments`, w, { kind: 'DIAGNOSTIC', method: 'CASH', amount: 200, idempotencyKey: crypto.randomUUID() })).status).toBe(200)
+
     // book the return with Porter
     expect((await call('POST', `${M}/${j.id}/create-delivery`, w, { partner: 'PORTER' })).status).toBe(422)   // booking id needed
     expect((await call('POST', `${M}/${j.id}/create-delivery`, T.cust, { partner: 'SELF' })).status).toBe(403)
@@ -137,14 +141,12 @@ d('repair return & balance journeys', () => {
     const t1 = (await call('GET', `${C}/${j.id}/tracking`, T.cust)).data
     expect(t1.steps.find((s) => s.key === 'DELIVERY_CREATED')).toMatchObject({ done: true, meta: { trackingId: 'PRT-778800' } })
 
-    // out for delivery reuses the booked courier; delivery needs the fee
+    // out for delivery reuses the booked courier; it must leave before it can be delivered
     expect((await call('POST', `${M}/${j.id}/deliver`, w)).status).toBe(409)
     const out = await call('POST', `${M}/${j.id}/out-for-delivery`, w, {})
     expect(out.status, JSON.stringify(out.body)).toBe(200)
     expect(out.data.timeline.at(-1)).toMatchObject({ kind: 'OUT_FOR_DELIVERY', label: 'Out for return delivery' })
     expect((await call('POST', `${M}/${j.id}/create-delivery`, w, { partner: 'SELF' })).status).toBe(409)
-    expect((await call('POST', `${M}/${j.id}/deliver`, w)).body.code).toBe('PAYMENT_DUE')
-    expect((await call('POST', `${M}/${j.id}/payments`, w, { kind: 'DIAGNOSTIC', method: 'CASH', amount: 200, idempotencyKey: crypto.randomUUID() })).status).toBe(200)
     const fin = await call('POST', `${M}/${j.id}/deliver`, w)
     expect(fin.status, JSON.stringify(fin.body)).toBe(200)
     expect(fin.data).toMatchObject({ status: 'COMPLETED', isReturn: true, warrantyUntil: null })
@@ -217,10 +219,10 @@ d('repair return & balance journeys', () => {
     for (const step of ['start', 'send-to-qc']) expect((await call('POST', `${M}/${j.id}/${step}`, w)).status).toBe(200)
     expect((await call('POST', `${M}/${j.id}/qc`, w, { results: [{ itemId: j.itemId, passed: true }] })).data.status).toBe('REPAIRED')
     expect((await call('POST', `${M}/${j.id}/ready`, w)).status).toBe(200)
-    expect((await call('POST', `${M}/${j.id}/create-delivery`, w, { partner: 'SELF' })).status).toBe(200)
-    expect((await call('POST', `${M}/${j.id}/out-for-delivery`, w, {})).status).toBe(200)
     const bal = (await call('GET', `${M}/${j.id}`, w)).data.money.amountDue
     await call('POST', `${M}/${j.id}/payments`, w, { kind: 'BALANCE', method: 'CASH', amount: bal, idempotencyKey: crypto.randomUUID() })
+    expect((await call('POST', `${M}/${j.id}/create-delivery`, w, { partner: 'SELF' })).status).toBe(200)
+    expect((await call('POST', `${M}/${j.id}/out-for-delivery`, w, {})).status).toBe(200)
     expect((await call('POST', `${M}/${j.id}/deliver`, w)).data.status).toBe('COMPLETED')
 
     const re = await call('POST', `${M}/${j.id}/reopen`, T.admin, { reason: 'Same problem again' })
@@ -312,14 +314,14 @@ d('repair return & balance journeys', () => {
     const pay = (await call('GET', `${C}/${j.id}/pay`, T.cust)).data
     expect(pay).toMatchObject({ total: j.total, paid: j.paid, due: balance, payNow: { kind: 'BALANCE', amount: balance } })
 
-    // normal delivery uses the booking step too
-    expect((await call('POST', `${M}/${j.id}/create-delivery`, w, { partner: 'PORTER', bookingId: 'PRT-5555' })).status).toBe(200)
+    // normal delivery uses the booking step too — once the balance is paid
+    expect((await call('POST', `${M}/${j.id}/create-delivery`, w, { partner: 'PORTER', bookingId: 'PRT-5555' })).body.code).toBe('PAYMENT_PENDING')
     const t = (await call('GET', `${C}/${j.id}/tracking`, T.cust)).data
     expect(t).toMatchObject({ returned: false, amount: { amountDue: balance } })
-    expect(t.steps.map((s) => s.label)).toContain('Delivery Booked')
-    expect((await call('POST', `${M}/${j.id}/out-for-delivery`, w, {})).status).toBe(200)
-    expect((await call('POST', `${M}/${j.id}/deliver`, w)).body.code).toBe('PAYMENT_DUE')
     expect((await call('POST', `${M}/${j.id}/payments`, w, { kind: 'BALANCE', method: 'CASH', amount: balance, idempotencyKey: crypto.randomUUID() })).status).toBe(200)
+    expect((await call('POST', `${M}/${j.id}/create-delivery`, w, { partner: 'PORTER', bookingId: 'PRT-5555' })).status).toBe(200)
+    expect((await call('GET', `${C}/${j.id}/tracking`, T.cust)).data.steps.map((s) => s.label)).toContain('Delivery Booked')
+    expect((await call('POST', `${M}/${j.id}/out-for-delivery`, w, {})).status).toBe(200)
     const fin = await call('POST', `${M}/${j.id}/deliver`, w)
     expect(fin.status, JSON.stringify(fin.body)).toBe(200)
     expect(fin.data).toMatchObject({ status: 'COMPLETED', isReturn: false })
