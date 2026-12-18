@@ -754,9 +754,10 @@ d('sell journey', () => {
       expect(sub2.status, JSON.stringify(sub2.body)).toBe(200)
       expect(sub2.data.sellerId).toMatchObject({ submitted: true, type: 'PAN' })
 
-      // paid at the door: a payment photo is required for cash too; no handover selfie for a pickup
+      // paid at the door: a payment photo is required for cash too, and so is the selfie that proves the phone was received
       expect((await complete({ method: 'CASH' })).body.code).toBe('PAYMENT_PROOF_REQUIRED')
-      const ok = await complete({ method: 'CASH', paymentProofMediaId: proof })
+      expect((await complete({ method: 'CASH', paymentProofMediaId: proof })).body.code).toBe('SELFIE_REQUIRED')
+      const ok = await complete({ method: 'CASH', paymentProofMediaId: proof, selfieMediaId: await upload(T.winner) })
       expect(ok.status, JSON.stringify(ok.body)).toBe(200)
       expect(ok.data).toMatchObject({ stage: 'PAID', status: 'COMPLETED' })
       expect(ok.data.deal).toMatchObject({ method: 'CASH', amount: lower })
@@ -768,6 +769,7 @@ d('sell journey', () => {
       expect((await complete({ method: 'CASH', paymentProofMediaId: proof })).status).toBe(409)   // double submit
       const mine = (await call('GET', `${S}/${a.id}`, T.cust)).data
       expect(mine.media.filter((m) => m.stage === 'PAYMENT_PROOF')).toHaveLength(1)
+      expect(mine.media.filter((m) => m.stage === 'HANDOVER_SELFIE')).toHaveLength(1)
     })
 
     it('a seller cannot submit an ID before accepting an offer', async () => {

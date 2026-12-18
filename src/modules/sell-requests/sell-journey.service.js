@@ -554,15 +554,15 @@ export const completeInPersonDeal = (actor, id, input = {}) => tx(async (client)
   if (!DEAL_METHODS.includes(method)) throw new SellError('VALIDATION', 'Choose how you paid: UPI or cash', 422)
   const uuid = (v) => (typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v) ? v : null)
   const selfieId = uuid(input.selfieMediaId), proofId = uuid(input.paymentProofMediaId)
-  const courier = r.fulfilment === 'PICKUP'   // a rider or courier met the seller: no handover selfie
   if (!proofId) throw new SellError('PAYMENT_PROOF_REQUIRED', method === 'UPI' ? 'Add a photo or screenshot of the UPI payment' : 'Add a photo of the cash payment', 422)
-  if (!selfieId && !courier) throw new SellError('SELFIE_REQUIRED', 'Add a selfie of you and the seller holding the phone', 422)
-  const ids = [proofId, ...(selfieId && !courier ? [selfieId] : [])]
+  // Always required, also for a door pickup: proof that the buyer received the phone.
+  if (!selfieId) throw new SellError('SELFIE_REQUIRED', 'Add a selfie of you and the seller holding the phone. If you do not see this step, update the Dealkr Vendor app.', 422)
+  const ids = [proofId, selfieId]
   if (new Set(ids).size !== ids.length) throw new SellError('VALIDATION', 'The selfie and the payment photo must be two different photos', 422)
   const { rows: files } = await client.query('SELECT id, media_type FROM sell_request_media WHERE id = ANY($1) AND uploaded_by = $2 AND entity_id IS NULL', [ids, actor.userId])
   if (files.length !== ids.length) throw new SellError('NOT_FOUND', 'One or more uploads were not found — please upload again', 404)
   if (files.some((f) => f.media_type !== 'IMAGE')) throw new SellError('VALIDATION', 'The selfie and the payment proof must be photos', 422)
-  if (selfieId && !courier) await claimMedia(client, r, actor, [selfieId], 'HANDOVER_SELFIE')
+  await claimMedia(client, r, actor, [selfieId], 'HANDOVER_SELFIE')
   await claimMedia(client, r, actor, [proofId], 'PAYMENT_PROOF')
   if (atDoor) {
     // Paid at the door: the rider takes the phone now.
