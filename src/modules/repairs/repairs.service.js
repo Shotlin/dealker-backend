@@ -20,6 +20,7 @@ import { advanceFor, canMove, isReturnJob, computeQuote, GSTIN_RE, LINE_KINDS, m
 import { assertNoPendingRecheck, recheckView } from './repairs.recheck.js'
 import { claimRepairMedia, listRepairMedia } from './repairs.media.js'
 import { notifyRepair } from './repairs.notify.js'
+import { ChecklistError, normalizeSelfCheck, reportOf } from '../sell-requests/qc-checklist.js'
 import { pingVendors } from '../../utils/vendor-live.js'
 
 export class RepairError extends Error {
@@ -141,7 +142,15 @@ function cleanItems(raw, max) {
       if (seen.has(imei)) throw new RepairError('VALIDATION', `IMEI / serial ${imei} is listed twice`, 422)
       seen.add(imei)
     }
-    return { line_no: idx + 1, category, brand, model, imei, problemCategory, problemCategories, problemDescription: text(i.problemDescription, 1000), warranty, accessories: text(i.accessories, 200) || null, color: text(i.color, 40) || null,
+    let selfCheck = null
+    if (i.selfCheck != null) {
+      try { selfCheck = normalizeSelfCheck(i.selfCheck) } catch (e) {
+        if (e instanceof ChecklistError) throw new RepairError('VALIDATION', `Device ${idx + 1}: ${e.message}`, 422)
+        throw e
+      }
+      if (!Object.keys(selfCheck).length) selfCheck = null
+    }
+    return { line_no: idx + 1, selfCheck, category, brand, model, imei, problemCategory, problemCategories, problemDescription: text(i.problemDescription, 1000), warranty, accessories: text(i.accessories, 200) || null, color: text(i.color, 40) || null,
       mediaIds: Array.isArray(i.mediaIds) ? i.mediaIds.slice(0, 30) : [] }
   })
 }
@@ -245,9 +254,9 @@ export async function createRequest(actor, input = {}) {
     const itemIds = []
     for (const i of items) {
       const { rows: made } = await client.query(
-        `INSERT INTO repair_items (request_id, line_no, category, brand, model, imei_serial, problem_category, problem_categories, problem_description, warranty_status, accessories, color)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
-        [r.id, i.line_no, i.category, i.brand, i.model, i.imei, i.problemCategory, i.problemCategories, i.problemDescription, i.warranty, i.accessories, i.color])
+        `INSERT INTO repair_items (request_id, line_no, category, brand, model, imei_serial, problem_category, problem_categories, problem_description, warranty_status, accessories, color, self_check)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`,
+        [r.id, i.line_no, i.category, i.brand, i.model, i.imei, i.problemCategory, i.problemCategories, i.problemDescription, i.warranty, i.accessories, i.color, i.selfCheck])
       itemIds.push(made[0].id)
     }
     await addEvent(client, r.id, 'REQUESTED', channel === 'B2B' ? 'Business repair request submitted' : 'Repair request submitted', actor, { to: 'REQUESTED', meta: { devices: items.length } })
@@ -335,6 +344,7 @@ function serialize(r, { actor, items = [], quotes = [], payments = [], events = 
     items: items.map((i) => ({
       id: i.id, lineNo: i.line_no, category: i.category, brand: i.brand, model: i.model, imeiSerial: i.imei_serial, problemCategory: i.problem_category, problemCategories: i.problem_categories?.length ? i.problem_categories : [i.problem_category],
       problemDescription: i.problem_description, warrantyStatus: i.warranty_status, accessories: i.accessories, color: i.color, status: i.item_status,
+      selfCheck: i.self_check ?? null, selfCheckReport: i.self_check ? reportOf(i.self_check) : null,
       diagnosis: i.diagnosis, qcPassed: i.qc_passed, qcNotes: i.qc_notes, deliveredAt: i.delivered_at?.toISOString() ?? null,
     })),
     quotes: quotes.map((q) => ({

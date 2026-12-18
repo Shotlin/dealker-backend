@@ -13,6 +13,7 @@
  *
  * @module modules/repairs/repairs.market
  */
+import { reportOf } from '../sell-requests/qc-checklist.js'
 import { lockedCharge, sectionOn } from '../deal-fees/deal-fees.service.js'
 import { redactContacts } from '../../utils/contact-redact.js'
 import { query } from '../../config/database.js'
@@ -335,6 +336,7 @@ function vendorRequestView(r, items, offer, distanceKm, estimate = null, anonymo
     items: items.map((i) => ({
       id: i.id, category: i.category, brand: i.brand, model: i.model, imeiSerial: i.imei_serial, color: i.color, problemCategories: i.problem_categories?.length ? i.problem_categories : [i.problem_category],
       problemDescription: clean(i.problem_description), warrantyStatus: i.warranty_status,
+      selfCheckReport: i.self_check ? reportOf(i.self_check) : null,
     })),
     offer: offer ? serializeOffer(offer) : null,
     channel: r.channel, businessName: r.channel === 'B2B' ? (anonymous ? 'Business customer' : r.business_name) : null, deviceCount: items.length,

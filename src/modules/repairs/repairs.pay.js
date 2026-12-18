@@ -44,7 +44,9 @@ export async function options(actor, id) {
   return {
     total: Number(r.approved_total ?? 0), paid: Number(r.amount_paid), due: Number(amountDue(r)),
     payNow: due ? { kind: due.kind, amount: due.amount } : null,
-    methods: { online: onlinePaymentsReady(), wallet: true, atShop: true },
+    fulfilment: r.fulfilment ?? null,
+    // Cash at the shop only makes sense when the customer visits the shop; home pickup is paid online / wallet.
+    methods: { online: onlinePaymentsReady(), wallet: true, atShop: r.fulfilment !== 'PICKUP_DELIVERY' },
     walletBalance: Number(w[0]?.balance ?? 0),
   }
 }
