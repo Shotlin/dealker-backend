@@ -8,6 +8,7 @@
  *   npx vitest run tests/integration/auction-e2e-workflow.integration.test.js
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { makeInvoice } from './imei-helper.js'
 
 const d = process.env.B2BAUC_TEST_DB ? describe : describe.skip
 
@@ -101,7 +102,7 @@ d('auction workflow B2C + B2B (real database)', () => {
     const prod = await makeProduct(quantity)
     const a = await svc.admin.createAuction(U.sellerActor, {
       productId: prod.productId, audience, quantity: audience === 'B2B' ? quantity : undefined, startPrice, registrationFee: fee,
-      bidIncrement: 1000, startsAt: new Date(Date.now() + 10 * 60000).toISOString(), durationHours: 2,
+      bidIncrement: 1000, startsAt: new Date(Date.now() + 10 * 60000).toISOString(), durationHours: 2, invoiceId: await makeInvoice(U.sellerActor.vendorId),
     })
     expect(a.status).toBe('PENDING_APPROVAL')                       // vendor auctions wait for the platform
     await svc.admin.approveAuction(U.admin, a.id)

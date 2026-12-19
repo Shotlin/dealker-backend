@@ -7,6 +7,7 @@
  * The target database must already be fully migrated (npm run db:migrate).
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { makeInvoice } from './imei-helper.js'
 
 const enabled = !!process.env.AUCTION_TEST_DB
 const d = enabled ? describe : describe.skip
@@ -428,7 +429,7 @@ d('auctions (real database)', () => {
       .rejects.toMatchObject({ code: 'NOT_FOUND' })
 
     const a = await svc.admin.createAuction(U.vendorActor, {
-      productId: mine.productId, startPrice: 20000, registrationFee: 500, durationHours: 2,
+      productId: mine.productId, startPrice: 20000, registrationFee: 500, durationHours: 2, invoiceId: await makeInvoice(U.vendorActor.vendorId),
       startsAt: new Date(Date.now() + 3600_000).toISOString(),
     })
     expect(a.status).toBe('PENDING_APPROVAL')

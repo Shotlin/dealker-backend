@@ -1,20 +1,57 @@
 import { query, getClient } from '../../config/database.js'
-import { QcError, chipsOf, defectsOf, normalizeQc, reportOf, scoreOf } from './units.qc.js'
+import { QcError, chipsOf, defectsOf, normalizeQc, qcFromChecklist, reportOf, scoreOf } from './units.qc.js'
+import { reportOf as checklistReportOf } from '../sell-requests/qc-checklist.js'
+import { urlOrNull } from '../device-invoices/device-invoices.service.js'
 import { isValidImei } from '../qc/qc.engine.js'
 
 export { QcError }
 const err = (status, message, code) => Object.assign(new Error(message), { statusCode: status, code })
 
-/** Insert one QC report per unit (inside the caller's transaction). */
-export async function createUnits(client, shopProductId, qcList, { imeis = [], actorId = null, startAt = 1 } = {}) {
+const cleanImei = (v) => (v ? String(v).replace(/[\s-]/g, '') : null)
+
+/** v2 qc (and the stored checklist answers) from either a visual checklist entry or an old v2 qc body. */
+export function deriveQc({ qc: raw, checklist }, unitNo = null) {
+  try {
+    if (checklist) {
+      const answers = checklist.answers ?? checklist
+      return { qc: qcFromChecklist(answers, checklist.batteryHealth, checklist.notes || '', unitNo), answers: answers && typeof answers === 'object' ? { ...answers } : null }
+    }
+    return { qc: normalizeQc(raw, unitNo), answers: null }
+  } catch (e) {
+    if (e instanceof QcError) throw err(checklist ? 422 : 400, e.message, 'QC_INCOMPLETE')
+    throw e
+  }
+}
+
+/**
+ * Take the advisory locks of these IMEIs (sorted, so two concurrent creates cannot deadlock) and reject any that is
+ * repeated in the request or already on another device. Runs inside the caller's transaction.
+ */
+export async function assertImeisFree(client, imeis, { exceptUnit = null } = {}) {
+  const list = imeis.map(cleanImei).filter(Boolean)
+  if (new Set(list).size !== list.length) throw err(409, 'The same IMEI is entered for two devices', 'DUPLICATE_IMEI')
+  for (const imei of [...list].sort()) await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [imei])
+  if (!list.length) return
+  const { rows } = await client.query(
+    `SELECT imei FROM listing_units WHERE imei = ANY($1) AND NOT ($2::uuid IS NOT NULL AND shop_product_id = $2 AND unit_no = $3) LIMIT 1`,
+    [list, exceptUnit?.shopProductId || null, exceptUnit?.unitNo || 0])
+  if (rows[0]) throw err(409, `IMEI ${rows[0].imei} is already in inventory`, 'DUPLICATE_IMEI')
+}
+
+/**
+ * Insert one QC report per unit (inside the caller's transaction). A unit's QC comes from `checklists[i]` (visual
+ * checklist) when given, otherwise from `qcList[i]` (v2). Duplicate IMEIs are refused (409 DUPLICATE_IMEI).
+ */
+export async function createUnits(client, shopProductId, qcList, { imeis = [], actorId = null, startAt = 1, checklists = [], invoiceIds = [] } = {}) {
+  const count = Math.max(qcList?.length || 0, checklists.length)
+  await assertImeisFree(client, imeis.slice(0, count))
   let n = startAt
-  for (const [i, raw] of qcList.entries()) {
-    let qc
-    try { qc = normalizeQc(raw, n) } catch (e) { if (e instanceof QcError) throw err(400, e.message, 'QC_INCOMPLETE'); throw e }
+  for (let i = 0; i < count; i++) {
+    const { qc, answers } = deriveQc({ qc: qcList?.[i], checklist: checklists[i] }, n)
     await client.query(
-      `INSERT INTO listing_units (shop_product_id, unit_no, imei, qc, qc_score, battery_health, defects, checked_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-      [shopProductId, n, imeis[i] || null, JSON.stringify(qc), scoreOf(qc), qc.battery.health, defectsOf(qc), actorId])
+      `INSERT INTO listing_units (shop_product_id, unit_no, imei, qc, qc_score, battery_health, defects, checked_by, checklist, invoice_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [shopProductId, n, cleanImei(imeis[i]), JSON.stringify(qc), scoreOf(qc), qc.battery.health, defectsOf(qc), actorId, answers ? JSON.stringify(answers) : null, invoiceIds[i] || null])
     n++
   }
 }
@@ -22,7 +59,7 @@ export async function createUnits(client, shopProductId, qcList, { imeis = [], a
 /** All devices of a listing in order, with their state. */
 export async function unitsOf(shopProductId) {
   const { rows } = await query(
-    `SELECT u.unit_no, u.imei, u.qc, u.qc_photos, u.qc_video_url, u.qc_score, u.battery_health, u.defects, u.checked_by, u.checked_at, u.auto_filled, u.status, u.b2b_order_id, u.packed_at
+    `SELECT u.unit_no, u.imei, u.qc, u.qc_photos, u.qc_video_url, u.qc_score, u.battery_health, u.defects, u.checked_by, u.checked_at, u.auto_filled, u.status, u.b2b_order_id, u.packed_at, u.checklist, u.invoice_id, u.auction_id, u.seller_order_item_id
        FROM listing_units u WHERE u.shop_product_id = $1 ORDER BY u.unit_no`, [shopProductId])
   return rows.map((r) => ({ ...r, sold: r.status !== 'AVAILABLE' }))
 }
@@ -30,12 +67,14 @@ export async function unitsOf(shopProductId) {
 const brief = (u) => ({
   unit_no: u.unit_no, status: u.status, score: u.qc_score, battery_health: u.battery_health, defects: u.defects, chips: chipsOf(u.qc), checked_at: u.checked_at,
   auto_filled: !!u.auto_filled,
+  checklist_report: u.checklist ? checklistReportOf(u.checklist) : null, has_invoice: !!u.invoice_id,
 })
 
 /** Vendor view of their own listing's devices (every state). */
 export async function vendorUnits(shopProductId) {
   await ensureUnits(shopProductId, { includeNew: true })
-  return (await unitsOf(shopProductId)).map((u) => ({ ...brief(u), imei: u.imei, qc_photos: u.qc_photos, qc_video_url: u.qc_video_url, inspected: !u.auto_filled && !!u.checked_by }))
+  return (await unitsOf(shopProductId)).map((u) => ({ ...brief(u), imei: u.imei, qc_photos: u.qc_photos, qc_video_url: u.qc_video_url, inspected: !u.auto_filled && !!u.checked_by,
+    invoice_id: u.invoice_id || null, invoice_url: urlOrNull(u.invoice_id), checklist: u.checklist || null, auction_id: u.auction_id || null }))
 }
 
 /** [videoUrl]: undefined keeps the device's video, null removes it. */
@@ -47,13 +86,24 @@ export async function setUnitPhotos(shopProductId, unitNo, photos, videoUrl) {
   return { ok: true }
 }
 
-/** Replace the QC of one device (vendor edits it). */
-export async function updateUnit(shopProductId, unitNo, rawQc, actorId) {
-  let qc
-  try { qc = normalizeQc(rawQc, unitNo) } catch (e) { if (e instanceof QcError) throw err(400, e.message, 'QC_INCOMPLETE'); throw e }
+/**
+ * Replace the QC of one device (vendor edits it). `rawQc` is the v2 body; `checklist` ({answers, batteryHealth, notes})
+ * is the visual checklist — the v2 QC is then derived from it.
+ */
+export async function updateUnit(shopProductId, unitNo, rawQc, actorId, { checklist = null } = {}) {
+  const { qc, answers } = deriveQc({ qc: rawQc, checklist }, unitNo)
   const { rowCount } = await query(
-    `UPDATE listing_units SET qc = $3, qc_score = $4, battery_health = $5, defects = $6, checked_by = $7, checked_at = NOW(), auto_filled = FALSE WHERE shop_product_id = $1 AND unit_no = $2 AND status = 'AVAILABLE'`,
-    [shopProductId, unitNo, JSON.stringify(qc), scoreOf(qc), qc.battery.health, defectsOf(qc), actorId])
+    `UPDATE listing_units SET qc = $3, qc_score = $4, battery_health = $5, defects = $6, checked_by = $7, checked_at = NOW(), auto_filled = FALSE,
+            checklist = CASE WHEN $8::jsonb IS NULL THEN checklist ELSE $8::jsonb END
+      WHERE shop_product_id = $1 AND unit_no = $2 AND status = 'AVAILABLE'`,
+    [shopProductId, unitNo, JSON.stringify(qc), scoreOf(qc), qc.battery.health, defectsOf(qc), actorId, answers ? JSON.stringify(answers) : null])
+  if (!rowCount) throw err(404, 'Device not found', 'NOT_FOUND')
+  return { ok: true }
+}
+
+/** Attach a purchase invoice (already checked to belong to the vendor) to one available device. */
+export async function setUnitInvoice(shopProductId, unitNo, invoiceId) {
+  const { rowCount } = await query(`UPDATE listing_units SET invoice_id = $3 WHERE shop_product_id = $1 AND unit_no = $2 AND status = 'AVAILABLE'`, [shopProductId, unitNo, invoiceId])
   if (!rowCount) throw err(404, 'Device not found', 'NOT_FOUND')
   return { ok: true }
 }
@@ -64,10 +114,11 @@ export async function setUnitImei(shopProductId, unitNo, imei) {
   const client = await getClient()
   try {
     await client.query('BEGIN')
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [imei])
-    const duplicate = await client.query('SELECT 1 FROM listing_units WHERE imei=$1 AND NOT (shop_product_id=$2 AND unit_no=$3) LIMIT 1', [imei, shopProductId, unitNo])
-    if (duplicate.rowCount) throw err(409, 'This IMEI is already in inventory', 'DUPLICATE_IMEI')
-    const result = await client.query(`UPDATE listing_units SET imei=$3, auto_filled=TRUE, checked_by=NULL WHERE shop_product_id=$1 AND unit_no=$2 AND status='AVAILABLE'`, [shopProductId, unitNo, imei])
+    await assertImeisFree(client, [imei], { exceptUnit: { shopProductId, unitNo } })
+    // A device that already has its visual checklist stays "inspected"; only an unchecked one is flagged for review.
+    const result = await client.query(
+      `UPDATE listing_units SET imei=$3, auto_filled = CASE WHEN checklist IS NULL THEN TRUE ELSE auto_filled END, checked_by = CASE WHEN checklist IS NULL THEN NULL ELSE checked_by END
+        WHERE shop_product_id=$1 AND unit_no=$2 AND status='AVAILABLE'`, [shopProductId, unitNo, imei])
     if (!result.rowCount) throw err(404, 'Device not found', 'NOT_FOUND')
     await client.query('COMMIT')
     return { ok: true }
@@ -96,7 +147,7 @@ export async function listUnits(productId, { offset = 0, limit = 30 } = {}) {
   const lim = Math.min(100, Math.max(1, Number(limit) || 30)), off = Math.max(0, Number(offset) || 0)
   const { rows: c } = await query(`SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status = 'AVAILABLE')::int AS avail FROM listing_units WHERE shop_product_id = $1`, [spId])
   const { rows } = await query(
-    `SELECT unit_no, qc, qc_score, battery_health, defects, checked_at, auto_filled, status FROM listing_units
+    `SELECT unit_no, qc, qc_score, battery_health, defects, checked_at, auto_filled, status, checklist, invoice_id FROM listing_units
       WHERE shop_product_id = $1 ORDER BY unit_no OFFSET $2 LIMIT $3`, [spId, off, lim])
   return { total: c[0].total, available_count: c[0].avail, offset: off, items: rows.map((u) => brief(u)) }
 }
@@ -123,7 +174,7 @@ export const maskImei = (imei) => (imei ? `${'•'.repeat(Math.max(0, imei.lengt
  */
 export async function deviceReports(shopProductId, unitNos) {
   const { rows } = await query(
-    `SELECT u.unit_no, u.imei, u.qc, u.qc_photos, u.qc_video_url, u.qc_score, u.battery_health, u.defects, u.checked_by, u.checked_at, u.auto_filled, u.status, p.name
+    `SELECT u.unit_no, u.imei, u.qc, u.qc_photos, u.qc_video_url, u.qc_score, u.battery_health, u.defects, u.checked_by, u.checked_at, u.auto_filled, u.status, u.checklist, u.invoice_id, p.name
        FROM listing_units u JOIN shop_products sp ON sp.id = u.shop_product_id JOIN products p ON p.id = sp.product_id
       WHERE u.shop_product_id = $1 AND u.unit_no = ANY($2)`, [shopProductId, unitNos])
   const byNo = new Map(rows.map((u) => [u.unit_no, u]))
@@ -137,7 +188,7 @@ export async function unitReport(productId, unitNo) {
   const spId = await listingOf(productId)
   if (!spId) throw err(404, 'Not found', 'NOT_FOUND')
   await ensureUnits(spId)
-  const { rows } = await query(`SELECT unit_no, qc, qc_score, battery_health, defects, checked_at, auto_filled, status FROM listing_units WHERE shop_product_id = $1 AND unit_no = $2`, [spId, Number(unitNo)])
+  const { rows } = await query(`SELECT unit_no, qc, qc_score, battery_health, defects, checked_at, auto_filled, status, checklist, invoice_id FROM listing_units WHERE shop_product_id = $1 AND unit_no = $2`, [spId, Number(unitNo)])
   const u = rows[0]
   if (!u) throw err(404, 'Device not found', 'NOT_FOUND')
   return { ...brief(u), report: fullReport(u) }
@@ -153,7 +204,10 @@ export async function firstUnitAsQc(productId) {
   const rep = reportOf(first.qc)
   const checks = [...rep.screen, ...rep.battery, ...rep.physical, ...rep.functional.filter((f) => f.ok !== null)]
     .map((c) => ({ label: c.label, value: c.value, ok: c.ok === true }))
-  return { status: 'QC_PASSED', score: first.qc_score, checkedAt: first.checked_at, condition: null, unit: `Device ${first.unit_no}`, autoFilled: !!first.auto_filled, checks }
+  return {
+    status: 'QC_PASSED', score: first.qc_score, checkedAt: first.checked_at, condition: null, unit: `Device ${first.unit_no}`, autoFilled: !!first.auto_filled, checks,
+    checklist_report: first.checklist ? checklistReportOf(first.checklist) : null, has_invoice: !!first.invoice_id, battery_health: first.battery_health,
+  }
 }
 
 // ── Default QC for listings that have none (older listings, bulk uploads, stock increases) ──────────────
@@ -331,4 +385,66 @@ export async function backfillAll() {
     if (n) { out[r.vendor] ??= { listings: 0, devices: 0 }; out[r.vendor].listings++; out[r.vendor].devices += n }
   }
   return out
+}
+
+// ── Devices held by an auction ──────────────────────────────────────────
+// Stock goes down ONCE, in auction-settlement's reserveStock; these only move the devices' own state.
+
+const auctionNos = (a) => (Array.isArray(a.devices) ? a.devices.map((d) => Number(d.unitNo)).filter((n) => Number.isInteger(n) && n >= 1) : [])
+
+/** The auction's devices become RESERVED (idempotent for devices this auction already holds). */
+export async function holdForAuction(client, a) {
+  const nos = auctionNos(a)
+  if (!nos.length) return 0
+  const { rowCount } = await client.query(
+    `UPDATE listing_units SET status = 'RESERVED', auction_id = $3, reserved_at = NOW()
+      WHERE shop_product_id = $1 AND unit_no = ANY($2) AND (status = 'AVAILABLE' OR (status = 'RESERVED' AND auction_id = $3))`,
+    [a.shop_product_id, nos, a.id])
+  if (rowCount !== nos.length) throw err(409, 'Some of the devices chosen for this auction are no longer available', 'DEVICES_TAKEN')
+  return rowCount
+}
+
+/** Cancelled / unsold: the devices go back on sale. */
+export async function releaseForAuction(client, a) {
+  await client.query(
+    `UPDATE listing_units SET status = 'AVAILABLE', auction_id = NULL, reserved_at = NULL WHERE auction_id = $1 AND status = 'RESERVED'`, [a.id])
+}
+
+/** The auction sold: the devices are gone. */
+export async function soldForAuction(client, a) {
+  await client.query(`UPDATE listing_units SET status = 'SOLD' WHERE auction_id = $1 AND status IN ('RESERVED','AVAILABLE')`, [a.id])
+}
+
+/**
+ * Devices of auctions with their stored report, in the order the vendor chose them: Map auctionId → devices.
+ * Joined on (listing, unit number) — not on auction_id, which is cleared when the devices are released.
+ * `full` adds the IMEI and the signed invoice link (owner / admin only).
+ */
+export async function auctionDevicesBatch(auctions, { full = false } = {}) {
+  const out = new Map()
+  const withDevs = auctions.filter((a) => Array.isArray(a.devices) && a.devices.length && a.shop_product_id)
+  if (!withDevs.length) return out
+  const sp = [], no = []
+  for (const a of withDevs) for (const d of a.devices) { sp.push(a.shop_product_id); no.push(Number(d.unitNo)) }
+  const { rows } = await query(
+    `SELECT u.shop_product_id, u.unit_no, u.imei, u.qc, u.qc_score, u.battery_health, u.checklist, u.invoice_id
+       FROM listing_units u JOIN unnest($1::uuid[], $2::int[]) AS t(sp, n) ON u.shop_product_id = t.sp AND u.unit_no = t.n`, [sp, no])
+  const by = new Map(rows.map((r) => [`${r.shop_product_id}:${r.unit_no}`, r]))
+  for (const a of withDevs) {
+    out.set(a.id, a.devices.map((d) => {
+      const u = by.get(`${a.shop_product_id}:${Number(d.unitNo)}`)
+      const imei = u?.imei || d.imei || null
+      const dev = {
+        unitNo: Number(d.unitNo), imeiMasked: maskImei(imei), batteryHealth: u?.battery_health ?? d.batteryHealth ?? null, score: u?.qc_score ?? null,
+        chips: u ? chipsOf(u.qc) : [], checklistReport: u?.checklist ? checklistReportOf(u.checklist) : null, hasInvoice: !!(u?.invoice_id || d.invoiceId),
+      }
+      if (full) Object.assign(dev, { imei, invoiceId: u?.invoice_id || d.invoiceId || null, invoiceUrl: urlOrNull(u?.invoice_id || d.invoiceId), invoice_url: urlOrNull(u?.invoice_id || d.invoiceId), checklist: u?.checklist || null })
+      return dev
+    }))
+  }
+  return out
+}
+
+export async function auctionDevices(a, opts) {
+  return (await auctionDevicesBatch([a], opts)).get(a.id) || []
 }

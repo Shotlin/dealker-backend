@@ -1,4 +1,7 @@
-import { createUnits, ensureUnits } from '../listing-units/units.service.js'
+import { assertImeisFree, createUnits, ensureUnits } from '../listing-units/units.service.js'
+import { assertOwned, urlOrNull } from '../device-invoices/device-invoices.service.js'
+import { deviceType } from '../order-labels/order-lines.js'
+import { isValidImei } from '../qc/qc.engine.js'
 import { productLive } from '../../utils/live-alerts.js'
 import { query, getClient } from '../../config/database.js'
 import { QcService } from '../qc/qc.service.js'
@@ -23,6 +26,19 @@ function cleanHighlights(v) {
   if (!Array.isArray(v)) return null
   const lines = v.map((x) => String(x || '').trim().slice(0, 120)).filter(Boolean).slice(0, 6)
   return lines.length ? { ...lines } : null
+}
+/**
+ * What kind of device is this listing? 'IMEI' (phones, tablets: an IMEI per device), 'DEVICE' (laptops …: no IMEI at
+ * listing time) or 'ACCESSORY' (never needs an invoice, IMEI or QC). The vendor app's `specifications.product_type`
+ * decides; without it the title / category classifier used at packing time does.
+ */
+export function deviceKind(input, categoryName = '') {
+  const t = String(input.specifications?.product_type || '').toLowerCase()
+  if (t === 'accessories' || t === 'accessory') return 'ACCESSORY'
+  if (t === 'mobile' || t === 'tablet') return 'IMEI'
+  if (t === 'laptop') return 'DEVICE'
+  const c = deviceType(String(input.name || ''), categoryName)
+  return c === 'ACCESSORY' ? 'ACCESSORY' : c === 'PHONE' ? 'IMEI' : 'DEVICE'
 }
 const err = (statusCode, message, code = 'LISTING_ERROR') => Object.assign(new Error(message), { statusCode, code })
 const slugify = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '').slice(0, 80)
@@ -121,7 +137,7 @@ export const listingsService = {
               sp.nationwide_shipping_enabled, sp.local_delivery_enabled, sp.weight_grams, sp.seller_sku, sp.sold_count, sp.created_at,
               p.name, p.brand, p.description, p.category_id, c.name AS category_name, p.exchange_enabled, c.exchange_enabled AS category_exchange_enabled, p.images, p.thumbnail_url, p.condition, p.condition_notes,
               p.usage_duration, p.warranty_info, p.accessories_included, p.battery_health, p.serial_number, p.imei, p.has_invoice, p.hsn_code,
-              sp.qc_status, sp.qc_mode, sp.qc_score, sp.qc_notes, sp.qc_checked_at,
+              sp.qc_status, sp.qc_mode, sp.qc_score, sp.qc_notes, sp.qc_checked_at, sp.invoice_id,
               sp.sell_b2c, sp.sell_b2b, sp.wholesale_price, sp.min_order_qty, sp.b2b_discount_pct, sp.b2b_notes, sp.vendor_qc, p.video_url, p.highlights,
               p.gst_rate, p.specifications, p.return_policy_days, p.owner_type, p.owner_vendor_id AS vendor_id, COALESCE(v.name,'Dealkr') AS owner_name
          ${BASE} AND sp.id = $1 ${scope.vendorId ? 'AND p.owner_vendor_id = $2' : ''}`, scope.vendorId ? [id, scope.vendorId] : [id])
@@ -130,6 +146,7 @@ export const listingsService = {
     return { ...r, selling_price: Number(r.selling_price), mrp: r.mrp != null ? Number(r.mrp) : null,
       wholesale_price: r.wholesale_price != null ? Number(r.wholesale_price) : null, min_order_qty: Number(r.min_order_qty || 1),
       b2b_discount_pct: r.b2b_discount_pct != null ? Number(r.b2b_discount_pct) : null,
+      invoice_url: urlOrNull(r.invoice_id),
       images: r.images || [], specifications: r.specifications || {} }
   },
 
@@ -149,7 +166,7 @@ export const listingsService = {
     }
   },
 
-  validate(input, { partial = false } = {}) {
+  validate(input, { partial = false, kind = null, vendor = false } = {}) {
     const e = []
     const b2c = wantsB2c(input)
     const need = (k, label) => { if (!partial && (input[k] === undefined || input[k] === null || input[k] === '')) e.push(`${label} is required`) }
@@ -162,18 +179,37 @@ export const listingsService = {
     if (input.mrp !== undefined && input.mrp !== null && input.price != null && Number(input.mrp) < Number(input.price)) e.push('MRP cannot be lower than the selling price')
     const cond = input.condition
     if (cond && USED.includes(cond) && !partial && !String(input.conditionNotes || '').trim()) e.push('Describe the condition (scratches, usage) for used items')
-    // Every unit of a used / refurbished / open-box listing carries its own QC report (Device 1 … Device N).
+    // Every unit of a used / refurbished / open-box listing carries its own QC report (Device 1 … Device N):
+    // the visual checklist (unitChecklists) for phones, or the simple per-device QC (unitQc) for the rest.
+    const stock = Number(input.stock)
+    const n = `${input.stock} unit${stock === 1 ? '' : 's'}`
     if (cond && cond !== 'NEW' && !partial) {
-      const q = input.unitQc
-      if (!Array.isArray(q) || q.length !== Number(input.stock)) e.push(`Complete the QC for every device — ${input.stock} unit${Number(input.stock) === 1 ? '' : 's'} need a QC report each`)
+      const lists = input.unitChecklists
+      if (kind === 'IMEI' && vendor) {
+        if (!Array.isArray(lists) || lists.length !== stock) e.push(`Run the visual QC for every device — ${n} need a checklist each`)
+        const ims = input.unitImeis
+        if (!Array.isArray(ims) || ims.length !== stock || ims.some((x) => !isValidImei(x))) e.push(`Enter a valid 15-digit IMEI for every device — ${n}`)
+        const ids = input.unitInvoiceIds
+        if (!Array.isArray(ids) || ids.length !== stock || ids.some((x) => !x)) e.push(`Upload the purchase invoice for every device — ${n}`)
+      } else if (Array.isArray(lists) && lists.length) {
+        if (lists.length !== stock) e.push(`Run the visual QC for every device — ${n} need a checklist each`)
+      } else {
+        const q = input.unitQc
+        if (!Array.isArray(q) || q.length !== stock) e.push(`Complete the QC for every device — ${n} need a QC report each`)
+      }
+      if (kind === 'DEVICE' && vendor && !input.invoiceId) e.push('Upload the purchase invoice of this device')
     }
+    if (cond === 'NEW' && !partial && vendor && kind !== 'ACCESSORY' && !input.invoiceId) e.push('Upload the purchase invoice of this device')
+    if (Array.isArray(input.unitImeis) && input.unitImeis.some((x) => x && !isValidImei(x))) e.push('One of the IMEI numbers is not valid')
     if (!partial) this.checkChannels(input, e)
     else if (input.sellB2c === false && input.sellB2b === false) e.push('Choose at least one sales channel (B2B or B2C)')
     if (e.length) throw err(400, e.join('. '), 'VALIDATION_ERROR')
   },
 
   async create(input, scope) {
-    this.validate(input)
+    const catName = input.categoryId ? (await query('SELECT name FROM categories WHERE id = $1', [input.categoryId]))?.rows?.[0]?.name || '' : ''
+    const kind = deviceKind(input, catName)
+    this.validate(input, { kind, vendor: !!scope.vendorId })
     const b2c = wantsB2c(input)
     const b2b = input.sellB2b === true
     // A B2B-only listing is stored with its wholesale price as the base price.
@@ -241,7 +277,16 @@ export const listingsService = {
           b2b ? Number(input.moq ?? 1) : 1, b2c, b2b, b2b ? Number(input.wholesalePrice) : null, b2b ? (input.b2bDiscountPct ?? null) : null,
           b2b ? (input.b2bNotes || null) : null, input.vendorQc ? JSON.stringify(input.vendorQc) : null,
           !!input.partialPaymentEnabled, input.partialType || 'PERCENT', Number(input.partialValue || 0)])).rows[0].id
-      if (input.condition !== 'NEW') await createUnits(client, spId, input.unitQc, { imeis: input.unitImeis || [], actorId: scope.actorId })
+      // Purchase invoices must be this vendor's own (an admin only needs them to exist).
+      const invoiceIds = [input.invoiceId, ...(input.unitInvoiceIds || [])].filter(Boolean)
+      if (invoiceIds.length) await assertOwned(scope.vendorId || null, invoiceIds, client)
+      if (input.invoiceId) await client.query('UPDATE shop_products SET invoice_id = $2 WHERE id = $1', [spId, input.invoiceId])
+      if (invoiceIds.length) await client.query('UPDATE products SET has_invoice = TRUE WHERE id = $1', [pid])
+      if (input.condition !== 'NEW') {
+        const lists = input.unitChecklists || []
+        await createUnits(client, spId, input.unitQc, { imeis: input.unitImeis || [], actorId: scope.actorId, checklists: lists, invoiceIds: input.unitInvoiceIds || [] })
+        if (input.batteryHealth == null && lists[0]?.batteryHealth) await client.query('UPDATE products SET battery_health = $2 WHERE id = $1', [pid, Number(lists[0].batteryHealth)])
+      }
       await client.query('COMMIT')
       await qc.autoIfEnabled(spId)
       return this.detail(spId, { vendorId: null })

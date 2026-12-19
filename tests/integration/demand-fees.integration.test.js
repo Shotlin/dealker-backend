@@ -6,6 +6,7 @@
  * The target database must already be fully migrated.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { usedPhoneFields } from './imei-helper.js'
 import jwt from 'jsonwebtoken'
 
 const d = process.env.DEMAND_TEST_DB ? describe : describe.skip
@@ -47,7 +48,7 @@ d('vendor demand flow (real database)', () => {
     const cat = (await q(`SELECT id FROM categories LIMIT 1`)).rows[0] ?? (await q(`INSERT INTO categories (name, slug) VALUES ($1,$2) RETURNING id`, [`C${rand()}`, `c-${rand()}`])).rows[0]
     const stock = over.stock ?? 6
     const l = await listings.create({
-      name: model, brand, categoryId: cat.id, condition: 'REFURBISHED', stock, unitQc: Array.from({ length: stock }, () => defaultQc({ condition: 'REFURBISHED', productType: 'mobile' })), unitImeis: Array.from({ length: stock }, () => '35' + rand() + rand().slice(0, 4)), specifications: { storage: '128GB' },
+      name: model, brand, categoryId: cat.id, condition: 'REFURBISHED', stock, ...(await usedPhoneFields(v.id, stock)), specifications: { storage: '128GB', product_type: 'mobile' },
       images: ['https://x.test/1.jpg', 'https://x.test/2.jpg', 'https://x.test/3.jpg'], sellB2c: false, sellB2b: true, wholesalePrice: 29500, moq: 2, ...over,
     }, { vendorId: v.id, actorId: v.userId })
     await q(`UPDATE shop_products SET approval_status='APPROVED', listing_status='ACTIVE' WHERE id=$1`, [l.id])

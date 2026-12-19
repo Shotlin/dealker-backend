@@ -11,6 +11,7 @@
 
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
+import { urlOrNull } from '../device-invoices/device-invoices.service.js'
 import { fromPaise, minNextBid, incrementFor, reserveMet, toPaise } from './auction-engine.js'
 
 export class AuctionError extends Error {
@@ -132,6 +133,9 @@ export function serializePublic(a, ctx = {}) {
     badge: a.badge || null,
     category_name: a.category_name || null,
     qc_report: a.qc_report || null,
+    // The exact devices on offer (IMEI masked). The purchase invoice itself is never shown — only that one exists.
+    devices: ctx.devices || [],
+    has_invoice: !!(a.invoice_id || (ctx.devices || []).some((d) => d.hasInvoice)),
     status: a.status,
     audience: a.audience || 'B2C',
     quantity: Number(a.quantity || 1),
@@ -197,6 +201,9 @@ export function serializeAdmin(a, { includePrivate = true } = {}) {
     fee_credit: num(a.fee_credit),
     amount_due: num(a.amount_due),
     server_time: new Date().toISOString(),
+    // Owner / admin only: the purchase invoices, as short-lived signed links.
+    invoice_url: urlOrNull(a.invoice_id),
+    devices: Array.isArray(a.devices) ? a.devices.map((d) => ({ ...d, invoiceUrl: urlOrNull(d.invoiceId), invoice_url: urlOrNull(d.invoiceId) })) : a.devices ?? null,
   }
   if (!includePrivate) delete out.leader_max
   return out

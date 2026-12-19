@@ -20,6 +20,7 @@ import { getClient, query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { WalletRepository } from '../wallet/wallet.repository.js'
 import { ShopProductsRepository } from '../shop-products/shop-products.repository.js'
+import { holdForAuction, releaseForAuction, soldForAuction } from '../listing-units/units.service.js'
 import {
   fromPaise, pickSecondChance, resolveClose, splitForfeitedFee, toPaise, winnerAmountDue,
 } from './auction-engine.js'
@@ -69,6 +70,8 @@ const dbNow = async (client) => (await client.query('SELECT clock_timestamp() AS
 export async function reserveStock(client, a) {
   if (a.stock_reserved) return
   if (!a.shop_product_id) throw new AuctionError('PRODUCT_NOT_LISTED', 'This product has no stock listing to auction', 409)
+  // The devices chosen for this auction are held with the stock (stock goes down once, here — never twice).
+  try { await holdForAuction(client, a) } catch (err) { throw new AuctionError(err.code || 'DEVICES_TAKEN', err.message, 409) }
   try {
     await stockRepo.applyStockChange(client, {
       shopProductId: a.shop_product_id, delta: -Number(a.quantity || 1), type: 'ORDER_DEDUCTION', source: 'API',
@@ -87,6 +90,7 @@ export async function releaseStock(client, a) {
     shopProductId: a.shop_product_id, delta: Number(a.quantity || 1), type: 'CANCELLATION_RESTORE', source: 'API',
     reason: `Released from auction ${a.auction_number}`, metadata: { auction_id: a.id },
   })
+  await releaseForAuction(client, a)
   await client.query('UPDATE auctions SET stock_reserved = FALSE WHERE id = $1', [a.id])
   a.stock_reserved = false
 }
@@ -213,6 +217,7 @@ export async function settleAsSold(client, a, post) {
   }
   await client.query(`UPDATE auctions SET status = 'SOLD', settled_at = NOW(), updated_at = NOW() WHERE id = $1`, [a.id])
   a.status = 'SOLD'
+  await soldForAuction(client, a)
   await logEvent(client, a.id, 'SOLD', {}, { winner_id: a.winner_id, winning_bid: Number(a.winning_bid), losers_settled: regs.length - 1 })
   post.push(() => broadcastState(a))
 }
@@ -250,16 +255,20 @@ async function activateLocked(client, a, post, actor = {}) {
     await broadcastState(a)
     await emitToRoom('hq:global', 'auction:admin_event', { type: 'STARTED', auction_id: a.id, auction_number: a.auction_number })
     const { rows } = await query('SELECT user_id FROM auction_watchers WHERE auction_id = $1', [a.id])
-    // B2B auctions are bid on from the vendor app, so that is the phone to ring.
-    const app = a.audience === 'B2C' ? 'customer' : 'vendor'
+    // B2B auctions are bid on from the vendor app, B2C from the customer app, and BOTH from either: ring the phone of
+    // the app each watcher actually uses (vendor-linked users → vendor app).
+    const vendorUsers = a.audience === 'BOTH' && rows.length
+      ? new Set((await query(`SELECT DISTINCT user_id FROM vendor_users WHERE user_id = ANY($1) AND is_active = TRUE AND deleted_at IS NULL`, [rows.map((r) => r.user_id)])).rows.map((r) => r.user_id))
+      : new Set()
     for (const r of rows) {
+      const app = a.audience === 'B2C' ? 'customer' : a.audience === 'B2B' ? 'vendor' : vendorUsers.has(r.user_id) ? 'vendor' : 'customer'
       await notifyUser(r.user_id, {
         app, title: 'Auction is live', body: `${a.title} — bidding has started.`,
         data: { event: 'auction:started', auction_id: a.id },
       })
     }
     // Customers who asked to hear about every new auction ("Notify me"); watchers were already told above.
-    if (a.audience === 'B2C') {
+    if (a.audience === 'B2C' || a.audience === 'BOTH') {
       const { rows: opted } = await query(
         `SELECT u.id FROM users u WHERE u.is_active = TRUE AND u.notification_preferences->>'auctionAlerts' = 'true'
             AND NOT EXISTS (SELECT 1 FROM auction_watchers w WHERE w.auction_id = $1 AND w.user_id = u.id) LIMIT 2000`, [a.id])

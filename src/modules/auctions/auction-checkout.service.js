@@ -48,6 +48,16 @@ async function businessAddressId(client, userId) {
   return ins[0].id
 }
 
+/** Who won decides the channel: a B2B lot always goes to a business, a BOTH auction goes by the winner's own account. */
+async function winnerIsVendor(client, userId, a) {
+  if (a.audience === 'B2B') return true
+  if (a.audience !== 'BOTH') return false
+  const { rows } = await client.query(
+    `SELECT 1 FROM vendor_users vu JOIN vendors v ON v.id = vu.vendor_id
+      WHERE vu.user_id = $1 AND vu.is_active = TRUE AND vu.deleted_at IS NULL AND v.deleted_at IS NULL AND v.status IN ('VERIFIED','ACTIVE') LIMIT 1`, [userId])
+  return !!rows[0]
+}
+
 export async function checkout(userId, auctionId, { addressId, paymentMethod = 'WALLET', notes = null, expectedAmount = null }) {
   if (!['WALLET', 'ONLINE'].includes(paymentMethod)) {
     throw new AuctionError('INVALID_PAYMENT_METHOD', 'Pay from your wallet or online', 400)
@@ -63,7 +73,8 @@ export async function checkout(userId, auctionId, { addressId, paymentMethod = '
     if (new Date(a.payment_deadline) <= now) throw new AuctionError('DEADLINE_PASSED', 'The payment window for this auction has closed', 409)
 
     // A business (B2B) winner has no address book in the vendor app: deliver to the business address on their profile.
-    if (!addressId && a.audience === 'B2B') addressId = await businessAddressId(client, userId)
+    const asVendor = await winnerIsVendor(client, userId, a)
+    if (!addressId && asVendor) addressId = await businessAddressId(client, userId)
     if (!addressId) throw new AuctionError('ADDRESS_REQUIRED', 'Choose a delivery address', 400)
     const { rows: addr } = await client.query('SELECT * FROM addresses WHERE id = $1 AND user_id = $2', [addressId, userId])
     if (!addr[0]) throw new AuctionError('ADDRESS_NOT_FOUND', 'Delivery address not found', 404)
@@ -77,7 +88,7 @@ export async function checkout(userId, auctionId, { addressId, paymentMethod = '
 
     const subtotal = Number(a.winning_bid)          // the whole lot for a B2B auction
     const lotQty = Number(a.quantity || 1)
-    const channel = a.audience === 'B2B' ? 'B2B' : 'B2C'
+    const channel = asVendor ? 'B2B' : 'B2C'
     const feeCredit = Number(a.fee_credit)
     const amountDue = Number(a.amount_due)
     // Price guard (optional so older apps keep working): the amount the winner saw on the pay sheet.
@@ -93,7 +104,7 @@ export async function checkout(userId, auctionId, { addressId, paymentMethod = '
       await client.query('INSERT INTO wallets (user_id, balance) VALUES ($1, 0) ON CONFLICT (user_id) DO NOTHING', [userId])
       wallet = await walletRepo.getForUpdate(client, userId)
       if (toPaise(wallet.balance) < toPaise(amountDue)) {
-        throw new AuctionError('INSUFFICIENT_WALLET', a.audience === 'B2B' ? 'Not enough wallet balance — move money from your sales earnings into your Dealkr wallet' : 'Not enough wallet balance — add money or pay online', 402, {
+        throw new AuctionError('INSUFFICIENT_WALLET', asVendor ? 'Not enough wallet balance — move money from your sales earnings into your Dealkr wallet' : 'Not enough wallet balance — add money or pay online', 402, {
           required: amountDue, balance: Number(wallet.balance), shortfall: fromPaise(toPaise(amountDue) - toPaise(wallet.balance)),
         })
       }

@@ -1,6 +1,7 @@
 import { listingsService as svc } from './listings.service.js'
 import { requireVendorScope } from '../../middlewares/vendor-scope.js'
 import * as units from '../listing-units/units.service.js'
+import { assertOwned } from '../device-invoices/device-invoices.service.js'
 
 const wrap = (fn) => async (req, reply) => {
   try { return await fn(req, reply) } catch (e) {
@@ -30,6 +31,12 @@ const bodySchema = {
     videoUrl: { type: ['string', 'null'], maxLength: 2048 }, vendorQc: { type: ['object', 'null'] },
     highlights: { type: ['array', 'null'], items: { type: 'string', maxLength: 120 }, maxItems: 6 },
     unitQc: { type: 'array', maxItems: 500, items: { type: 'object' } }, unitImeis: { type: 'array', maxItems: 500, items: { type: ['string', 'null'] } },
+    // Purchase invoice (NEW devices: listing level) and, for used phones, one invoice + one visual checklist per device.
+    invoiceId: { type: 'string', format: 'uuid' },
+    unitInvoiceIds: { type: 'array', maxItems: 500, items: { type: 'string', format: 'uuid' } },
+    // `answers` has no declared properties on purpose: the answers are validated against the checklist and a declared
+    // sub-schema would make the server's removeAdditional strip them.
+    unitChecklists: { type: 'array', maxItems: 500, items: { type: 'object', properties: { answers: { type: 'object' }, batteryHealth: { type: 'integer', minimum: 1, maximum: 100 }, notes: { type: 'string', maxLength: 300 } } } },
   },
   additionalProperties: false,
 }
@@ -82,11 +89,23 @@ export async function vendorListingRoutes(fastify) {
     const all = await units.unitsOf(req.params.id)
     const u = all.find((x) => x.unit_no === Number(req.params.unitNo))
     if (!u) return { success: false, message: 'Device not found', code: 'NOT_FOUND' }
-    return { success: true, data: { unit_no: u.unit_no, imei: u.imei, qc: u.qc, score: u.qc_score, sold: u.sold } }
+    return { success: true, data: { unit_no: u.unit_no, imei: u.imei, qc: u.qc, score: u.qc_score, sold: u.sold, battery_health: u.battery_health, invoice_id: u.invoice_id || null, checklist: u.checklist || null } }
   }))
-  fastify.put('/:id/units/:unitNo', { preHandler: pre, schema: { body: { type: 'object', required: ['qc'], properties: { qc: { type: 'object' } } } } }, wrap(async (req) => {
+  // Replace one device's QC: the old v2 body ({qc}) or the visual checklist ({checklist:{answers}, batteryHealth, notes}).
+  fastify.put('/:id/units/:unitNo', { preHandler: pre, schema: { body: { type: 'object', properties: {
+    qc: { type: 'object' }, batteryHealth: { type: 'integer', minimum: 1, maximum: 100 }, notes: { type: 'string', maxLength: 300 },
+    checklist: { type: 'object', properties: { answers: { type: 'object' }, batteryHealth: { type: 'integer', minimum: 1, maximum: 100 }, notes: { type: 'string', maxLength: 300 } } },
+  } } } }, wrap(async (req) => {
     await svc.detail(req.params.id, scope(req))
-    return { success: true, data: await units.updateUnit(req.params.id, Number(req.params.unitNo), req.body.qc, scope(req).actorId) }
+    const b = req.body || {}
+    if (!b.qc && !b.checklist) throw Object.assign(new Error('Send the device QC'), { statusCode: 422, code: 'VALIDATION' })
+    const checklist = b.checklist ? { answers: b.checklist.answers, batteryHealth: b.batteryHealth ?? b.checklist.batteryHealth, notes: b.notes ?? b.checklist.notes } : null
+    return { success: true, data: await units.updateUnit(req.params.id, Number(req.params.unitNo), b.qc, scope(req).actorId, { checklist }) }
+  }))
+  fastify.put('/:id/units/:unitNo/invoice', { preHandler: pre, schema: { params: { type: 'object', required: ['id', 'unitNo'], properties: { id: { type: 'string', format: 'uuid' }, unitNo: { type: 'integer', minimum: 1 } } }, body: { type: 'object', required: ['invoiceId'], properties: { invoiceId: { type: 'string', format: 'uuid' } } } } }, wrap(async (req) => {
+    await svc.detail(req.params.id, scope(req))
+    await assertOwned(scope(req).vendorId, [req.body.invoiceId])
+    return { success: true, data: await units.setUnitInvoice(req.params.id, Number(req.params.unitNo), req.body.invoiceId) }
   }))
   fastify.put('/:id/units/:unitNo/imei', { preHandler: pre, schema: { params: { type: 'object', required: ['id', 'unitNo'], properties: { id: { type: 'string', format: 'uuid' }, unitNo: { type: 'integer', minimum: 1 } } }, body: { type: 'object', required: ['imei'], additionalProperties: false, properties: { imei: { type: 'string', pattern: '^[0-9]{15}$' } } } } }, wrap(async (req) => {
     await svc.detail(req.params.id, scope(req))

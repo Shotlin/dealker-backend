@@ -63,10 +63,30 @@ async function sellerOrder(run, orderId, vendorId) {
       WHERE so.id = $1`, [orderId])).rows[0]
   if (!so || (vendorId && so.vendor_id !== vendorId)) throw notFound()
   const items = (await run(
-    `SELECT oi.id, oi.product_name AS name, oi.quantity, oi.product_snapshot, c.name AS category, pc.name AS parent_category, p.imei, p.serial_number
+    `SELECT oi.id, oi.product_name AS name, oi.quantity, oi.product_snapshot, c.name AS category, pc.name AS parent_category, p.imei, p.serial_number,
+            oi.shop_product_id, p.condition
        FROM order_items oi LEFT JOIN products p ON p.id = oi.product_id
        LEFT JOIN categories c ON c.id = p.category_id LEFT JOIN categories pc ON pc.id = c.parent_id
       WHERE oi.seller_order_id = $1 ORDER BY oi.created_at, oi.id`, [orderId])).rows
+  // Auction: the devices were chosen (with their IMEI) when the auction was created, so packing never asks for them again.
+  let auctionImeis = []
+  if (so.auction_id) {
+    const au = (await run('SELECT devices, shop_product_id FROM auctions WHERE id = $1', [so.auction_id])).rows[0]
+    const devs = Array.isArray(au?.devices) ? au.devices : []
+    if (devs.length) {
+      const ims = (await run('SELECT unit_no, imei FROM listing_units WHERE shop_product_id = $1 AND unit_no = ANY($2)', [au.shop_product_id, devs.map((d) => Number(d.unitNo))])).rows
+      auctionImeis = devs.map((d) => ims.find((r) => r.unit_no === Number(d.unitNo))?.imei || d.imei || null)
+    }
+  }
+  // Retail: for a used listing the vendor picks one of the IMEIs recorded at listing time instead of typing it.
+  const choicesOf = async (it) => {
+    if (so.auction_id || !it.shop_product_id || !it.condition || it.condition === 'NEW') return []
+    const { rows } = await run(
+      `SELECT unit_no, imei FROM listing_units WHERE shop_product_id = $1 AND imei IS NOT NULL AND status IN ('AVAILABLE', 'SOLD')
+          AND seller_order_item_id IS NULL AND auction_id IS NULL AND b2b_order_id IS NULL
+        ORDER BY (status = 'SOLD') DESC, unit_no LIMIT 200`, [it.shop_product_id])
+    return rows.map((r) => ({ unitNo: r.unit_no, imei: r.imei }))
+  }
   const da = so.delivery_address || {}
   const wholesale = items.some((i) => i.product_snapshot?.pricingMode === 'wholesale')
   const list = items.length ? items : [{ id: 'order', name: `Order ${so.seller_order_number}`, quantity: 1 }]
@@ -80,12 +100,16 @@ async function sellerOrder(run, orderId, vendorId) {
       to: { name: da.name || da.full_name || da.fullName || 'Customer', address: addressLines(da), phone: da.phone || da.mobile, pincode: da.pincode || da.pin, city: da.city, state: da.state },
       cod: so.payment_method === 'COD' ? Number(so.total_payable) : 0,
     },
-    lines: list.map((it) => {
+    lines: await Promise.all(list.map(async (it) => {
       const type = items.length ? deviceType(it.name, `${it.category || ''} ${it.parent_category || ''}`) : 'DEVICE'
       // The listing's own IMEI is only a suggestion: the seller confirms the device actually in the box.
       const suggestion = Number(it.quantity) === 1 ? it.imei || it.serial_number || null : null
-      return { key: String(it.id), title: it.name, qty: Number(it.quantity), type, units: Array.from({ length: unitsOf(it.quantity, type) }, (_, i) => ({ unitNo: i + 1, known: null, suggestion })) }
-    }),
+      const choices = type === 'ACCESSORY' ? [] : await choicesOf(it)
+      return {
+        key: String(it.id), title: it.name, qty: Number(it.quantity), type, shopProductId: it.shop_product_id || null, choices,
+        units: Array.from({ length: unitsOf(it.quantity, type) }, (_, i) => ({ unitNo: i + 1, known: auctionImeis[i] || null, suggestion: auctionImeis[i] || suggestion })),
+      }
+    })),
   }
 }
 

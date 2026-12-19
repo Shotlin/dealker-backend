@@ -1,4 +1,4 @@
-import { firstUnitAsQc } from '../listing-units/units.service.js'
+import { firstUnitAsQc, listUnits } from '../listing-units/units.service.js'
 import { query } from '../../config/database.js'
 import { QcService } from '../qc/qc.service.js'
 
@@ -65,10 +65,10 @@ export async function getCondition(productId) {
   const { rows } = await query(
     `SELECT p.condition, p.condition_notes, p.usage_duration, p.battery_health, p.warranty_info,
             p.accessories_included, p.has_invoice, p.imei, p.specifications,
-            sp.vendor_qc, sp.qc_status, sp.shop_id
+            sp.vendor_qc, sp.qc_status, sp.shop_id, sp.invoice_id
        FROM products p
        LEFT JOIN LATERAL (
-         SELECT vendor_qc, qc_status, shop_id FROM shop_products
+         SELECT vendor_qc, qc_status, shop_id, invoice_id FROM shop_products
           WHERE product_id = p.id AND deleted_at IS NULL AND approval_status = 'APPROVED'
           ORDER BY created_at DESC LIMIT 1) sp ON TRUE
       WHERE p.id = $1`, [productId]
@@ -86,7 +86,14 @@ export async function getCondition(productId) {
     : []
   // A listing with per-device QC shows the FIRST device still for sale; older listings keep the listing-level QC.
   const qc = isUsed ? ((await firstUnitAsQc(productId)) || (await new QcService().publicReport(productId))) : null
+  // Per-device reports: the shown device's checklist at the top level, plus the first devices still for sale.
+  const devices = isUsed ? (await listUnits(productId, { limit: 10 }).catch(() => ({ items: [] }))).items : []
+  const shown = devices.find((d) => d.status === 'AVAILABLE') || null
   return {
+    checklist_report: qc?.checklist_report ?? shown?.checklist_report ?? null,
+    // The invoice itself is never exposed — buyers only see that a purchase invoice was verified.
+    has_invoice: !!(qc?.has_invoice || shown?.has_invoice || r.invoice_id),
+    units: devices,
     shopId: r.shop_id || null,
     condition,
     label: LABELS[condition] || condition,

@@ -168,6 +168,16 @@ export const buildApp = async () => {
   await app.register(async (i) => i.register((await import("./modules/sell-requests/sell-requests.routes.js")).sellEvidenceFileRoutes), {
     prefix: "/api/v1/media",
   });
+  // Purchase invoices of devices (private; signed, expiring links only)
+  await app.register(async (i) => i.register((await import("./modules/device-invoices/device-invoices.routes.js")).deviceInvoiceFileRoutes), {
+    prefix: "/api/v1/media",
+  });
+  await app.register(async (i) => i.register((await import("./modules/device-invoices/device-invoices.routes.js")).vendorDeviceInvoiceRoutes), {
+    prefix: "/api/v1/vendor/device-invoices",
+  });
+  await app.register(async (i) => i.register((await import("./modules/device-invoices/device-invoices.routes.js")).adminDeviceInvoiceRoutes), {
+    prefix: "/api/v1/admin/device-invoices",
+  });
   await app.register(async (i) => i.register((await import("./modules/listings/listings.routes.js")).adminListingRoutes), {
     prefix: "/api/v1/admin/listings",
   });

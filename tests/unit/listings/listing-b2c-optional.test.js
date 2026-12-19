@@ -18,6 +18,8 @@ const { listingsService, wantsB2c } = await import('../../../src/modules/listing
 
 const base = { name: 'iPhone 16', categoryId: 'c1', condition: 'NEW', stock: 10, images: ['a', 'b', 'c'] }
 
+const INVOICE = '9f1f0a7e-1111-4222-8333-444455556666'
+
 describe('B2C is optional on a B2B listing', () => {
   it('wantsB2c: explicit flag wins; B2B without the flag is B2B-only; no flags = retail', () => {
     expect(wantsB2c({ sellB2b: true })).toBe(false)
@@ -40,12 +42,13 @@ describe('B2C is optional on a B2B listing', () => {
       if (/^(BEGIN|COMMIT|ROLLBACK)/.test(sql)) return { rows: [] }
       if (/FROM shops s JOIN vendors v/.test(sql)) return { rows: [{ id: 'shop-1' }] }
       if (/INSERT INTO products/.test(sql)) return { rows: [{ id: 'p1' }] }
+      if (/FROM device_invoices/.test(sql)) return { rows: [{ id: INVOICE }] }
       if (/INSERT INTO shop_products/.test(sql)) { inserts.push(params); return { rows: [{ id: 'sp1' }] } }
       return { rows: [] }
     })
     // detail() after commit is not under test
     vi.spyOn(listingsService, 'detail').mockResolvedValue({ ok: true })
-    await listingsService.create({ ...base, sellB2b: true, wholesalePrice: 900, moq: 2 }, { vendorId: 'v1' })
+    await listingsService.create({ ...base, invoiceId: INVOICE, sellB2b: true, wholesalePrice: 900, moq: 2 }, { vendorId: 'v1' })
     // params: …, $18 moq, $19 sell_b2c, $20 sell_b2b
     expect(inserts[0][18]).toBe(false)
     expect(inserts[0][19]).toBe(true)

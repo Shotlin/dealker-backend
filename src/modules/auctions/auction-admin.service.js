@@ -13,6 +13,12 @@ import { auctionApproved } from '../../utils/live-alerts.js'
 import crypto from 'node:crypto'
 import { query } from '../../config/database.js'
 import { fromPaise, toPaise, validateFee } from './auction-engine.js'
+import { assertOwned } from '../device-invoices/device-invoices.service.js'
+import { assertImeisFree, auctionDevicesBatch, deriveQc, ensureUnits } from '../listing-units/units.service.js'
+import { deviceKind } from '../listings/listings.service.js'
+import { isValidImei } from '../qc/qc.engine.js'
+import { defectsOf, scoreOf } from '../listing-units/units.qc.js'
+import { reportOf as checklistReportOf } from '../sell-requests/qc-checklist.js'
 import {
   AuctionError, broadcastState, getSettings, invalidateSettingsCache, logEvent, serializeAdmin,
 } from './auction.shared.js'
@@ -115,7 +121,7 @@ function normalise(input, settings, base = null) {
  */
 function cleanQc(v) {
   if (!v || typeof v !== 'object') return null
-  const obj = (x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.entries(x).slice(0, 30) : [])
+  const obj = (x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.entries(x).slice(0, 60) : [])
   const checklist = {}
   for (const [k, val] of obj(v.checklist)) if (['string', 'number'].includes(typeof val)) checklist[String(k).slice(0, 80)] = String(val).slice(0, 120)
   const checks = {}
@@ -137,6 +143,95 @@ function qcFromProduct(vq) {
   })
 }
 
+/** Errors thrown by the units / invoices modules carry a statusCode; the auction routes only understand AuctionError. */
+const asAuctionError = (e) => (e instanceof AuctionError || !e?.statusCode ? e : new AuctionError(e.code || 'VALIDATION', e.message, e.statusCode))
+
+const cleanImei = (v) => (v ? String(v).replace(/[\s-]/g, '') : null)
+
+/** The old flat QC shape (label → answer) built from a visual checklist report, so older apps still render it. */
+function qcFromDevice(report, notes, photos = []) {
+  const checklist = {}
+  for (const sec of report?.sections || []) for (const it of sec.items) checklist[it.label] = it.value
+  return cleanQc({ checklist, checks: {}, photos, notes })
+}
+
+/**
+ * Validates and saves the devices an auction sells, inside the caller's transaction.
+ *  - NEW device: a purchase invoice for the lot (vendor: required; falls back to the listing's own invoice).
+ *  - used / refurbished phone: `devices` = N units of the listing, each with IMEI, invoice and visual checklist; the data is
+ *    saved back onto the unit. A device entry may omit the checklist / invoice when the unit already has them.
+ *  - other used devices: a lot invoice, `devices:[{unitNo}]` optional.
+ * Accessories never need any of it. Admins are exempt from the required fields.
+ * @returns {{devices: object[]|null, invoiceId: string|null, qcReport: object|null}}
+ */
+async function applyDevices(client, actor, { spId, product, categoryName, spInvoiceId, quantity, devices, invoiceId }) {
+  const strict = !isAdmin(actor)
+  const vendorId = strict ? actor.vendorId : null
+  const kind = deviceKind(product, categoryName)
+  const isNew = !product.condition || product.condition === 'NEW'
+  const bad = (m, code = 'VALIDATION') => new AuctionError(code, m, 422)
+  if (kind === 'ACCESSORY') return { devices: null, invoiceId: null, qcReport: undefined }
+  const lotInvoice = invoiceId || spInvoiceId || null
+  if (isNew || kind === 'DEVICE') {
+    if (strict && !lotInvoice) throw bad('Upload the purchase invoice of this device')
+    if (invoiceId) await assertOwned(vendorId, [invoiceId], client)
+  }
+  const out = { devices: null, invoiceId: isNew || kind === 'DEVICE' ? (invoiceId || null) : null, qcReport: undefined }
+  if (isNew) return out
+  const list = Array.isArray(devices) ? devices : null
+  if (!list) {
+    if (strict && kind === 'IMEI') throw bad(`Choose the ${quantity === 1 ? 'device' : `${quantity} devices`} for this auction and add each IMEI, invoice and QC`)
+    return out
+  }
+  if (list.length !== quantity) throw bad(`Choose exactly ${quantity} device${quantity === 1 ? '' : 's'} for this auction`)
+  const nos = list.map((d) => Number(d?.unitNo))
+  if (nos.some((n) => !Number.isInteger(n) || n < 1) || new Set(nos).size !== nos.length) throw bad('Choose each device only once')
+  const { rows } = await client.query(
+    `SELECT unit_no, imei, status, auction_id, checklist, auto_filled, invoice_id FROM listing_units WHERE shop_product_id = $1 AND unit_no = ANY($2) ORDER BY unit_no FOR UPDATE`, [spId, nos])
+  const unitOf = new Map(rows.map((r) => [r.unit_no, r]))
+  const saved = []
+  let firstReport = null, firstNotes = ''
+  for (const d of list) {
+    const no = Number(d.unitNo)
+    const u = unitOf.get(no)
+    if (!u) throw new AuctionError('NOT_FOUND', `Device ${no} was not found on this listing`, 404)
+    if (u.status !== 'AVAILABLE') throw new AuctionError('DEVICE_UNAVAILABLE', `Device ${no} is not available — it is already reserved or sold`, 409)
+    const sets = []; const vals = [spId, no]
+    const set = (col, v) => { vals.push(v); sets.push(`${col} = $${vals.length}`) }
+    let imei = u.imei
+    if (kind === 'IMEI') {
+      const given = cleanImei(d.imei)
+      if (u.imei && given && given !== u.imei) throw bad(`Device ${no}: the IMEI does not match the one on file`, 'IMEI_MISMATCH')
+      if (!u.imei) {
+        if (!given) { if (strict) throw bad(`Device ${no}: enter the IMEI`) } else {
+          if (!isValidImei(given)) throw bad(`Device ${no}: enter a valid 15-digit IMEI`, 'INVALID_IMEI')
+          await assertImeisFree(client, [given], { exceptUnit: { shopProductId: spId, unitNo: no } })
+          imei = given; set('imei', given)
+        }
+      }
+    }
+    if (d.checklist) {
+      const cl = { answers: d.checklist.answers ?? d.checklist, batteryHealth: d.batteryHealth ?? d.checklist.batteryHealth, notes: d.notes ?? d.checklist.notes }
+      const { qc, answers } = deriveQc({ checklist: cl }, no)
+      set('qc', JSON.stringify(qc)); set('qc_score', scoreOf(qc)); set('battery_health', qc.battery.health); set('defects', defectsOf(qc))
+      set('checklist', JSON.stringify(answers)); set('auto_filled', false); set('checked_at', new Date())
+      if (!firstReport) { firstReport = checklistReportOf(answers); firstNotes = qc.notes || '' }
+    } else if (kind === 'IMEI' && strict && !(u.checklist && !u.auto_filled)) {
+      throw bad(`Device ${no}: run the visual QC`, 'QC_REQUIRED')
+    } else if (!firstReport && u.checklist) { firstReport = checklistReportOf(u.checklist) }
+    const inv = d.invoiceId || u.invoice_id || null
+    if (kind === 'IMEI' && strict && !inv) throw bad(`Device ${no}: upload its purchase invoice`)
+    if (d.invoiceId) { await assertOwned(vendorId, [d.invoiceId], client); set('invoice_id', d.invoiceId) }
+    if (sets.length) await client.query(`UPDATE listing_units SET ${sets.join(', ')} WHERE shop_product_id = $1 AND unit_no = $2`, vals)
+    saved.push({ unitNo: no, imei: imei || null, invoiceId: inv, batteryHealth: null })
+  }
+  const { rows: bats } = await client.query('SELECT unit_no, battery_health FROM listing_units WHERE shop_product_id = $1 AND unit_no = ANY($2)', [spId, nos])
+  for (const d of saved) d.batteryHealth = bats.find((b) => b.unit_no === d.unitNo)?.battery_health ?? null
+  out.devices = saved
+  if (firstReport) out.qcReport = qcFromDevice(firstReport, firstNotes)
+  return out
+}
+
 const genNumber = () => `AU-${new Date().toISOString().slice(2, 10).replaceAll('-', '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`
 
 // ── create / update ─────────────────────────────────────────────────────
@@ -147,7 +242,8 @@ export async function createAuction(actor, input) {
   if (!input.productId) throw new AuctionError('VALIDATION', 'Choose a product', 422)
 
   const { rows: prod } = await query(
-    `SELECT p.id, p.name, p.description, p.thumbnail_url, p.images, p.video_url, p.owner_type, p.owner_vendor_id
+    `SELECT p.id, p.name, p.description, p.thumbnail_url, p.images, p.video_url, p.owner_type, p.owner_vendor_id, p.condition, p.specifications,
+            (SELECT name FROM categories WHERE id = p.category_id) AS category_name
        FROM products p WHERE p.id = $1 AND p.is_active = TRUE`, [input.productId]
   )
   const p = prod[0]
@@ -158,14 +254,15 @@ export async function createAuction(actor, input) {
   if (dup[0]) throw new AuctionError('PRODUCT_ALREADY_IN_AUCTION', 'This product already has an active auction', 409)
 
   const { rows: sp } = await query(
-    `SELECT id, shop_id, stock_quantity, vendor_qc FROM shop_products
+    `SELECT id, shop_id, stock_quantity, vendor_qc, invoice_id FROM shop_products
       WHERE product_id = $1 AND deleted_at IS NULL ORDER BY stock_quantity DESC LIMIT 1`, [p.id]
   )
   if (!sp[0]) throw new AuctionError('PRODUCT_NOT_LISTED', 'This product is not listed in any shop', 409)
-  const audience = input.audience === 'B2B' ? 'B2B' : 'B2C'
+  // B2B = vendors only (lots), B2C = customers only, BOTH = customers and verified vendors (always one unit).
+  const audience = ['B2B', 'BOTH'].includes(input.audience) ? input.audience : 'B2C'
   const quantity = audience === 'B2B' ? Number(input.quantity ?? 1) : 1
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100000) throw new AuctionError('VALIDATION', 'Quantity must be a whole number of 1 or more', 422)
-  if (audience === 'B2C' && input.quantity != null && Number(input.quantity) !== 1) throw new AuctionError('VALIDATION', 'Customer auctions sell one unit — use a business (B2B) auction for lots', 422)
+  if (audience !== 'B2B' && input.quantity != null && Number(input.quantity) !== 1) throw new AuctionError('VALIDATION', 'Customer auctions sell one unit — use a business (B2B) auction for lots', 422)
   if (Number(sp[0].stock_quantity) < quantity) {
     throw new AuctionError('OUT_OF_STOCK', quantity > 1 ? `Only ${sp[0].stock_quantity} in stock — a lot of ${quantity} needs more` : 'This product is out of stock', 409)
   }
@@ -187,6 +284,7 @@ export async function createAuction(actor, input) {
     }
   }
 
+  if (!p.condition || p.condition !== 'NEW') await ensureUnits(sp[0].id) // devices of an older listing that has none yet
   const status = input.saveAsDraft
     ? 'DRAFT'
     : (!isAdmin(actor) && settings.vendor_auctions_require_approval) ? 'PENDING_APPROVAL' : 'SCHEDULED'
@@ -200,6 +298,10 @@ export async function createAuction(actor, input) {
 
   return withTx(async (client, post) => {
     let row
+    let dev
+    try {
+      dev = await applyDevices(client, actor, { spId: sp[0].id, product: p, categoryName: p.category_name, spInvoiceId: sp[0].invoice_id, quantity, devices: input.devices, invoiceId: input.invoiceId })
+    } catch (e) { throw asAuctionError(e) }
     try {
       const { rows } = await client.query(
         `INSERT INTO auctions (
@@ -207,8 +309,8 @@ export async function createAuction(actor, input) {
            title, description, image_url, images, status, start_price, reserve_price, bid_increment, increment_tiers, buy_now_price,
            registration_fee, fee_vendor_share_pct, loser_fee_refund_pct, anti_snipe_window_sec, anti_snipe_extend_sec,
            max_extensions, payment_window_hours, max_offer_rounds, starts_at, ends_at, original_ends_at, current_price, relisted_from,
-           audience, quantity, eligible_vendor_ids, video_url, qc_report)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$28,$14,$29,$30,$31,$32,$33,$34)
+           audience, quantity, eligible_vendor_ids, video_url, qc_report, devices, invoice_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$28,$14,$29,$30,$31,$32,$33,$34,$35,$36)
          RETURNING *`,
         [
           genNumber(), p.id, sp[0].id, sp[0].shop_id, p.owner_vendor_id || null, p.owner_type, actor.userId, actor.kind,
@@ -224,7 +326,8 @@ export async function createAuction(actor, input) {
           settings.max_offer_rounds, n.startsAt, n.endsAt, input.relistedFrom || null,
           audience, quantity, eligibleVendors,
           input.videoUrl !== undefined ? (input.videoUrl ? String(input.videoUrl).slice(0, 2048) : null) : (p.video_url || null),
-          input.qcReport !== undefined ? cleanQc(input.qcReport) : qcFromProduct(sp[0].vendor_qc),
+          input.qcReport !== undefined ? cleanQc(input.qcReport) : (dev.qcReport ? { ...dev.qcReport, photos: qcFromProduct(sp[0].vendor_qc)?.photos || [] } : qcFromProduct(sp[0].vendor_qc)),
+          dev.devices ? JSON.stringify(dev.devices) : null, dev.invoiceId,
         ]
       )
       row = rows[0]
@@ -282,6 +385,27 @@ export async function updateAuction(actor, id, input) {
         if (found.length !== ids.length) throw new AuctionError('VALIDATION', 'One of the invited vendors does not exist', 422)
       }
       set('eligible_vendor_ids', ids.length ? ids : null)
+    }
+
+    if (input.devices === undefined && input.invoiceId !== undefined) {
+      try { if (input.invoiceId) await assertOwned(isAdmin(actor) ? null : actor.vendorId, [input.invoiceId], client) } catch (e) { throw asAuctionError(e) }
+      set('invoice_id', input.invoiceId || null)
+    } else if (input.devices !== undefined) {
+      if (a.stock_reserved) throw new AuctionError('DEVICES_LOCKED', 'The devices cannot change once the auction is scheduled — cancel and relist instead', 409)
+      const { rows: pr } = await client.query(
+        `SELECT p.name, p.condition, p.specifications, (SELECT name FROM categories WHERE id = p.category_id) AS category_name, sp.invoice_id
+           FROM products p LEFT JOIN shop_products sp ON sp.id = $2 WHERE p.id = $1`, [a.product_id, a.shop_product_id])
+      if (pr[0]) {
+        let dev
+        try {
+          dev = await applyDevices(client, actor, {
+            spId: a.shop_product_id, product: pr[0], categoryName: pr[0].category_name, spInvoiceId: pr[0].invoice_id, quantity: Number(a.quantity),
+            devices: input.devices !== undefined ? input.devices : a.devices, invoiceId: input.invoiceId !== undefined ? input.invoiceId : a.invoice_id,
+          })
+        } catch (e) { throw asAuctionError(e) }
+        if (input.devices !== undefined) { set('devices', dev.devices ? JSON.stringify(dev.devices) : null); if (dev.qcReport && input.qcReport === undefined) set('qc_report', { ...dev.qcReport, photos: a.qc_report?.photos || [] }) }
+        if (input.invoiceId !== undefined) set('invoice_id', dev.invoiceId)
+      }
     }
 
     const touchesRules = [...pricingKeys, 'endsAt', 'durationHours'].some((k) => input[k] !== undefined)
@@ -471,6 +595,8 @@ export async function relist(actor, id, { startsAt, endsAt, durationHours } = {}
     startsAt: startsAt || new Date(Date.now() + 5 * 60000).toISOString(),
     endsAt, durationHours: endsAt ? undefined : (durationHours || 24),
     audience: a.audience, quantity: Number(a.quantity), eligibleVendorIds: a.eligible_vendor_ids || undefined,
+    // the devices keep the IMEI / invoice / checklist already saved on their units
+    devices: Array.isArray(a.devices) ? a.devices.map((d) => ({ unitNo: d.unitNo, imei: d.imei, invoiceId: d.invoiceId })) : undefined, invoiceId: a.invoice_id || undefined,
     relistedFrom: a.id, saveAsDraft: true,
   })
 }
@@ -489,7 +615,7 @@ export async function listManage(actor, { status = '', q = '', ownerType = '', a
   if (status) { params.push(String(status).split(',')); where.push(`a.status = ANY($${params.length})`) }
   if (q) { params.push(`%${q}%`); where.push(`(a.title ILIKE $${params.length} OR a.auction_number ILIKE $${params.length})`) }
   if (ownerType) { params.push(ownerType); where.push(`a.owner_type = $${params.length}`) }
-  if (audience === 'B2B' || audience === 'B2C') { params.push(audience); where.push(`a.audience = $${params.length}`) }
+  if (['B2B', 'B2C', 'BOTH'].includes(audience)) { params.push(audience); where.push(`a.audience = $${params.length}`) }
   const scope = scopeClause(actor, params)
   const base = `FROM auctions a LEFT JOIN vendors v ON v.id = a.vendor_id WHERE ${where.join(' AND ')}${scope}`
   const offset = (Math.max(1, page) - 1) * limit
@@ -565,8 +691,10 @@ export async function getManage(actor, id) {
   ])
 
   const mask = (phone) => (phone ? `${String(phone).slice(0, 2)}******${String(phone).slice(-2)}` : null)
+  // Owner / admin see every device in full: IMEI, invoice link, checklist report.
+  const deviceReports = (await auctionDevicesBatch([a], { full: true })).get(a.id) || []
   return {
-    auction: serializeAdmin(a, { includePrivate: admin }),
+    auction: { ...serializeAdmin(a, { includePrivate: admin }), ...(deviceReports.length ? { devices: deviceReports } : {}) },
     registrations: regs.rows.map((r) => ({
       ...r, fee_amount: Number(r.fee_amount), refund_amount: Number(r.refund_amount), forfeited_amount: Number(r.forfeited_amount),
       highest_bid: admin && r.highest_bid != null ? Number(r.highest_bid) : null,
@@ -749,7 +877,7 @@ export async function unblockBidder(actor, userId) {
 export async function listOrders(actor, { audience = '', status = '', q = '', page = 1, limit = 20 } = {}) {
   const params = []
   const where = [`a.winner_id IS NOT NULL`]
-  if (audience === 'B2B' || audience === 'B2C') { params.push(audience); where.push(`a.audience = $${params.length}`) }
+  if (['B2B', 'B2C', 'BOTH'].includes(audience)) { params.push(audience); where.push(`a.audience = $${params.length}`) }
   if (q) { params.push(`%${q}%`); where.push(`(a.title ILIKE $${params.length} OR a.auction_number ILIKE $${params.length} OR o.order_number ILIKE $${params.length})`) }
   if (status === 'AWAITING_PAYMENT') where.push(`a.status = 'AWAITING_PAYMENT'`)
   else if (status === 'IN_PROGRESS') where.push(`o.id IS NOT NULL AND o.status NOT IN ('DELIVERED','COMPLETED','CANCELLED','REFUNDED')`)

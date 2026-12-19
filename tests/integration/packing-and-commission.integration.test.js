@@ -3,7 +3,7 @@
  *   PACKING_TEST_DB=1 DB_HOST=… DB_NAME=… (fully migrated scratch DB) npx vitest run tests/integration/packing-and-commission.integration.test.js
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { recordImeis } from './imei-helper.js'
+import { makeInvoice, recordImeis } from './imei-helper.js'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -255,7 +255,7 @@ d('packing proof and product commission (real database)', () => {
       const { listingsService } = await import('../../src/modules/listings/listings.service.js')
       const cat = (await q(`INSERT INTO categories (name, slug) VALUES ($1,$1) RETURNING id`, [`pk-${rand()}`])).rows[0].id
       const l = await listingsService.create({
-        name: `PK phone ${rand()}`, brand: 'PK', categoryId: cat, condition: 'NEW', stock: 5, specifications: {},
+        name: `PK phone ${rand()}`, brand: 'PK', categoryId: cat, condition: 'NEW', stock: 5, invoiceId: await makeInvoice(T.seller.vendorId), specifications: {},
         images: ['https://x.test/1.jpg', 'https://x.test/2.jpg', 'https://x.test/3.jpg'], sellB2c: false, sellB2b: true, wholesalePrice: 10000, moq: 1,
         partialPaymentEnabled: true, partialType: 'FLAT', partialValue: advance,
       }, { vendorId: T.seller.vendorId, actorId: T.seller.id })

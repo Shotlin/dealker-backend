@@ -21,6 +21,7 @@ import {
   serializePublic, toEngineCfg, toEngineState,
 } from './auction.shared.js'
 import { closeLocked, lockAuction, withTx } from './auction-settlement.service.js'
+import { auctionDevicesBatch } from '../listing-units/units.service.js'
 
 const walletRepo = new WalletRepository()
 const PUBLIC_STATUSES = ['SCHEDULED', 'LIVE', 'PAUSED', 'AWAITING_PAYMENT', 'SOLD', 'UNSOLD', 'DEFAULTED', 'CANCELLED']
@@ -50,6 +51,11 @@ async function assertEligible(client, userId, a, settings) {
     if (a.eligible_vendor_ids?.length && !verified.some((l) => a.eligible_vendor_ids.includes(l.vendor_id))) {
       throw new AuctionError('NOT_INVITED', 'This business auction is by invitation only', 403)
     }
+  } else if (a.audience === 'BOTH') {
+    // Open to customers AND verified vendors; the invited list only applies to B2B lots.
+    if (u.platform_role) throw new AuctionError('STAFF_CANNOT_BID', 'Staff accounts cannot take part in auctions', 403)
+    if (links.length && !verified.length) throw new AuctionError('VENDORS_ONLY', 'Your business must be verified before it can bid', 403)
+    if (!links.length && u.role !== 'CUSTOMER') throw new AuctionError('STAFF_CANNOT_BID', 'Staff accounts cannot take part in auctions', 403)
   } else {
     if (u.role !== 'CUSTOMER' || u.platform_role) {
       throw new AuctionError('STAFF_CANNOT_BID', 'Staff accounts cannot take part in auctions', 403)
@@ -67,7 +73,7 @@ async function assertEligible(client, userId, a, settings) {
     if (rows[0]) throw new AuctionError('OWN_AUCTION', 'You cannot bid on your own auction', 403)
   }
   if (a.created_by === userId) throw new AuctionError('OWN_AUCTION', 'You cannot bid on your own auction', 403)
-  if (a.audience !== 'B2B' && links.length) {
+  if (a.audience === 'B2C' && links.length) {
     throw new AuctionError('CUSTOMERS_ONLY', 'This auction is for customers. Vendors can bid in business (B2B) auctions.', 403)
   }
 
@@ -124,11 +130,13 @@ async function hydrate(rows, userId) {
     if (Number(r.view_count || 0) >= 25) return 'TRENDING'
     return null
   }
+  const devOf = await auctionDevicesBatch(rows)
   const myReg = new Map(regs.rows.map((r) => [r.auction_id, r]))
   const watching = new Set(watch.rows.map((r) => r.auction_id))
   const noOf = new Map(nos.rows.map((r) => [`${r.auction_id}:${r.user_id}`, r.bidder_no]))
   return rows.map((a) => serializePublic({ ...a, category_name: catOf.get(a.id) || null, badge: badgeOf(a), order_status: orderOf.get(a.id)?.status || null, order_number: orderOf.get(a.id)?.order_number || null }, {
     my: myReg.get(a.id) || null,
+    devices: devOf.get(a.id) || [],
     watching: watching.has(a.id),
     leaderBidderNo: a.leader_id ? noOf.get(`${a.id}:${a.leader_id}`) : null,
     winnerBidderNo: a.winner_id ? noOf.get(`${a.id}:${a.winner_id}`) : null,
@@ -137,7 +145,7 @@ async function hydrate(rows, userId) {
 
 // ── browse ──────────────────────────────────────────────────────────────
 
-/** Vendor accounts see business (B2B) auctions; everyone else sees customer (B2C) auctions. */
+/** Vendor accounts see business (B2B) auctions; everyone else sees customer (B2C) auctions. Auctions for BOTH are seen by everyone. */
 async function audienceFor(userId) {
   if (!userId) return 'B2C'
   const { rows } = await query(
@@ -169,7 +177,7 @@ export async function listPublic(userId, { tab = 'live', q = '', categoryId = nu
   const tabKey = TAB_WHERE[tab] ? tab : 'live'
   const where = []
   const params = [audience]
-  where.push('a.audience = $1', TAB_WHERE[tabKey])
+  where.push(`a.audience IN ($1, 'BOTH')`, TAB_WHERE[tabKey])
   if (q) { params.push(`%${q}%`); where.push(`a.title ILIKE $${params.length}`) }
   if (categoryId) {
     params.push(categoryId)
@@ -196,12 +204,12 @@ export async function listPublic(userId, { tab = 'live', q = '', categoryId = nu
     query(sql, params),
     query(`SELECT COUNT(*)::int AS n FROM auctions a WHERE ${where.join(' AND ')}`, filterParams),
     query(`SELECT COUNT(*) FILTER (WHERE ${TAB_WHERE.live})::int AS live, COUNT(*) FILTER (WHERE ${TAB_WHERE.upcoming})::int AS upcoming,
-                  COUNT(*) FILTER (WHERE ${TAB_WHERE.ended})::int AS ended FROM auctions a WHERE a.audience = $1`, [audience]),
+                  COUNT(*) FILTER (WHERE ${TAB_WHERE.ended})::int AS ended FROM auctions a WHERE a.audience IN ($1, 'BOTH')`, [audience]),
     query(`SELECT p.brand AS name, COUNT(*)::int AS n FROM auctions a JOIN products p ON p.id = a.product_id
             WHERE ${baseWhere} AND p.brand IS NOT NULL AND p.brand <> '' GROUP BY p.brand ORDER BY n DESC, p.brand LIMIT 20`, baseParams),
-    userId ? query(`SELECT COUNT(*)::int AS n FROM auction_watchers w JOIN auctions a ON a.id = w.auction_id WHERE w.user_id = $1 AND a.audience = $2 AND a.status IN ('SCHEDULED','LIVE','PAUSED')`, [userId, audience]) : { rows: [{ n: 0 }] },
+    userId ? query(`SELECT COUNT(*)::int AS n FROM auction_watchers w JOIN auctions a ON a.id = w.auction_id WHERE w.user_id = $1 AND a.audience IN ($2, 'BOTH') AND a.status IN ('SCHEDULED','LIVE','PAUSED')`, [userId, audience]) : { rows: [{ n: 0 }] },
     query(`SELECT c.id, c.name, COUNT(*)::int AS n FROM auctions a JOIN products p ON p.id = a.product_id JOIN categories c ON c.id = p.category_id
-            WHERE a.audience = $1 AND ${TAB_WHERE[tabKey]} GROUP BY c.id, c.name ORDER BY n DESC, c.name LIMIT 12`, [audience]),
+            WHERE a.audience IN ($1, 'BOTH') AND ${TAB_WHERE[tabKey]} GROUP BY c.id, c.name ORDER BY n DESC, c.name LIMIT 12`, [audience]),
   ])
   return {
     success: true,
@@ -218,7 +226,7 @@ export async function listWatching(userId, { limit = 50 } = {}) {
   const audience = await audienceFor(userId)
   const { rows } = await query(
     `SELECT a.*, v.name AS seller_name FROM auction_watchers w JOIN auctions a ON a.id = w.auction_id LEFT JOIN vendors v ON v.id = a.vendor_id
-      WHERE w.user_id = $1 AND a.audience = $2 AND a.status IN ('SCHEDULED','LIVE','PAUSED') ORDER BY COALESCE(a.ends_at, a.starts_at) ASC LIMIT $3`,
+      WHERE w.user_id = $1 AND a.audience IN ($2, 'BOTH') AND a.status IN ('SCHEDULED','LIVE','PAUSED') ORDER BY COALESCE(a.ends_at, a.starts_at) ASC LIMIT $3`,
     [userId, audience, limit])
   return { success: true, data: await hydrate(rows, userId), server_time: new Date().toISOString() }
 }
@@ -229,7 +237,7 @@ export async function getPublic(userId, auctionId) {
   )
   const a = rows[0]
   if (!a || !PUBLIC_STATUSES.includes(a.status)) throw new AuctionError('NOT_FOUND', 'Auction not found', 404)
-  if (a.audience !== (await audienceFor(userId))) throw new AuctionError('NOT_FOUND', 'Auction not found', 404)
+  if (a.audience !== 'BOTH' && a.audience !== (await audienceFor(userId))) throw new AuctionError('NOT_FOUND', 'Auction not found', 404)
   if (['SCHEDULED', 'LIVE', 'PAUSED'].includes(a.status)) {
     query('UPDATE auctions SET view_count = view_count + 1 WHERE id = $1', [a.id]).catch(() => {})
     a.view_count = Number(a.view_count || 0) + 1

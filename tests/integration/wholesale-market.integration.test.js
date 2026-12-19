@@ -6,6 +6,7 @@
  * The target database must already be fully migrated.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { makeInvoice } from './imei-helper.js'
 import jwt from 'jsonwebtoken'
 
 const d = process.env.WS_TEST_DB ? describe : describe.skip
@@ -35,7 +36,7 @@ d('wholesale shelf: categories and deals (real database)', () => {
     (await q(`INSERT INTO categories (name, slug, parent_id) VALUES ($1,$2,$3) RETURNING id`, [name, `${tag}-${name.toLowerCase().replace(/\W+/g, '-')}`, parentId])).rows[0].id
   const mkListing = async (v, categoryId, name, over = {}) => {
     const l = await listings.create({
-      name: `${tag} ${name}`, brand: tag, categoryId, condition: 'NEW', stock: 20, specifications: { storage: '128GB' },
+      name: `${tag} ${name}`, brand: tag, categoryId, condition: 'NEW', stock: 20, invoiceId: await makeInvoice(v.id), specifications: { storage: '128GB' },
       images: ['https://x.test/1.jpg', 'https://x.test/2.jpg', 'https://x.test/3.jpg'], sellB2c: false, sellB2b: true, wholesalePrice: 30000, moq: 2, ...over,
     }, { vendorId: v.id, actorId: v.userId })
     await q(`UPDATE shop_products SET approval_status='APPROVED', listing_status='ACTIVE' WHERE id=$1`, [l.id])

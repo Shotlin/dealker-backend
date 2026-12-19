@@ -10,6 +10,8 @@
  *   notes?: string
  * }
  */
+import { ChecklistError, lockedAccounts, normalizeChecklist } from '../sell-requests/qc-checklist.js'
+
 export const FUNCTIONS = [
   ['touch', 'Touch', 'Touch Working'],
   ['wifi', 'Wi-Fi', 'Wi-Fi Working'],
@@ -34,6 +36,46 @@ const BODY = { LIKE_NEW: ['Like new', 0], GOOD: ['Good, light marks', 2], FAIR: 
 const FRAME = { STRAIGHT: ['Straight, no damage', 0], SCUFFED: ['Minor scuffs', 2], BENT: ['Bent frame', 8] }
 
 export class QcError extends Error {}
+
+/**
+ * The sell-your-phone checklist answers → this module's v2 qc, so the score, chips, report and every old renderer keep
+ * working for devices checked with the visual checklist. Locked accounts are refused (422 DEVICE_LOCKED).
+ */
+export function qcFromChecklist(rawAnswers, batteryHealth, notes = '', unitNo = null) {
+  const at = unitNo ? `Device ${unitNo}: ` : ''
+  let a
+  try { a = normalizeChecklist(rawAnswers) } catch (e) {
+    if (e instanceof ChecklistError) throw new QcError(`${at}${e.message}`)
+    throw e
+  }
+  const locked = lockedAccounts(a)
+  if (locked.length) {
+    throw Object.assign(new Error(`${at}Remove the iCloud / Google account before selling this phone`), { statusCode: 422, code: 'DEVICE_LOCKED' })
+  }
+  const faults = ['white_lines', 'green_lines', 'dead_pixels', 'display_spots'].filter((k) => a[k] === 'FAIL').length
+  const pf = (v) => (v === 'NA' ? 'NA' : v === 'PASS' ? 'PASS' : 'FAIL')
+  const biometric = a.fingerprint === 'PASS' || a.face_unlock === 'PASS' ? 'PASS' : a.fingerprint === 'NA' && a.face_unlock === 'NA' ? 'NA' : 'FAIL'
+  return normalizeQc({
+    battery: { health: Number(batteryHealth) },
+    screen: {
+      lcd: faults >= 2 ? 'DEFECTIVE' : faults === 1 ? 'MINOR_DEFECT' : 'WORKING',
+      condition: a.screen_glass === 'MAJOR_SCRATCHES' ? 'VISIBLE_SCRATCHES' : a.screen_glass,
+    },
+    physical: {
+      body: a.body_condition === 'DAMAGED' ? 'DENTED' : a.body_condition,
+      back: a.back_panel === 'FAIL' ? 'DENTED' : 'LIKE_NEW',
+      frame: a.frame === 'FAIL' ? 'BENT' : 'STRAIGHT',
+    },
+    functional: {
+      touch: pf(a.touch), wifi: pf(a.wifi), bluetooth: pf(a.bluetooth), gps: pf(a.gps),
+      cameras: a.rear_camera === 'PASS' && a.front_camera === 'PASS' ? 'PASS' : 'FAIL',
+      speaker: pf(a.speaker), microphone: pf(a.microphone), biometric,
+      volume_buttons: pf(a.volume_buttons), power_button: pf(a.power_button), charging_port: pf(a.charging_port),
+      vibrator: pf(a.vibrator), proximity_sensor: pf(a.proximity_sensor), sim_tray: pf(a.sim_network), audio_jack: pf(a.audio_jack),
+    },
+    notes,
+  }, unitNo)
+}
 
 export function normalizeQc(raw, unitNo = null) {
   const at = unitNo ? `Device ${unitNo}: ` : ''

@@ -1,9 +1,11 @@
 import { beforeAll, afterAll, describe, it, expect } from 'vitest'
+import { makeInvoice, usedPhoneFields } from './imei-helper.js'
 import jwt from 'jsonwebtoken'
 import crypto from 'node:crypto'
 
 const suite = process.env.B2B_DEVICE_TEST_DB ? describe : describe.skip
 suite('B2B inspected device quotations', () => {
+  const IMEI = {} // unit no → the IMEI the listing was created with
   let app, origin, q, seller, buyer, other, listing, newListing, requirement, qc
   const suffix = crypto.randomBytes(4).toString('hex')
   const imeiBase = `35${String(parseInt(suffix, 16)).padStart(12, '0')}`
@@ -37,8 +39,9 @@ suite('B2B inspected device quotations', () => {
     seller = await mkVendor('seller', 1); buyer = await mkVendor('buyer', 2); other = await mkVendor('other', 3)
     const category = (await q(`INSERT INTO categories (name,slug) VALUES ($1,$2) RETURNING id`, ['Phone', `phone-${suffix}`])).rows[0]
     qc = defaultQc({ condition: 'USED_GOOD', productType: 'mobile' })
-    listing = await listingsService.create({ name: 'iPhone test', brand: 'Apple', categoryId: category.id, condition: 'USED_GOOD', conditionNotes: 'Used', stock: 2, unitQc: [qc, qc], unitImeis: ['111111111111111', '222222222222222'], images: ['https://example.invalid/1', 'https://example.invalid/2', 'https://example.invalid/3'], sellB2c: false, sellB2b: true, wholesalePrice: 10000, moq: 1 }, { vendorId: seller.id, actorId: seller.userId })
-    newListing = await listingsService.create({ name: 'New iPhone test', brand: 'Apple', categoryId: category.id, condition: 'NEW', stock: 2, images: ['https://example.invalid/1', 'https://example.invalid/2', 'https://example.invalid/3'], sellB2c: false, sellB2b: true, wholesalePrice: 10000, moq: 1 }, { vendorId: seller.id, actorId: seller.userId })
+    listing = await listingsService.create({ name: 'iPhone test', brand: 'Apple', categoryId: category.id, condition: 'USED_GOOD', conditionNotes: 'Used', stock: 2, ...(await usedPhoneFields(seller.id, 2)), images: ['https://example.invalid/1', 'https://example.invalid/2', 'https://example.invalid/3'], sellB2c: false, sellB2b: true, wholesalePrice: 10000, moq: 1 }, { vendorId: seller.id, actorId: seller.userId })
+    newListing = await listingsService.create({ name: 'New iPhone test', brand: 'Apple', categoryId: category.id, condition: 'NEW', stock: 2, invoiceId: await makeInvoice(seller.id), images: ['https://example.invalid/1', 'https://example.invalid/2', 'https://example.invalid/3'], sellB2c: false, sellB2b: true, wholesalePrice: 10000, moq: 1 }, { vendorId: seller.id, actorId: seller.userId })
+    for (const u of (await q('SELECT unit_no, imei FROM listing_units WHERE shop_product_id=$1', [listing.id])).rows) IMEI[u.unit_no] = u.imei
     await q(`UPDATE shop_products SET approval_status='APPROVED', listing_status='ACTIVE' WHERE id=$1`, [listing.id])
     await q(`UPDATE listing_units SET auto_filled=TRUE WHERE shop_product_id=$1 AND unit_no=2`, [listing.id])
     await q(`UPDATE listing_units SET qc_photos=$2 WHERE shop_product_id=$1`, [listing.id, JSON.stringify(['https://example.invalid/front', 'https://example.invalid/back'])])
@@ -173,7 +176,8 @@ suite('B2B inspected device quotations', () => {
       { unit_no: 1, unit_price: 9000.02, awarded: false },
     ])
     expect(offered[0].report.functional.length).toBeGreaterThan(0)
-    expect(offered.map((d) => d.imei)).toEqual(['•••••••••••2222', '•••••••••••1111'])
+    const mask = (no) => `•••••••••••${IMEI[no].slice(-4)}`
+    expect(offered.map((d) => d.imei)).toEqual([mask(2), mask(1)])
     expect((await call(seller, 'GET', path)).json().data.quotes[0].devices).toBeUndefined()
     expect((await call(seller, 'GET', `${path}/match`)).json().data.myQuote).toMatchObject(quoteWithPrices(quote))
     expect((await call(buyer, 'GET', path)).json().data.quotes[0]).toMatchObject(quoteWithPrices(quote))
@@ -188,7 +192,7 @@ suite('B2B inspected device quotations', () => {
     const orderPath = `/vendor/b2b/orders/${order.id}`
     const unpaid = (await call(buyer, 'GET', orderPath)).json().data.devices
     expect(unpaid).toMatchObject([...quote.device_prices].reverse())
-    expect(unpaid[0].imei).toBe('•••••••••••1111')
+    expect(unpaid[0].imei).toBe(`•••••••••••${IMEI[1].slice(-4)}`)
     expect(unpaid[0].report.screen.length).toBeGreaterThan(0)
 
     await q(`INSERT INTO settlement_ledger (vendor_id,entry_type,amount,balance_after,reason) VALUES ($1,'ADJUSTMENT',20000,20000,'QC test funding')`, [buyer.id])
@@ -196,7 +200,7 @@ suite('B2B inspected device quotations', () => {
     expect(paid.statusCode, paid.body).toBe(200)
     expect(paid.json().data.amount).toBe(19000.03)
     const bought = (await call(buyer, 'GET', orderPath)).json().data.devices
-    expect(bought.map((d) => d.imei)).toEqual(['111111111111111', '222222222222222'])
+    expect(bought.map((d) => d.imei)).toEqual([IMEI[1], IMEI[2]])
     expect(bought[0].qc_photos).toHaveLength(2)
     await q(`UPDATE b2b_orders SET status='DISPATCHED' WHERE id=$1`, [order.id])
     expect((await call(buyer, 'POST', `${orderPath}/receive`, { receivedQuantity: 1 })).statusCode).toBe(200)

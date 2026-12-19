@@ -22,7 +22,7 @@ vi.mock('../../../src/modules/qc/qc.service.js', () => ({ QcService: class {}, Q
 const { listingsService } = await import('../../../src/modules/listings/listings.service.js')
 
 const VENDOR = '5355a067-3152-4383-a4e4-caa69ca1783d'
-const input = { name: 'iPhone 16', categoryId: 'c1', condition: 'NEW', stock: 1, price: 50000, images: ['a', 'b', 'c'] }
+const input = { name: 'iPhone 16', categoryId: 'c1', condition: 'NEW', stock: 1, price: 50000, invoiceId: '9f1f0a7e-1111-4222-8333-444455556666', images: ['a', 'b', 'c'] }
 
 /** shopRows: what the "active shop" SELECT returns on each call; status: the vendor's status. */
 function db({ shopRows, status }) {

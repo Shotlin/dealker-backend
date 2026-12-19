@@ -8,9 +8,38 @@ import { checkImei, fail, labelKey, loadOrder } from './order-lines.js'
 const view = (order) => {
   const devices = order.lines.flatMap((l) => l.units.map((u) => ({
     lineKey: l.key, unitNo: u.unitNo, title: l.title, units: l.units.length, type: l.type, imei: u.imei, suggestion: u.imei ? null : u.suggestion || null,
+    // IMEIs recorded when the device was listed: tap one instead of typing (not those already used on this order).
+    ...(!u.imei && l.choices?.length ? { choices: l.choices.filter((c) => !l.units.some((x) => x.imei === c.imei)) } : {}),
   })))
   const missing = devices.filter((d) => !d.imei).length
   return { devices, total: devices.length, missing, complete: missing === 0, editable: !order.closed }
+}
+
+/**
+ * Retail used listing: the IMEI the vendor entered is one of the listing's recorded devices → link that device to the order
+ * line and mark it SOLD. The sale already took one unit off the listing's stock, so one device that was auto-marked sold
+ * without a link goes back on sale (available devices always equal the stock).
+ */
+async function linkUnit(client, line, oldImei, imei) {
+  if (!line.shopProductId || line.type === 'ACCESSORY') return
+  if (oldImei) {
+    await client.query(`UPDATE listing_units SET seller_order_item_id = NULL WHERE shop_product_id = $1 AND imei = $2 AND seller_order_item_id = $3`, [line.shopProductId, oldImei, line.key])
+  }
+  // A unit the sale already auto-marked SOLD (e.g. the only device of a one-phone listing) is just linked.
+  const { rows: auto } = await client.query(
+    `UPDATE listing_units SET seller_order_item_id = $3
+      WHERE shop_product_id = $1 AND imei = $2 AND status = 'SOLD' AND seller_order_item_id IS NULL AND auction_id IS NULL AND b2b_order_id IS NULL
+      RETURNING unit_no`, [line.shopProductId, imei, line.key])
+  if (auto[0]) return
+  const { rows } = await client.query(
+    `UPDATE listing_units SET status = 'SOLD', seller_order_item_id = $3
+      WHERE shop_product_id = $1 AND imei = $2 AND status = 'AVAILABLE' AND seller_order_item_id IS NULL AND auction_id IS NULL AND b2b_order_id IS NULL
+      RETURNING unit_no`, [line.shopProductId, imei, line.key])
+  if (!rows[0]) return
+  await client.query(
+    `UPDATE listing_units SET status = 'AVAILABLE' WHERE shop_product_id = $1 AND unit_no = (
+       SELECT unit_no FROM listing_units WHERE shop_product_id = $1 AND status = 'SOLD' AND seller_order_item_id IS NULL AND b2b_order_id IS NULL
+          AND auction_id IS NULL AND unit_no <> $2 ORDER BY unit_no LIMIT 1)`, [line.shopProductId, rows[0].unit_no])
 }
 
 export async function listDevices(kind, orderId, vendorId) {
@@ -48,6 +77,7 @@ export async function saveDevices(kind, orderId, vendorId, entries, userId = nul
       // The repair record (and so the repair invoice) carries the full number too.
       if (kind === 'repair') await client.query('UPDATE repair_items SET imei_serial = $2 WHERE id = $1', [line.key, value])
       // A label printed before the number was known (or with another one) has to be printed again.
+      if (kind === 'seller' && value !== unit.imei) await linkUnit(client, line, unit.imei, value)
       if (value !== unit.imei) await client.query('DELETE FROM order_label_downloads WHERE order_kind = $1 AND order_id = $2 AND label_key = $3', [kind, orderId, labelKey(line, unit.unitNo)])
     }
     await client.query('COMMIT')
