@@ -653,6 +653,11 @@ export const buildApp = async () => {
   await app.register(adminPromoPagesRoutes, { prefix: "/api/v1/admin/promo-pages" });
   await app.register(publicPromoPagesRoutes, { prefix: "/api/v1/promo-pages" });
 
+  // Field diagnostics from the customer app (why a phone is stuck) and the admin viewer
+  const { publicAppDiagnosticsRoutes, adminAppDiagnosticsRoutes } = await import("./modules/app-diagnostics/app-diagnostics.routes.js");
+  await app.register(publicAppDiagnosticsRoutes, { prefix: "/api/v1/app-diagnostics" });
+  await app.register(adminAppDiagnosticsRoutes, { prefix: "/api/v1/admin/app-diagnostics" });
+
   // Command centre — the 30-widget main dashboard
   const { adminCommandCenterRoutes } = await import("./modules/command-center/command-center.routes.js");
   await app.register(adminCommandCenterRoutes, { prefix: "/api/v1/admin/command-center" });
