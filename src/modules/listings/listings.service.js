@@ -32,11 +32,22 @@ function cleanHighlights(v) {
  * listing time) or 'ACCESSORY' (never needs an invoice, IMEI or QC). The vendor app's `specifications.product_type`
  * decides; without it the title / category classifier used at packing time does.
  */
+const PHONE_TYPE = /(^|[-_\s])(mobiles?|smart-?phones?|phones?|tablets?)($|[-_\s])/
+const NOT_PHONE_TYPE = /part|accessor|charger|case|cover|speaker|watch|head|ear|power|storage/
+const ACCESSORY_TYPE = /part|accessor|charger|case|cover|power|storage/
+const DEVICE_TYPE = /speaker|watch|head|ear/
+export const isPhoneTypeKey = (t) => PHONE_TYPE.test(t) && !NOT_PHONE_TYPE.test(t)
+
 export function deviceKind(input, categoryName = '') {
   const t = String(input.specifications?.product_type || '').toLowerCase()
   if (t === 'accessories' || t === 'accessory') return 'ACCESSORY'
   if (t === 'mobile' || t === 'tablet') return 'IMEI'
   if (t === 'laptop') return 'DEVICE'
+  // A category-based type from the vendor app ("mobiles-tablets", "smartphones"…) is a phone/tablet too; "mobile-parts" etc. are not.
+  if (isPhoneTypeKey(t)) return 'IMEI'
+  // Other category-based types: parts, chargers, cases, power banks… are accessories; watches / audio are devices without an IMEI.
+  if (ACCESSORY_TYPE.test(t)) return 'ACCESSORY'
+  if (DEVICE_TYPE.test(t)) return 'DEVICE'
   const c = deviceType(String(input.name || ''), categoryName)
   return c === 'ACCESSORY' ? 'ACCESSORY' : c === 'PHONE' ? 'IMEI' : 'DEVICE'
 }
