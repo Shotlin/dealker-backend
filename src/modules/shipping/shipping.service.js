@@ -82,7 +82,7 @@ export class ShippingService {
     }
     for (const [column, key] of [['api_key_encrypted', 'apiKey'], ['api_secret_encrypted', 'apiSecret'], ['account_number_encrypted', 'accountNumber']]) {
       if (patch[key] !== undefined && patch[key] !== null && patch[key] !== '') {
-        params.push(encryptSecret(String(patch[key])))
+        params.push(encryptSecret(String(patch[key]).trim().replace(/^token\s+/i, '').replace(/\s+/g, '')))
         sets.push(`${column} = $${params.length}`)
       }
     }
@@ -200,6 +200,11 @@ export class ShippingService {
     let status = 'SUCCESS', message = 'Connected'
     try {
       const adapter = await this.#adapter(provider)
+      if (provider === 'DELHIVERY') {
+        const ok = await adapter.checkToken()
+        message = `Delhivery accepted the API token (${ok.mode === 'PRODUCTION' ? 'live' : 'test'} server)`
+        return { ok: true, mode: ok.mode }
+      }
       const res = await adapter.checkServiceability(provider === 'DELHIVERY' ? { deliveryPincode: ctx.deliveryPincode || '110001', pickupPincode: ctx.pickupPincode || '' } : ctx)
       message = provider === 'DELHIVERY' ? 'Delhivery accepted the API token' : 'Connected'
       return res

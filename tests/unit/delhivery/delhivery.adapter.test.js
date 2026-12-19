@@ -104,6 +104,19 @@ describe('DelhiveryAdapter', () => {
     expect(client.createShipment.mock.calls[0][0]).toMatchObject({ seller_gst_tin: '27ABCDE1234F1Z5', hsn_code: '8517' })
   })
 
+  describe('checkToken (Test connection)', () => {
+    const e401 = () => Object.assign(new DelhiveryError('Delhivery rejected the API token'), { status: 401 })
+    const withModes = (ok, mode = 'TEST') => new Adapter({ settings: { api_key: 'k', mode }, clientFactory: (st) => ({ pincode: async () => { if (!ok.includes(st.mode === 'PRODUCTION' ? 'PRODUCTION' : 'TEST')) throw e401() } }) })
+    it('passes when the selected server accepts it', async () => { expect(await withModes(['TEST']).checkToken()).toEqual({ ok: true, mode: 'TEST' }) })
+    it('says a live token was used on the test server', async () => { await expect(withModes(['PRODUCTION']).checkToken()).rejects.toThrow('LIVE token') })
+    it('says a staging token was used on live', async () => { await expect(withModes(['TEST'], 'PRODUCTION').checkToken()).rejects.toThrow('STAGING token') })
+    it('says when both refuse', async () => { await expect(withModes([]).checkToken()).rejects.toThrow('both the test and the live server') })
+    it('does not hide a network error as a bad token', async () => {
+      const a = new Adapter({ settings: { api_key: 'k' }, clientFactory: () => ({ pincode: async () => { throw new DelhiveryError('Could not reach Delhivery') } }) })
+      await expect(a.checkToken()).rejects.toThrow('Could not reach')
+    })
+  })
+
   it('is NOT_CONFIGURED without a token', async () => {
     await expect(new Adapter({ settings: {} }).checkServiceability({ deliveryPincode: '1' })).rejects.toMatchObject({ code: 'PROVIDER_NOT_CONFIGURED' })
   })

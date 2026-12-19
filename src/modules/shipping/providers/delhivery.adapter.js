@@ -10,7 +10,7 @@
  */
 
 import { implementsInterface, ProviderNotConfiguredError } from './provider-interface.js'
-import { DelhiveryClient } from './delhivery.client.js'
+import { DelhiveryClient, DelhiveryError } from './delhivery.client.js'
 
 /** Delhivery status text → internal shipment status vocabulary. */
 export function mapDelhiveryStatus(status, statusType = null, opts = {}) {
@@ -61,6 +61,30 @@ class DelhiveryAdapter {
     let pickupOk = true
     if (pickupPincode) pickupOk = (await client.pincode(pickupPincode)).pickup !== false
     return { serviceable: Boolean(serviceable && pickupOk), etaDays: null, couriers: [{ courier: 'Delhivery', charge: null, etaDays: null }] }
+  }
+
+  /**
+   * "Test connection": the token must work on the selected server. A Delhivery One token is normally a LIVE token and the
+   * staging server wants its own, so when the selected server refuses it we try the other one and say which it belongs to.
+   */
+  async checkToken() {
+    const mine = this.mode
+    const other = mine === 'TEST' ? 'PRODUCTION' : 'TEST'
+    const tryMode = async (mode) => {
+      const c = mode === mine ? this.#getClient() : (this.clientFactory ? this.clientFactory({ ...this.settings, mode }) : new DelhiveryClient({ token: this.settings.api_key, mode }))
+      await c.pincode('110001')
+    }
+    try { await tryMode(mine); return { ok: true, mode: mine } } catch (err) {
+      if (err.status !== 401 && err.status !== 403) throw err
+    }
+    let otherOk = false
+    try { await tryMode(other); otherOk = true } catch { /* refused there too */ }
+    if (otherOk) {
+      throw new DelhiveryError(mine === 'TEST'
+        ? 'This token is a LIVE token: Delhivery\'s test server only accepts a separate staging token. Turn on "Live" to use it, or ask Delhivery for a staging token.'
+        : 'This token is a STAGING token. Turn off "Live" to use it, or paste your live token.')
+    }
+    throw new DelhiveryError('Delhivery rejected this token on both the test and the live server. Copy the API token again from Delhivery One (Settings, API Setup) with no spaces, or ask Delhivery support to switch on API access for your account.')
   }
 
   async getRates(ctx) {
