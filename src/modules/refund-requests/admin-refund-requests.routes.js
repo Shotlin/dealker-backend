@@ -97,7 +97,8 @@ export default async function adminRefundRequestRoutes(fastify) {
       }
       // Seller side: which parcels does this return touch, and what share of each?
       const sellers = (await client.query(
-        `SELECT so.id, so.vendor_id, so.seller_order_number, so.commission_rate, so.item_subtotal, so.status
+        `SELECT so.id, so.vendor_id, so.seller_order_number, so.commission_rate, so.item_subtotal, so.status,
+                so.seller_discount, so.platform_discount, so.commission_amount, so.platform_charge, so.fee_tax_amount, so.shipping_charge
            FROM seller_orders so WHERE so.order_id = $1 AND so.status <> 'CANCELLED'`, [r.order_id])).rows
       const itemTotals = r.scope === 'ITEMS' && Array.isArray(r.items) ? r.items : null
       for (const so of sellers) {
@@ -109,7 +110,13 @@ export default async function adminRefundRequestRoutes(fastify) {
           refundedGross = rows.reduce((t, x) => t + Number(x.subtotal), 0)
         }
         if (!refundedGross || !so.vendor_id) continue
-        const net = Math.round(refundedGross * (1 - Number(so.commission_rate) / 100) * 100) / 100
+        // Take back what this parcel actually earned (sale − seller discount + Dealkr-paid discount − commission − charges −
+        // delivery), in proportion to the refunded goods. The old `gross × (1 − rate)` ignored discounts and charges, so a
+        // parcel with a seller coupon lost more than it was ever credited.
+        const parcelNet = Number(so.item_subtotal) - Number(so.seller_discount || 0) + Number(so.platform_discount || 0)
+          - Number(so.commission_amount || 0) - Number(so.platform_charge || 0) - Number(so.fee_tax_amount || 0) - Number(so.shipping_charge || 0)
+        const share = Number(so.item_subtotal) > 0 ? Math.min(1, refundedGross / Number(so.item_subtotal)) : 1
+        const net = Math.round(Math.max(0, parcelNet) * share * 100) / 100
         const full = Math.abs(refundedGross - Number(so.item_subtotal)) < 0.01
         const posted = (await client.query(`SELECT 1 FROM settlement_ledger WHERE idempotency_key = $1`, [`st:${so.id}:GROSS`])).rows[0]
         await client.query(`UPDATE seller_orders SET status = $2, payout_status = CASE WHEN $3 THEN 'REVERSED' ELSE payout_status END, updated_at = NOW() WHERE id = $1`, [so.id, full ? 'RETURNED' : so.status, full])
@@ -122,6 +129,12 @@ export default async function adminRefundRequestRoutes(fastify) {
           await client.query(
             `INSERT INTO settlement_ledger (seller_order_id, vendor_id, entry_type, amount, balance_after, reason, idempotency_key) VALUES ($1,$2,'REFUND',$3,$4,$5,$6)`,
             [so.id, so.vendor_id, -debit, Math.round((bal - debit) * 100) / 100, `Customer refund for ${so.seller_order_number}`, `refund:${r.id}:${so.id}`])
+          // Keep the parcel's cached payable in step with its ledger, so a later wallet release pays only what is left.
+          if (posted) {
+            await client.query(
+              `UPDATE seller_orders SET payable_to_seller = GREATEST(0, (SELECT COALESCE(SUM(amount), 0) FROM settlement_ledger
+                                                                         WHERE seller_order_id = $1 AND entry_type <> 'PAYOUT')) WHERE id = $1`, [so.id])
+          }
         }
       }
       const fullOrder = r.scope === 'FULL_ORDER'

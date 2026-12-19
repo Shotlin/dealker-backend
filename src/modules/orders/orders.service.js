@@ -425,7 +425,11 @@ export class OrdersService {
         })
         const commissionRate = fees.effectiveRate
         const commissionAmount = fees.commission
-        const payableToSeller = Math.max(0, Number((fees.sellingPrice - fees.commission - fees.platformCharge - fees.tax).toFixed(2)))
+        // A Dealkr-funded (PLATFORM) coupon is paid by Dealkr, not the seller: the share is added back to the seller as
+        // platform_discount (ledger PLATFORM_DISCOUNT). A SHOP coupon stays the seller's own discount.
+        const platformAbsorbed = couponDiscount > 0 && (couponResult?.absorber || 'PLATFORM') === 'PLATFORM'
+        const platformDiscount = platformAbsorbed ? Number(group.discount || 0) : 0
+        const payableToSeller = Math.max(0, Number((fees.sellingPrice - fees.commission - fees.platformCharge - fees.tax + platformDiscount).toFixed(2)))
 
         const sellerOrder = await this.repository.createSellerOrder(client, {
           orderId: parentRow.id,
@@ -435,7 +439,7 @@ export class OrdersService {
           status: 'ORDER_PLACED',
           itemSubtotal: group.subtotal,
           sellerDiscount: group.discount,
-          platformDiscount: 0,
+          platformDiscount,
           commissionRate,
           commissionAmount,
           platformCharge: fees.platformCharge,

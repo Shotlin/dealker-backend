@@ -816,8 +816,13 @@ export async function releasePayout(actor, id, { system = false } = {}) {
     if (!(await fundedOrNotRequired(client, r))) throw new SellError('VENDOR_NOT_FUNDED', 'The buyer’s payment has not been confirmed', 409)
     const amount = money(r.payout_amount)
     if (amount <= 0 || (r.vendor_payment_status === 'HELD' && amount > money(r.vendor_held_amount))) throw new SellError('AMOUNT_MISMATCH', 'The payout is more than the amount held', 409)
-    if (r.payout_method === 'WALLET') walletCredit = { userId: r.user_id, amount, code: r.code, requestId: r.id }
-    else {
+    if (r.payout_method === 'WALLET') {
+      // Claim the payout inside the lock: the wallet is credited after this transaction, so without the claim two callers
+      // (customer choosing a method, the price becoming final, finance pressing release) could each credit the wallet.
+      await client.query(`UPDATE sell_requests SET payout_status = 'PROCESSING', updated_at = NOW() WHERE id = $1`, [id])
+      const done = await client.query(`SELECT 1 FROM wallet_transactions WHERE sub_type = 'SELL_PAYOUT' AND source_id = $1 LIMIT 1`, [id])
+      walletCredit = { userId: r.user_id, amount, code: r.code, requestId: r.id, alreadyCredited: !!done.rows[0] }
+    } else {
       await client.query(`INSERT INTO sell_payments (request_id, kind, method, amount, status, idempotency_key, actor_id, actor_role) VALUES ($1,'CUSTOMER_PAYOUT',$2,$3,'PROCESSING',$4,$5,$6)
                           ON CONFLICT (request_id, idempotency_key) DO NOTHING`, [id, r.payout_method, amount, `payout-${id}`, actor?.userId || null, actor?.kind || 'SYSTEM'])
       await client.query(`UPDATE sell_requests SET payout_status = 'PROCESSING', updated_at = NOW() WHERE id = $1`, [id])
@@ -829,12 +834,12 @@ export async function releasePayout(actor, id, { system = false } = {}) {
   if (walletCredit) {
     const { WalletService } = await import('../wallet/wallet.service.js')
     const { WalletRepository } = await import('../wallet/wallet.repository.js')
-    const res = await new WalletService(new WalletRepository()).addMoney(walletCredit.userId, {
+    const res = walletCredit.alreadyCredited ? { success: true } : await new WalletService(new WalletRepository()).addMoney(walletCredit.userId, {
       amount: walletCredit.amount, description: `Sale of your phone (${walletCredit.code})`, referenceId: `sell-${walletCredit.requestId}`, subType: 'SELL_PAYOUT', sourceId: walletCredit.requestId })
     if (!res?.success) {
-      // Leave the request payable: the customer can pick UPI / bank instead.
+      // Leave the request payable: the customer can pick UPI / bank instead (only undoes this call's own claim).
       await tx(async (client) => {
-        await client.query(`UPDATE sell_requests SET payout_status = 'NONE', payout_method = NULL, payout_display = NULL, updated_at = NOW() WHERE id = $1`, [id])
+        await client.query(`UPDATE sell_requests SET payout_status = 'NONE', payout_method = NULL, payout_display = NULL, updated_at = NOW() WHERE id = $1 AND payout_status = 'PROCESSING' AND payout_method = 'WALLET'`, [id])
         await addEvent(client, id, 'PAYOUT_FAILED', 'Wallet credit failed — choose another payout method', actor)
       })
       throw new SellError('WALLET_CREDIT_FAILED', 'The wallet could not be credited. Choose UPI or bank transfer.', 409)

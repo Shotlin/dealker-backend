@@ -658,6 +658,8 @@ export class CouponsService {
         applicableProductIds: coupon.applicableProductIds || null,
         code: coupon.code,
         couponId: _isValidUUID(coupon.id) ? coupon.id : null,
+        // Who pays for the discount: PLATFORM (Dealkr) or SHOP (the seller). Checkout settles the seller with it.
+        absorber: coupon.absorber || 'PLATFORM',
         isDemo: !!coupon.isDemo,
       }
     }
@@ -676,6 +678,8 @@ export class CouponsService {
         applicableProductIds: coupon.applicableProductIds || null,
         code: coupon.code,
         couponId: _isValidUUID(coupon.id) ? coupon.id : null,
+        // Who pays for the discount: PLATFORM (Dealkr) or SHOP (the seller). Checkout settles the seller with it.
+        absorber: coupon.absorber || 'PLATFORM',
         isDemo: !!coupon.isDemo,
       }
     }
@@ -713,6 +717,8 @@ export class CouponsService {
       // have string IDs like 'demo-coupon-bakaloo50' that would crash
       // the coupon_usages INSERT (UUID type column).
       couponId: _isValidUUID(coupon.id) ? coupon.id : null,
+      // Who pays for the discount: PLATFORM (Dealkr) or SHOP (the seller). Checkout settles the seller with it.
+      absorber: coupon.absorber || 'PLATFORM',
       isDemo: !!coupon.isDemo,
     }
   }

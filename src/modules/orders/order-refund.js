@@ -51,9 +51,11 @@ export async function planCancelRefund(client, { orderId, sellerOrderId = null, 
 
   let share = 1
   if (!wholeOrder && sellerOrderId) {
+    // What the customer paid for each parcel. seller_discount is the whole coupon share the customer got; platform_discount
+    // is only the part Dealkr pays the seller back (not a second customer discount), so it is not subtracted again.
     const { rows } = await client.query(
       `SELECT id, status,
-              GREATEST(0, item_subtotal - seller_discount - platform_discount + tax_amount + shipping_charge) AS w
+              GREATEST(0, item_subtotal - seller_discount + tax_amount + shipping_charge) AS w
          FROM seller_orders WHERE order_id = $1`, [orderId])
     const total = rows.reduce((s, r) => s + Number(r.w), 0)
     const mine = rows.find((r) => r.id === sellerOrderId)
