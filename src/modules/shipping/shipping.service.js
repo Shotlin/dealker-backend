@@ -332,6 +332,12 @@ export class ShippingService {
     if (!shipment.awb || shipment.provider === 'SELF') return shipment
     try {
       const adapter = await this.#adapter(shipment.provider)
+      // Delhivery parcels booked through Dealkr are tracked in one place (order, money and notifications included).
+      if (shipment.provider === 'DELHIVERY') {
+        const { refreshBooking } = await import('../courier-bookings/courier-bookings.service.js')
+        const t = await refreshBooking('seller', shipment.seller_order_id, 'FORWARD')
+        if (t) return (await query(`SELECT * FROM shipments WHERE id = $1`, [shipment.id])).rows[0]
+      }
       const tracked = await adapter.trackShipment(shipment)
       for (const event of tracked.events || []) {
         await this.#appendEvent(shipment.id, event.status || 'PROVIDER_UPDATE', event.providerStatus, event.note, event.eventLocation, event.occurredAt)
@@ -397,10 +403,11 @@ export class ShippingService {
       if (!scan) return { matched: false }
       const { applyScan } = await import('../courier-bookings/courier-bookings.service.js')
       const ours = await applyScan({ awb: scan.awb, status: scan.status, providerStatus: scan.providerStatus, note: scan.note, location: scan.location })
+      // Our own bookings are fully handled there (order, money, notifications); anything else goes the old way.
+      if (ours) return { matched: true, status: scan.status }
       // Same shape the other providers post, so the seller-order / return / sell handlers below keep working unchanged.
       payload = { awb: scan.awb, current_status: scan.providerStatus, remark: scan.note, location: scan.location }
-      const res = await this.#handleWebhookInner(provider, payload)
-      return { ...res, matched: res.matched || ours }
+      return this.#handleWebhookInner(provider, payload)
     }
     return this.#handleWebhookInner(provider, payload)
   }

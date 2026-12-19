@@ -23,6 +23,7 @@ import { sellerCanAct } from '../../utils/payment-state.js'
 import { amountDue } from '../repairs/repairs.service.js'
 import { isStoreDeal } from '../sell-requests/sell-journey.service.js'
 import { getSettings as getSellSettings } from '../sell-requests/sell-requests.service.js'
+import { recordTracking, syncDomain } from './courier-sync.js'
 
 const fail = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code })
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -299,6 +300,8 @@ export async function book(kind, orderId, { vendorId = null, leg = null, actorId
       [kind, orderId, lg, mode, created.awb, orderRef, pickupLocation, ctx.weightGrams, ctx.cod, created.trackingUrl, actorId])
     await query(`INSERT INTO courier_booking_events (booking_id, status, note) VALUES ($1,'BOOKED',$2)`, [row.id, `Delhivery shipment created (AWB ${created.awb})`])
     if (kind === 'seller') await upsertShipmentRow(orderId, row, ctx)
+    // tracking goes on the order at once, so the customer sees it without anyone pressing Done
+    else await recordTracking(row, { actor: { userId: actorId } }).catch((e) => logger.warn({ err: e.message, kind, orderId }, 'Delhivery: tracking link not saved on the order'))
     return publicBooking(row)
   } catch (err) {
     if (err.code === '23505') return publicBooking(await liveRow(kind, orderId, lg))   // a parallel tap won
@@ -370,31 +373,40 @@ export async function cancel(kind, orderId, { vendorId = null, leg = null } = {}
 const BOOKING_STATUS = { ASSIGNED: 'BOOKED', CREATED: 'BOOKED', PICKUP_SCHEDULED: 'PICKUP_REQUESTED', PICKED_UP: 'PICKED_UP', IN_TRANSIT: 'IN_TRANSIT', OUT_FOR_DELIVERY: 'OUT_FOR_DELIVERY', DELIVERED: 'DELIVERED', CANCELLED: 'CANCELLED', RTO: 'RTO', FAILED: 'FAILED' }
 const RANK = ['BOOKED', 'PICKUP_REQUESTED', 'PICKED_UP', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED']
 
-/** Apply one status from Delhivery (webhook or sync). Never moves a booking backwards. Returns true when the AWB is ours. */
+/** Apply one status from Delhivery (webhook or poller). Never moves a booking backwards. Returns true when the AWB is ours. */
 export async function applyScan({ awb, status, providerStatus = null, note = null, location = null }) {
   const { rows: [b] } = await query(`SELECT * FROM courier_bookings WHERE awb = $1 ORDER BY (status <> 'CANCELLED') DESC, created_at DESC LIMIT 1`, [awb])
   if (!b) return false
   const next = BOOKING_STATUS[status] || null
-  await query(`INSERT INTO courier_booking_events (booking_id, status, provider_status, note, location) VALUES ($1,$2,$3,$4,$5)`, [b.id, next || 'UPDATE', providerStatus, note, location])
-  const forward = next && (['RTO', 'FAILED', 'CANCELLED'].includes(next) || RANK.indexOf(next) > RANK.indexOf(b.status))
-  await query(`UPDATE courier_bookings SET provider_status = $2, status = $3, updated_at = NOW() WHERE id = $1`, [b.id, providerStatus || b.provider_status, forward ? next : b.status])
+  const forward = next && b.status !== 'DELIVERED' && (['RTO', 'FAILED', 'CANCELLED'].includes(next) || RANK.indexOf(next) > RANK.indexOf(b.status))
+  // the poller asks again and again: only a real change is written to the history
+  if (forward || (providerStatus && providerStatus !== b.provider_status)) {
+    await query(`INSERT INTO courier_booking_events (booking_id, status, provider_status, note, location) VALUES ($1,$2,$3,$4,$5)`, [b.id, next || 'UPDATE', providerStatus, note, location])
+  }
+  const { rows: [row] } = await query(`UPDATE courier_bookings SET provider_status = $2, status = $3, updated_at = CASE WHEN status <> $3 OR status NOT IN ('DELIVERED','RTO','CANCELLED') THEN NOW() ELSE updated_at END WHERE id = $1 RETURNING *`,
+    [b.id, providerStatus || b.provider_status, forward ? next : b.status])
+  if (row.status !== 'CANCELLED') await syncDomain(row, { note, location })
   return true
 }
 
-/** Pull the latest status from Delhivery for one booking. */
+/** Ask Delhivery about one booking and apply the answer. */
+export async function refreshBooking(kind, orderId, leg) {
+  const b = await liveRow(kind, orderId, leg)
+  if (!b?.awb) return null
+  const { adapter } = await adapterFactory()
+  const t = await adapter.trackShipment({ awb: b.awb, reverse: leg === 'REVERSE' })
+  if (t.status) await applyScan({ awb: b.awb, status: t.status, providerStatus: t.providerStatus, location: t.events?.at(-1)?.eventLocation || null })
+  // nothing scanned yet: move to the back of the queue, and retry any order step that could not run before
+  else { await query('UPDATE courier_bookings SET updated_at = NOW() WHERE id = $1', [b.id]); await syncDomain(b) }
+  return t
+}
+
+/** "Refresh status" button: the same as one poller pass for this order. */
 export async function track(kind, orderId, { vendorId = null, leg = null } = {}) {
   const lg = legOf(kind, leg)
   await loadContext(kind, orderId, lg, vendorId)
-  const b = await liveRow(kind, orderId, lg)
-  if (!b?.awb) return null
-  const { adapter } = await adapterFactory()
-  const t = await adapter.trackShipment({ awb: b.awb, reverse: lg === 'REVERSE' })
-  if (t.status) await applyScan({ awb: b.awb, status: t.status, providerStatus: t.providerStatus })
-  // marketplace orders: the shipment row and the seller order follow the courier (DELIVERED notifies the customer)
-  if (kind === 'seller') {
-    const { rows: [sh] } = await query(`SELECT id FROM shipments WHERE seller_order_id = $1 AND provider = 'DELHIVERY'`, [orderId])
-    if (sh) await shipping.trackShipment(sh.id).catch((err) => logger.warn({ err: err.message }, 'Delhivery seller-order tracking sync failed'))
-  }
+  const t = await refreshBooking(kind, orderId, lg)
+  if (!t) return null
   return { booking: publicBooking(await liveRow(kind, orderId, lg)), events: t.events }
 }
 

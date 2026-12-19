@@ -1248,7 +1248,8 @@ export const b2b = {
       // every shipping label must be downloaded (and printed) before the pickup / dispatch is created
       if (status === 'DISPATCHED' && !actor.isAdmin) {
         await assertImeisRecorded('b2b', orderId, client)
-        await assertLabelsDownloaded('b2b', orderId, client)
+        const { rows: dl } = await client.query(`SELECT 1 FROM courier_bookings WHERE order_kind = 'b2b' AND order_id = $1 AND status <> 'CANCELLED' AND awb = $2`, [orderId, awb || ''])
+        if (!dl[0]) await assertLabelsDownloaded('b2b', orderId, client)
       }
       const sets = { PACKED: `packed_at=NOW()`, DISPATCHED: pickup ? `dispatched_at=NOW(), fulfilment_type='PICKUP', pickup_at=$3, pickup_note=$4` : `dispatched_at=NOW(), fulfilment_type='DELIVERY', courier_name=$3, awb=$4, tracking_url=$5`, DELIVERED: `delivered_at=NOW()` }[status]
       const args = status !== 'DISPATCHED' ? [orderId, status] : pickup ? [orderId, status, pickupAt, pickupNote || null] : [orderId, status, courierName, awb, trackingUrl || null]

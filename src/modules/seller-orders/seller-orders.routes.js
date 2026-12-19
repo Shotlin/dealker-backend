@@ -124,20 +124,19 @@ export const sellerOrdersRoutes = async function sellerOrderRoutes(fastify) {
         if (request.vendorId && !so.invoice) {
           return reply.status(409).send({ success: false, code: 'INVOICE_REQUIRED', message: 'Upload your invoice for this order before shipping it' })
         }
-        // every shipping label must have been downloaded (and printed) before the pickup is created
-        if (request.vendorId) {
-          await assertImeisRecorded('seller', so.id)
-          await assertLabelsDownloaded('seller', so.id)
-        }
         const { courierName, awb, trackingUrl } = request.body
         const dl = await (await import('../courier-bookings/courier-bookings.service.js')).liveBooking('seller', so.id)
+        // our shipping labels must be printed before a parcel leaves; a Delhivery parcel carries Delhivery's own label
+        if (request.vendorId) {
+          await assertImeisRecorded('seller', so.id)
+          if (!dl) await assertLabelsDownloaded('seller', so.id)
+        }
         if (dl) {
           // Delhivery shipment already created (and its row is in `shipments`): no manual record, just hand it over.
           if (!dl.pickup_request_id) return reply.status(409).send({ success: false, code: 'DELHIVERY_PICKUP_REQUIRED', message: 'Request the Delhivery pickup first, then mark the order shipped' })
           const { query: q } = await import('../../config/database.js')
           await q(`UPDATE seller_orders SET status = CASE WHEN status IN ('ORDER_PLACED','CONFIRMED') THEN 'PACKED' ELSE status END, fulfilment_status = CASE WHEN status IN ('ORDER_PLACED','CONFIRMED') THEN 'PACKED' ELSE fulfilment_status END, updated_at = NOW() WHERE id = $1`, [so.id])
-          const { rows: [dsh] } = await q(`SELECT id FROM shipments WHERE seller_order_id = $1 AND provider = 'DELHIVERY'`, [so.id])
-          if (dsh) await shipmentTracking.addEvent(dsh.id, { status: 'PICKED_UP', note: 'Handed to Delhivery' }, request.user?.id)
+          // "Shipped" is set by Delhivery's own pickup scan (courier-sync), not by this button.
           return { success: true, data: await service.getById(so.id, request.vendorId || null) }
         }
         await shipmentTracking.createManual(so.id, { provider: 'SELF', courierName, awb, trackingUrl }, request.user?.id)
@@ -159,6 +158,7 @@ export const sellerOrdersRoutes = async function sellerOrderRoutes(fastify) {
         const so = await service.getById(request.params.id, request.vendorId || null)
         if (!so) return reply.status(404).send({ success: false, message: 'Seller order not found' })
         if (!so.shipment) return reply.status(409).send({ success: false, code: 'NOT_SHIPPED', message: 'Ship the order first' })
+        if (request.vendorId && so.shipment.provider === 'DELHIVERY' && so.shipment.status !== 'CANCELLED') return reply.status(409).send({ success: false, code: 'COURIER_TRACKED', message: 'Delhivery updates this order by itself' })
         if (['OUT_FOR_DELIVERY', 'DELIVERED', 'CLOSED'].includes(so.status)) return { success: true, data: so }
         await shipmentTracking.addEvent(so.shipment.id, { status: 'OUT_FOR_DELIVERY', note: 'Out for delivery (marked by the seller)' }, request.user?.id)
         return { success: true, data: await service.getById(so.id, request.vendorId || null) }
@@ -177,6 +177,7 @@ export const sellerOrdersRoutes = async function sellerOrderRoutes(fastify) {
         const so = await service.getById(request.params.id, request.vendorId || null)
         if (!so) return reply.status(404).send({ success: false, message: 'Seller order not found' })
         if (!so.shipment) return reply.status(409).send({ success: false, code: 'NOT_SHIPPED', message: 'Ship the order first' })
+        if (request.vendorId && so.shipment.provider === 'DELHIVERY' && so.shipment.status !== 'CANCELLED') return reply.status(409).send({ success: false, code: 'COURIER_TRACKED', message: 'Delhivery updates this order by itself' })
         if (['DELIVERED', 'CLOSED'].includes(so.status)) return { success: true, data: so }
         let file = null
         let note = null

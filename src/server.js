@@ -1,4 +1,5 @@
 import { buildApp } from './app.js'
+import { startCourierPoller } from './modules/courier-bookings/courier-sync.js'
 import { startVendorGeoReconcile } from './utils/vendor-geo-reconcile.js'
 import { refundLeads } from './modules/deal-fees/deal-fees.service.js'
 import { startCatalogChangeListener, stopCatalogChangeListener } from './utils/catalog-change-listener.js'
@@ -74,6 +75,9 @@ const start = async () => {
     // Shiprocket Quick tracking poller (no-op while nothing is active)
     const shiprocketOrders = new ShiprocketOrdersService()
     setInterval(() => { shiprocketOrders.syncActive().catch(() => {}) }, 60_000).unref()
+
+    // Delhivery parcels: shipped / out for delivery / delivered are applied by themselves
+    startCourierPoller()
 
     // A vendor's saved map pin and their shop's pin must agree (every "nearby" feature reads the shop's); heals + clears caches.
     startVendorGeoReconcile()

@@ -420,7 +420,9 @@ export const savePickup = (actor, id, input = {}) => tx(async (client) => {
   if (input.trackingUrl) { try { const u = new URL(input.trackingUrl); if (!['http:', 'https:'].includes(u.protocol)) throw new Error('x'); url = u.toString() } catch { throw new SellError('VALIDATION', 'Tracking link must be a web address', 422) } }
   const when = input.scheduledAt ? new Date(input.scheduledAt) : null
   if (when && Number.isNaN(when.getTime())) throw new SellError('VALIDATION', 'Pickup time is invalid', 422)
-  const prev = (await client.query('SELECT id FROM sell_pickups WHERE request_id = $1', [id])).rows[0]
+  const prev = (await client.query('SELECT id, provider, awb FROM sell_pickups WHERE request_id = $1', [id])).rows[0]
+  // Delhivery records its own booking; the app saving the same one again changes nothing
+  if (input.provider === 'DELHIVERY' && prev?.provider === 'DELHIVERY' && prev.awb === text(input.awb, 60)) return false
   const { rows: [p] } = await client.query(
     `INSERT INTO sell_pickups (request_id, provider, awb, courier_name, tracking_url, scheduled_at, note, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
      ON CONFLICT (request_id) DO UPDATE SET provider = EXCLUDED.provider, awb = EXCLUDED.awb, courier_name = EXCLUDED.courier_name,

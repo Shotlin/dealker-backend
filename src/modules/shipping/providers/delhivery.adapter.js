@@ -16,6 +16,11 @@ import { DelhiveryClient, DelhiveryError } from './delhivery.client.js'
 export function mapDelhiveryStatus(status, statusType = null, opts = {}) {
   const s = String(status || '').trim().toUpperCase()
   if (!s) return null
+  const type = String(statusType || '').toUpperCase()
+  // Reverse pickup, before the parcel is collected ("Scheduled" / "Dispatched" to the customer) is not "on its way".
+  if (opts.reverse && type === 'PP' && !/CANCEL|CLOSED/.test(s)) return 'ASSIGNED'
+  // A forward parcel travelling back to the shop is a return, never "out for delivery" to the customer.
+  if (!opts.reverse && type === 'RT') return 'RTO'
   if (s === 'MANIFESTED' || s === 'NOT PICKED' || s === 'PICKUP SCHEDULED' || s === 'OPEN') return 'ASSIGNED'
   if (s === 'PICKED UP' || s === 'PICKED-UP' || s === 'COLLECTED') return 'PICKED_UP'
   if (s === 'IN TRANSIT' || s === 'PENDING' || s === 'REACHED AT DESTINATION HUB' || s === 'SCHEDULED') return 'IN_TRANSIT'

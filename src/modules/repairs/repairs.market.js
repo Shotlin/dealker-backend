@@ -650,6 +650,17 @@ const THIS_ROUND = `id > (SELECT COALESCE(MAX(e2.id), 0) FROM repair_events e2 W
 
 const PICKUP_PARTNERS = { DELHIVERY: 'Delhivery', PORTER: 'Porter', SELF: 'Own rider', OTHER: 'Other courier' }
 
+/** Delhivery writes the booking itself, so the app saving it again must not add a second entry or notification. */
+const alreadyRecorded = async (client, id, kind, meta) => {
+  if (meta.partner !== 'DELHIVERY' || !meta.trackingId) return false
+  const { rows } = await client.query(`SELECT meta FROM repair_events WHERE request_id = $1 AND kind = $2 ORDER BY id DESC LIMIT 1`, [id, kind])
+  return rows[0]?.meta?.trackingId === meta.trackingId
+}
+
+/** A live Delhivery booking of the return leg carries Delhivery's own label. */
+const hasCourierBooking = async (client, id, input) => String(input.partner || '').toUpperCase() === 'DELHIVERY' &&
+  (await client.query(`SELECT 1 FROM courier_bookings WHERE order_kind = 'repair' AND order_id = $1 AND leg = 'FORWARD' AND status <> 'CANCELLED'`, [id])).rows.length > 0
+
 /** Validate a courier booking (shared by pickup and delivery/return) → event meta + optional slot. */
 function parseCourierBooking({ partner, partnerName, bookingId, trackingUrl, riderName, riderPhone, slot, note }) {
   const key = String(partner || 'PORTER').toUpperCase()
@@ -681,10 +692,12 @@ export const createPickup = (actor, id, input = {}) => tx(async (client) => {
   const { rows: pk } = await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind = 'PICKED_UP'`, [id])
   if (pk[0]) throw new RepairError('INVALID_STATE', 'The device is already picked up', 409)
   const { when, meta } = parseCourierBooking(input)
+  if (await alreadyRecorded(client, id, 'PICKUP_CREATED', meta)) return false
   if (when) await patch(client, id, { pickup_slot: when })
   await addEvent(client, id, 'PICKUP_CREATED', 'Pickup created', actor, { meta })
   await patch(client, id, {})
-}).then(() => { notifyRepair('PICKUP_CREATED', id); return getManage(actor, id) })
+  return true
+}).then((fresh) => { if (fresh) notifyRepair('PICKUP_CREATED', id); return getManage(actor, id) })
 
 /**
  * The shop books the courier that takes the phone back to the customer — after a repair, or (returned = true) when the
@@ -701,11 +714,12 @@ export const createDelivery = (actor, id, input = {}) => tx(async (client) => {
   if (amountDue(r) > 0) throw new RepairError('PAYMENT_PENDING', `The customer has not paid ₹${amountDue(r)} yet. Send a payment reminder; you can book the courier after they pay.`, 409, { due: amountDue(r) })
   const returned = r.status !== 'READY_FOR_DELIVERY' || (await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind IN ('ESTIMATE_REJECTED','FAILED')`, [id])).rows.length > 0
   const { meta } = parseCourierBooking({ ...input, slot: null })
+  if (await alreadyRecorded(client, id, 'DELIVERY_CREATED', meta)) return null
   // The parcel needs its IMEI and printed label before a courier is booked (shop's own step; platform staff may override).
   if (actor.kind === 'VENDOR') {
     try {
       await assertImeisRecorded('repair', id, client)
-      await assertLabelsDownloaded('repair', id, client)
+      if (!(await hasCourierBooking(client, id, input))) await assertLabelsDownloaded('repair', id, client)
     } catch (e) {
       if (!['IMEI_REQUIRED', 'LABELS_REQUIRED'].includes(e.code)) throw e
       throw new RepairError(e.code, e.message, 409)
@@ -720,7 +734,7 @@ export const createDelivery = (actor, id, input = {}) => tx(async (client) => {
   await addEvent(client, id, 'DELIVERY_CREATED', returned ? 'Return booked' : 'Delivery booked', actor, { meta })
   await patch(client, id, {})
   return { returned, courier: meta.courier }
-}).then((o) => { notifyRepair('DELIVERY_CREATED', id, o); return getManage(actor, id) })
+}).then((o) => { if (o) notifyRepair('DELIVERY_CREATED', id, o); return getManage(actor, id) })
 
 /** Nudge the customer to pay what is still due before the courier is booked. At most one reminder every 5 minutes. */
 export const remindPayment = (actor, id) => tx(async (client) => {

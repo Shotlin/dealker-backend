@@ -36,7 +36,7 @@ d('Delhivery courier bookings (real database)', () => {
       ['ON-' + rand(), U.cust, JSON.stringify({ name: 'Priya', phone: '9876543210', address_line1: '4 Lake View', city: 'Mumbai', state: 'Maharashtra', pincode: '400001' })])
     U.so = (await one(`INSERT INTO seller_orders (order_id, seller_order_number, vendor_id, shop_id, payable_to_seller, shipping_charge) VALUES ($1,$2,$3,$4,900,50) RETURNING id`, [o.id, 'SO-' + rand(), U.a.v, U.a.s])).id
   })
-  afterAll(async () => { courier?.__setAdapterFactory(null); await pool?.end() })
+  afterAll(() => { courier?.__setAdapterFactory(null) })
 
   it('books a COD seller order once, registering the shop as a Delhivery pickup location', async () => {
     const b = await courier.book('seller', U.so, { vendorId: U.a.v })
@@ -79,6 +79,8 @@ d('Delhivery courier bookings (real database)', () => {
   it('cannot cancel once Delhivery has the parcel, can re-book after a cancel', async () => {
     await expect(courier.cancel('seller', U.so, { vendorId: U.a.v })).rejects.toMatchObject({ code: 'CANNOT_CANCEL' })
     await q(`UPDATE courier_bookings SET status = 'BOOKED' WHERE order_id = $1`, [U.so])
+    await q(`UPDATE seller_orders SET status = 'PACKED' WHERE id = $1`, [U.so])   // the scan above had already marked it shipped
+    await q(`UPDATE shipments SET status = 'ASSIGNED' WHERE seller_order_id = $1`, [U.so])
     expect((await courier.cancel('seller', U.so, { vendorId: U.a.v })).status).toBe('CANCELLED')
     const again = await courier.book('seller', U.so, { vendorId: U.a.v })
     expect(again.status).toBe('BOOKED')
@@ -182,4 +184,140 @@ d('Delhivery courier bookings (real database)', () => {
     expect(c.address).toContain('e22, Sector 5')
     expect(c.phone).toHaveLength(10)
   })
+})
+
+d('Delhivery moves the order by itself (real database)', () => {
+  let q, courier, pool
+  const rand = () => String(Math.floor(Math.random() * 1e9)).padStart(9, '0')
+  const one = async (sql, p) => (await q(sql, p)).rows[0]
+
+  beforeAll(async () => {
+    const db = await import('../../src/config/database.js')
+    q = db.query; pool = db.pool
+    courier = await import('../../src/modules/courier-bookings/courier-bookings.service.js')
+    let n = Math.floor(Math.random() * 1e9)
+    courier.__setAdapterFactory(async () => ({ settings: { mode: 'TEST' }, adapter: {
+      registerPickupLocation: async () => ({}), checkServiceability: async () => ({ serviceable: true }),
+      createShipment: async () => { n++; return { awb: `A${n}`, trackingUrl: `https://t/A${n}` } },
+      trackShipment: async () => ({ status: 'PICKED_UP', providerStatus: 'In Transit', events: [] }),
+    } }))
+  })
+
+  const sellerOrder = async () => {
+    const v = (await one(`INSERT INTO vendors (name, slug, email, phone, status) VALUES ('Auto',$1,$2,$3,'ACTIVE') RETURNING id`, ['au-' + rand(), `a${rand()}@t.io`, '64' + rand()])).id
+    const s = (await one(`INSERT INTO shops (name, slug, branch_code, address_line1, city, state, pincode, lat, lng, phone, vendor_id) VALUES ('Auto',$1,$2,'1 Road','Pune','MH','411001',18.5,73.8,'9876500000',$3) RETURNING id`, ['au-' + rand(), 'A' + rand().slice(0, 8), v])).id
+    const cu = (await one(`INSERT INTO users (phone, name, role) VALUES ($1,'Buyer','CUSTOMER') RETURNING id`, ['4' + rand()])).id
+    const o = await one(`INSERT INTO orders (order_number, customer_id, items, subtotal, total_payable, delivery_address, payment_method, payment_status) VALUES ($1,$2,'[]',1000,1000,$3,'ONLINE','PAID') RETURNING id`,
+      ['ON-' + rand(), cu, JSON.stringify({ name: 'P', phone: '9876543210', address_line1: 'x', city: 'Mumbai', state: 'MH', pincode: '400001' })])
+    const so = (await one(`INSERT INTO seller_orders (order_id, seller_order_number, vendor_id, shop_id, status, item_subtotal) VALUES ($1,$2,$3,$4,'PACKED',1000) RETURNING id`, [o.id, 'SO-' + rand(), v, s])).id
+    return { so, order: o.id }
+  }
+  const state = async (x) => one(`SELECT so.status so, o.status parent, sh.status shipment FROM seller_orders so JOIN orders o ON o.id = so.order_id JOIN shipments sh ON sh.seller_order_id = so.id WHERE so.id = $1`, [x.so])
+
+  it('pickup → shipped, out for delivery → delivered, with no button and no duplicates', async () => {
+    const x = await sellerOrder()
+    const b = await courier.book('seller', x.so, {})
+    await courier.refreshBooking('seller', x.so, 'FORWARD')
+    expect(await state(x)).toEqual({ so: 'SHIPPED', parent: 'SHIPPED', shipment: 'PICKED_UP' })
+    const count = async () => (await one(`SELECT count(*)::int n FROM shipment_events e JOIN shipments s ON s.id = e.shipment_id WHERE s.seller_order_id = $1`, [x.so])).n
+    const before = await count()
+    await courier.refreshBooking('seller', x.so, 'FORWARD')
+    expect(await count()).toBe(before)
+    // the dashboard's "refresh" on the order page goes the same way
+    const ship = new (await import('../../src/modules/shipping/shipping.service.js')).ShippingService()
+    await ship.updateProviderSettings('DELHIVERY', { apiKey: 'k', enabled: true, mode: 'TEST' })
+    const shId = (await one('SELECT id FROM shipments WHERE seller_order_id = $1', [x.so])).id
+    await ship.trackShipment(shId); await ship.trackShipment(shId)
+    expect(await count()).toBe(before)
+    await courier.applyScan({ awb: b.awb, status: 'OUT_FOR_DELIVERY', providerStatus: 'Dispatched' })
+    expect((await state(x)).so).toBe('OUT_FOR_DELIVERY')
+    await courier.applyScan({ awb: b.awb, status: 'DELIVERED', providerStatus: 'Delivered' })
+    expect(await state(x)).toEqual({ so: 'DELIVERED', parent: 'DELIVERED', shipment: 'DELIVERED' })
+    await courier.applyScan({ awb: b.awb, status: 'RTO', providerStatus: 'RTO' })
+    expect((await state(x)).so).toBe('DELIVERED')
+  })
+
+  it('reads reverse-pickup and return-to-origin scans correctly', async () => {
+    const { mapDelhiveryStatus: m } = await import('../../src/modules/shipping/providers/delhivery.adapter.js')
+    expect(m('Dispatched', 'PP', { reverse: true })).toBe('ASSIGNED')
+    expect(m('Scheduled', 'PP', { reverse: true })).toBe('ASSIGNED')
+    expect(m('In Transit', 'PU', { reverse: true })).toBe('IN_TRANSIT')
+    expect(m('Dispatched', 'RT')).toBe('RTO')
+    expect(m('Dispatched', 'UD')).toBe('OUT_FOR_DELIVERY')
+  })
+
+  const shop = async () => {
+    const v = (await one(`INSERT INTO vendors (name, slug, email, phone, status) VALUES ('Flow',$1,$2,$3,'ACTIVE') RETURNING id`, ['fl-' + rand(), `f${rand()}@t.io`, '63' + rand()])).id
+    await one(`INSERT INTO shops (name, slug, branch_code, address_line1, city, state, pincode, lat, lng, phone, vendor_id) VALUES ('Flow',$1,$2,'1 Road','Pune','MH','411001',18.5,73.8,'9876500000',$3) RETURNING id`, ['fl-' + rand(), 'F' + rand().slice(0, 8), v])
+    return v
+  }
+
+  it('demand (B2B) order: link saved at booking, dispatched and delivered by itself', async () => {
+    const seller = await shop(); const buyer = await shop()
+    const rq = (await one(`INSERT INTO b2b_requirements (requirement_number, title, product_name, quantity_needed, response_deadline) VALUES ($1,'t','Phone',1,NOW()+INTERVAL '1 day') RETURNING id`, ['R' + rand()])).id
+    const qt = (await one(`INSERT INTO b2b_quotes (requirement_id, seller_vendor_id, quantity_offered, unit_price) VALUES ($1,$2,1,500) RETURNING id`, [rq, seller])).id
+    const id = (await one(`INSERT INTO b2b_orders (order_number, requirement_id, quote_id, seller_vendor_id, buyer_vendor_id, quantity, unit_price, subtotal, status, payment_status) VALUES ($1,$2,$3,$4,$5,1,500,500,'PAID','ESCROW_HELD') RETURNING id`, ['B' + rand(), rq, qt, seller, buyer])).id
+    await q(`UPDATE b2b_orders SET seller_invoice_url = 'x' WHERE id = $1`, [id]).catch(() => {})
+    await q(`INSERT INTO courier_bookings (order_kind, order_id, leg, mode, awb, client_order_ref, pickup_location, tracking_url) VALUES ('b2b',$1,'FORWARD','TEST',$2,'r','p','https://t/1')`, [id, 'B' + rand()])
+    const sync = await import('../../src/modules/courier-bookings/courier-sync.js')
+    const bk = await one(`SELECT * FROM courier_bookings WHERE order_id = $1`, [id])
+    await sync.recordTracking(bk)
+    expect(await one('SELECT awb, tracking_url, status FROM b2b_orders WHERE id = $1', [id])).toEqual({ awb: bk.awb, tracking_url: 'https://t/1', status: 'PAID' })
+    await courier.applyScan({ awb: bk.awb, status: 'DELIVERED', providerStatus: 'Delivered' })
+    expect((await one('SELECT status FROM b2b_orders WHERE id = $1', [id])).status).toBe('DELIVERED')
+  })
+
+  it('repair pickup and repair delivery move by themselves', async () => {
+    const v = await shop()
+    const cu = (await one(`INSERT INTO users (phone, name, role) VALUES ($1,'C','CUSTOMER') RETURNING id`, ['3' + rand()])).id
+    const mk = async (status, leg) => {
+      const id = (await one(`INSERT INTO repair_requests (code, channel, customer_name, customer_phone, user_id, assigned_vendor_id, fulfilment, status, flow) VALUES ($1,'B2C','C','9876543210',$2,$3,'PICKUP_DELIVERY',$4,'MARKETPLACE') RETURNING id`, ['RP' + rand(), cu, v, status])).id
+      await q(`INSERT INTO repair_items (request_id, line_no, brand, model, problem_category) VALUES ($1,1,'A','B','SCREEN')`, [id])
+      const awb = 'P' + rand()
+      const bk = await one(`INSERT INTO courier_bookings (order_kind, order_id, leg, mode, awb, client_order_ref, pickup_location, tracking_url) VALUES ('repair',$1,$2,'TEST',$3,'r','p','https://t/2') RETURNING *`, [id, leg, awb])
+      const sync = await import('../../src/modules/courier-bookings/courier-sync.js')
+      await sync.recordTracking(bk)
+      return { id, awb }
+    }
+    const kinds = async (id) => (await q('SELECT kind FROM repair_events WHERE request_id = $1 ORDER BY id', [id])).rows.map((r) => r.kind)
+    const a = await mk('ACCEPTED', 'REVERSE')
+    expect(await kinds(a.id)).toContain('PICKUP_CREATED')
+    const market = await import('../../src/modules/repairs/repairs.market.js')
+    await market.createPickup({ kind: 'ADMIN', userId: null }, a.id, { partner: 'DELHIVERY', bookingId: a.awb })   // the app's "Done"
+    expect((await kinds(a.id)).filter((k) => k === 'PICKUP_CREATED')).toHaveLength(1)
+    await courier.applyScan({ awb: a.awb, status: 'PICKED_UP', providerStatus: 'In Transit' })
+    expect(await kinds(a.id)).toContain('PICKED_UP')
+    const b = await mk('FAILED', 'FORWARD')
+    expect(await kinds(b.id)).toContain('DELIVERY_CREATED')
+    await courier.applyScan({ awb: b.awb, status: 'OUT_FOR_DELIVERY', providerStatus: 'Dispatched' })
+    expect(await kinds(b.id)).toContain('OUT_FOR_DELIVERY')
+    await courier.applyScan({ awb: b.awb, status: 'DELIVERED', providerStatus: 'Delivered' })
+    expect((await one('SELECT status FROM repair_requests WHERE id = $1', [b.id])).status).toBe('COMPLETED')
+  })
+
+  it('sell pickup and customer return move by themselves', async () => {
+    const v = await shop()
+    const sync = await import('../../src/modules/courier-bookings/courier-sync.js')
+    const sid = (await one(`INSERT INTO sell_requests (code, type, customer_name, customer_phone, model_name, variant, color, category, imei, qa, condition, base_price, quote, expected_price, assigned_vendor_id, fulfilment, stage, vendor_payment_status, pickup_address, pickup_pincode)
+      VALUES ($1,'SELL_TO_AB','S','9876543210','M','v','c','SMARTPHONE',$2,'{}','GOOD',1,1,1,$3,'PICKUP','PICKUP_REQUESTED','HELD','a','400001') RETURNING id`, ['SL' + rand(), '3567' + rand() + '12', v])).id
+    const awb = 'S' + rand()
+    const bk = await one(`INSERT INTO courier_bookings (order_kind, order_id, leg, mode, awb, client_order_ref, pickup_location, tracking_url) VALUES ('sell',$1,'REVERSE','TEST',$2,'r','p','https://t/3') RETURNING *`, [sid, awb])
+    await q(`UPDATE sell_settings SET require_vendor_funding = false`).catch(() => {})
+    await sync.recordTracking(bk)
+    await courier.applyScan({ awb, status: 'IN_TRANSIT', providerStatus: 'In Transit' })
+    expect((await one('SELECT stage FROM sell_requests WHERE id = $1', [sid])).stage).toBe('IN_TRANSIT')
+    await courier.applyScan({ awb, status: 'DELIVERED', providerStatus: 'DTO' })
+    expect((await one('SELECT status FROM sell_pickups WHERE request_id = $1', [sid])).status).toBe('RECEIVED')
+
+    const cu = (await one(`INSERT INTO users (phone, name, role) VALUES ($1,'R','CUSTOMER') RETURNING id`, ['2' + rand()])).id
+    const o = (await one(`INSERT INTO orders (order_number, customer_id, items, subtotal, total_payable, delivery_address, payment_method, payment_status) VALUES ($1,$2,'[]',1,1,'{}','ONLINE','PAID') RETURNING id`, ['ON-' + rand(), cu])).id
+    const rid = (await one(`INSERT INTO refund_requests (order_id, customer_id, reason, status, scope, refund_destination, computed_amount) VALUES ($1,$2,'other','PENDING','FULL_ORDER','WALLET',1) RETURNING id`, [o, cu])).id
+    const rawb = 'R' + rand()
+    const rb = await one(`INSERT INTO courier_bookings (order_kind, order_id, leg, mode, awb, client_order_ref, pickup_location, tracking_url) VALUES ('return',$1,'REVERSE','TEST',$2,'r','p','https://t/4') RETURNING *`, [rid, rawb])
+    await sync.recordTracking(rb)
+    await courier.applyScan({ awb: rawb, status: 'PICKED_UP', providerStatus: 'In Transit' })
+    expect((await one('SELECT status FROM refund_pickups WHERE refund_request_id = $1', [rid])).status).toBe('PICKED_UP')
+  })
+
+  afterAll(async () => { courier?.__setAdapterFactory(null); await pool?.end() })
 })
