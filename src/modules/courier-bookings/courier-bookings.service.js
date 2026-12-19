@@ -45,6 +45,17 @@ function splitAddress(text, pinHint, cityHint) {
   return { line: str(text, 250), city: str(city, 60), state: str(state, 60), pin }
 }
 
+/** The customer on a marketplace order. Saved addresses are camelCase (addressLine1, pincode) and carry no name or phone, so those come from the user. */
+function addressParty(da = {}, user = {}) {
+  const g = (...k) => k.map((x) => da[x]).find((v) => v != null && String(v).trim() !== '')
+  return {
+    name: str(g('name', 'full_name', 'fullName', 'contactName') || user.name, 80),
+    phone: digits(g('phone', 'mobile', 'contactPhone') || user.phone).slice(-10),
+    address: str([g('address_line1', 'addressLine1', 'line1', 'address', 'street'), g('address_line2', 'addressLine2', 'line2'), g('landmark')].filter(Boolean).join(', '), 250),
+    city: str(g('city'), 60), state: str(g('state'), 60), pin: digits(g('pincode', 'pin', 'postalCode', 'postal_code', 'zip')).slice(0, 6),
+  }
+}
+
 const shopParty = (s, vendor = {}) => ({
   name: str(s?.name || vendor.name, 80), phone: digits(s?.phone || vendor.phone).slice(-10), email: s?.email || vendor.email || null,
   address: str([s?.address_line1, s?.address_line2].filter(Boolean).join(', '), 250), city: str(s?.city, 60), state: str(s?.state, 60), pin: digits(s?.pincode).slice(0, 6),
@@ -58,7 +69,7 @@ const shopOfVendor = async (vendorId) => (await query(
 const LOADERS = {
   async seller(id, _leg, gate) {
     const { rows: [so] } = await query(
-      `SELECT so.*, o.delivery_address, o.payment_method, o.payment_status, o.payment_plan, o.amount_due, o.total_payable AS parent_total_payable FROM seller_orders so JOIN orders o ON o.id = so.order_id WHERE so.id = $1`, [id])
+      `SELECT so.*, o.customer_id, o.delivery_address, o.payment_method, o.payment_status, o.payment_plan, o.amount_due, o.total_payable AS parent_total_payable FROM seller_orders so JOIN orders o ON o.id = so.order_id WHERE so.id = $1`, [id])
     if (!so) throw fail(404, 'NOT_FOUND', 'Order not found')
     // the same gates as a manual shipment: still shippable, paid (or COD), packing proof on file
     if (gate) {
@@ -69,7 +80,7 @@ const LOADERS = {
     const { rows: [shop] } = await query('SELECT * FROM shops WHERE id = $1', [so.shop_id])
     const { rows: items } = await query('SELECT product_name, quantity FROM order_items WHERE seller_order_id = $1', [id])
     const { rows: [{ n: sellerCount }] } = await query('SELECT COUNT(*)::int AS n FROM seller_orders WHERE order_id = $1', [so.order_id])
-    const da = so.delivery_address || {}
+    const { rows: [cu] } = await query('SELECT name, phone FROM users WHERE id = $1', [so.customer_id])
     const partialDue = so.payment_plan === 'PARTIAL' && so.payment_status === 'PARTIALLY_PAID'
     // Cash to collect = what the customer still owes on the parent order (same figure the label and manual shipment show).
     const cod = partialDue ? money(so.amount_due) : so.payment_method === 'COD' && so.payment_status !== 'PAID' ? money(so.parent_total_payable) : 0
@@ -78,7 +89,7 @@ const LOADERS = {
     const qty = items.reduce((s, i) => s + Number(i.quantity || 1), 0) || 1
     return {
       vendorId: so.vendor_id, ownerKey: `shop:${shop?.id}`, shop: shopParty(shop), direction: 'FORWARD', orderRef: so.seller_order_number,
-      customer: { name: str(da.name || da.full_name || da.fullName, 80), phone: digits(da.phone || da.mobile).slice(-10), address: str([da.address_line1 || da.line1 || da.address, da.address_line2 || da.line2, da.landmark].filter(Boolean).join(', '), 250), city: str(da.city, 60), state: str(da.state, 60), pin: digits(da.pincode || da.pin).slice(0, 6) },
+      customer: addressParty(so.delivery_address, cu),
       cod, total: money(so.item_subtotal ?? so.payable_to_seller), weightGrams: Number(so.weight_grams) || 500 * qty, quantity: qty, description: str(items.map((i) => i.product_name).join(', '), 150) || 'Electronics',
     }
   },
@@ -144,14 +155,13 @@ const LOADERS = {
 
   async return(id, _leg, gate) {
     const { rows: [r] } = await query(
-      `SELECT rr.*, o.delivery_address, o.order_number, o.shop_id AS order_shop_id FROM refund_requests rr JOIN orders o ON o.id = rr.order_id WHERE rr.id = $1`, [id])
+      `SELECT rr.*, o.delivery_address, o.order_number, o.shop_id AS order_shop_id, u.name AS cu_name, u.phone AS cu_phone FROM refund_requests rr JOIN orders o ON o.id = rr.order_id LEFT JOIN users u ON u.id = rr.customer_id WHERE rr.id = $1`, [id])
     if (!r) throw fail(404, 'NOT_FOUND', 'Return not found')
     if (gate && !['PENDING', 'PROCESSING'].includes(r.status)) throw fail(409, 'NOT_READY', `This return is already ${String(r.status).toLowerCase()}`)
     const { rows: [shop] } = await query('SELECT * FROM shops WHERE id = $1', [r.shop_id || r.order_shop_id])
-    const da = r.delivery_address || {}
     return {
       vendorId: null, shopId: shop?.id || null, ownerKey: `shop:${shop?.id}`, shop: shopParty(shop), direction: 'REVERSE', orderRef: `${r.order_number}-RTN`,
-      customer: { name: str(da.name || da.full_name || da.fullName, 80), phone: digits(da.phone || da.mobile).slice(-10), address: str([da.address_line1 || da.line1 || da.address, da.address_line2 || da.line2].filter(Boolean).join(', '), 250), city: str(da.city, 60), state: str(da.state, 60), pin: digits(da.pincode || da.pin).slice(0, 6) },
+      customer: addressParty(r.delivery_address, { name: r.cu_name, phone: r.cu_phone }),
       cod: 0, total: money(r.computed_amount), weightGrams: 500, quantity: 1, description: 'Customer return',
     }
   },

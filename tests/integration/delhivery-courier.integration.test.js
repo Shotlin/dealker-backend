@@ -93,7 +93,7 @@ d('Delhivery courier bookings (real database)', () => {
   })
 
   it('stops with a clear message when the customer phone is missing', async () => {
-    const o = await one(`INSERT INTO orders (order_number, customer_id, items, subtotal, total_payable, delivery_address, payment_method, payment_status) VALUES ($1,$2,'[]',1,1,$3,'ONLINE','PAID') RETURNING id`, ['ON-' + rand(), U.cust, JSON.stringify({ name: 'X', address_line1: 'a', city: 'c', state: 's', pincode: '400001' })])
+    const o = await one(`INSERT INTO orders (order_number, customer_id, items, subtotal, total_payable, delivery_address, payment_method, payment_status) VALUES ($1,$2,'[]',1,1,$3,'ONLINE','PAID') RETURNING id`, ['ON-' + rand(), (await one(`INSERT INTO users (phone, name, role) VALUES ($1,'NoPhone','CUSTOMER') RETURNING id`, ['12' + rand().slice(0, 3)])).id, JSON.stringify({ name: 'X', address_line1: 'a', city: 'c', state: 's', pincode: '400001' })])
     const so = (await one(`INSERT INTO seller_orders (order_id, seller_order_number, vendor_id, shop_id) VALUES ($1,$2,$3,$4) RETURNING id`, [o.id, 'SO-' + rand(), U.a.v, U.a.s])).id
     await expect(courier.book('seller', so, { vendorId: U.a.v })).rejects.toMatchObject({ code: 'CUSTOMER_PHONE_MISSING' })
   })
@@ -169,5 +169,17 @@ d('Delhivery courier bookings (real database)', () => {
     const z = await mk()
     await courier.book('seller', z, { vendorId: U.b.v })
     expect(fake.registerPickupLocation).toHaveBeenCalledWith(expect.objectContaining({ address: expect.stringContaining('99 New Road') }), { update: true })
+  })
+
+  it('reads a real saved address (camelCase, no name or phone) and takes the name and phone from the user', async () => {
+    const o = await one(`INSERT INTO orders (order_number, customer_id, items, subtotal, total_payable, delivery_address, payment_method, payment_status) VALUES ($1,$2,'[]',1000,1000,$3,'ONLINE','PAID') RETURNING id`,
+      ['ON-' + rand(), U.cust, JSON.stringify({ id: 'x', city: 'New Delhi', label: 'Other', state: 'Delhi', pincode: '110085', landmark: null, addressLine1: 'Clove Dental Clinic, Sector 3 Rohini', addressLine2: 'e22, Sector 5' })])
+    const so = (await one(`INSERT INTO seller_orders (order_id, seller_order_number, vendor_id, shop_id, status) VALUES ($1,$2,$3,$4,'CONFIRMED') RETURNING id`, [o.id, 'SO-' + rand(), U.a.v, U.a.s])).id
+    await courier.book('seller', so, { vendorId: U.a.v })
+    const c = fake.createShipment.mock.calls.at(-1)[0].consignee
+    expect(c).toMatchObject({ name: 'Buyer', pin: '110085', city: 'New Delhi', state: 'Delhi' })
+    expect(c.address).toContain('Clove Dental Clinic')
+    expect(c.address).toContain('e22, Sector 5')
+    expect(c.phone).toHaveLength(10)
   })
 })
