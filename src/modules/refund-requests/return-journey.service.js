@@ -6,7 +6,7 @@ const fail = (message, code, statusCode = 400) => Object.assign(new Error(messag
 const money = (n) => Number(Number(n).toFixed(2))
 const iso = (d) => (d ? new Date(d).toISOString() : null)
 
-export const PICKUP_PROVIDERS = ['SHIPROCKET', 'PORTER', 'BLUEDART', 'SELF']
+export const PICKUP_PROVIDERS = ['DELHIVERY', 'SHIPROCKET', 'PORTER', 'BLUEDART', 'SELF']
 export const PICKUP_STATUSES = ['PICKUP_SCHEDULED', 'PICKED_UP', 'IN_TRANSIT', 'RECEIVED', 'FAILED', 'CANCELLED']
 export const QC_RESULTS = ['OK', 'MINOR_ISSUE', 'FAILED']
 

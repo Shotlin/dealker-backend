@@ -43,7 +43,7 @@ const ymd = (d) => {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
 }
 
-export const PICKUP_PROVIDERS = ['SHIPROCKET', 'PORTER', 'BLUEDART', 'SELF']
+export const PICKUP_PROVIDERS = ['DELHIVERY', 'SHIPROCKET', 'PORTER', 'BLUEDART', 'SELF']
 export const PICKUP_STATUSES = ['PICKUP_SCHEDULED', 'PICKED_UP', 'IN_TRANSIT', 'RECEIVED', 'FAILED', 'CANCELLED']
 export const PICKUP_WINDOWS = ['9 AM - 12 PM', '12 PM - 3 PM', '3 PM - 6 PM', '6 PM - 8 PM']
 const FUNDING_METHODS = ['UPI', 'BANK', 'CARD', 'CASH', 'RAZORPAY']

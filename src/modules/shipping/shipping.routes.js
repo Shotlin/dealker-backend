@@ -4,7 +4,7 @@
  * @module modules/shipping/shipping.routes
  */
 
-import { ShippingService } from './shipping.service.js'
+import { ShippingService, publicExtra } from './shipping.service.js'
 
 const service = new ShippingService()
 
@@ -19,11 +19,11 @@ export const shippingRoutes = async function shippingAdminRoutes(fastify) {
     preHandler: [fastify.authenticate, fastify.requirePermission('shipping_providers.manage')],
     handler: async (request, reply) => {
       const provider = String(request.params.provider || '').toUpperCase()
-      if (!['SHIPROCKET', 'BLUEDART', 'PORTER'].includes(provider)) {
+      if (!['SHIPROCKET', 'BLUEDART', 'PORTER', 'DELHIVERY'].includes(provider)) {
         return reply.status(400).send({ success: false, message: 'Unknown provider' })
       }
       const data = await service.updateProviderSettings(provider, request.body || {}, request.user?.id)
-      return { success: true, data: { ...data, api_key: undefined } }
+      return { success: true, data: { provider: data.provider, enabled: data.enabled, mode: data.mode, configured: Boolean(data.api_key_encrypted), extra_config: publicExtra(data.extra_config) } }
     },
   })
 
@@ -114,11 +114,19 @@ export async function registerShippingWebhookRoutes(fastify) {
     config: { rawBody: true, rateLimit: false },
     handler: async (request, reply) => {
       const provider = String(request.params.provider || '').toUpperCase()
-      if (!['SHIPROCKET', 'BLUEDART', 'PORTER'].includes(provider)) {
+      if (!['SHIPROCKET', 'BLUEDART', 'PORTER', 'DELHIVERY'].includes(provider)) {
         return reply.status(400).send({ success: false, message: 'Unknown provider' })
       }
-      // TODO(wiring): verify per-provider signature against the encrypted
-      // webhook secret in shipping_provider_settings before trusting payload.
+      // Delhivery pushes cannot be signed: the account's push URL carries a secret (?secret=…) that must match the one saved in
+      // the Delhivery settings. Without a saved secret every Delhivery push is refused.
+      if (provider === 'DELHIVERY') {
+        const saved = (await service.getProviderSettings('DELHIVERY')).extra_config?.webhookSecret
+        const given = String(request.query?.secret || request.headers['x-webhook-secret'] || '')
+        const a = Buffer.from(String(saved || '')), b = Buffer.from(given)
+        const { timingSafeEqual } = await import('node:crypto')
+        if (!saved || a.length !== b.length || !timingSafeEqual(a, b)) return reply.status(401).send({ success: false, message: 'Invalid webhook secret' })
+      }
+      // TODO(wiring): other providers: verify signature against the encrypted webhook secret before trusting payload.
       try {
         const result = await service.handleWebhook(provider, request.body || {})
         return { success: true, ...result }

@@ -412,6 +412,11 @@ export const buildApp = async () => {
   });
   await app.register(import("./modules/packing-proofs/packing-proofs.routes.js"), { prefix: "/api/v1/packing-proofs" });
   await app.register(import("./modules/order-labels/order-labels.routes.js"), { prefix: "/api/v1/manage/order-labels" });
+  await app.register(import("./modules/courier-bookings/courier-bookings.routes.js"), { prefix: "/api/v1/manage/courier" });
+  {
+    const { adminCourierRoutes } = await import("./modules/courier-bookings/courier-bookings.routes.js");
+    await app.register(adminCourierRoutes, { prefix: "/api/v1/admin/courier" });
+  }
 
   // Shop Transactions — read-only append-only ledger
   await app.register(

@@ -648,7 +648,7 @@ export const schedulePickup = (actor, id, { slot, note } = {}) => tx(async (clie
  */
 const THIS_ROUND = `id > (SELECT COALESCE(MAX(e2.id), 0) FROM repair_events e2 WHERE e2.request_id = $1 AND e2.kind = 'IN_REPAIR')`
 
-const PICKUP_PARTNERS = { PORTER: 'Porter', SELF: 'Own rider', OTHER: 'Other courier' }
+const PICKUP_PARTNERS = { DELHIVERY: 'Delhivery', PORTER: 'Porter', SELF: 'Own rider', OTHER: 'Other courier' }
 
 /** Validate a courier booking (shared by pickup and delivery/return) → event meta + optional slot. */
 function parseCourierBooking({ partner, partnerName, bookingId, trackingUrl, riderName, riderPhone, slot, note }) {

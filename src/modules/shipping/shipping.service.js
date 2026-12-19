@@ -13,7 +13,10 @@ import { logger } from '../../config/logger.js'
 import { encryptSecret, decryptSecret } from '../../utils/encryption.js'
 import { ProviderNotConfiguredError } from './providers/provider-interface.js'
 
-const PROVIDERS = ['SHIPROCKET', 'BLUEDART', 'PORTER']
+const PROVIDERS = ['SHIPROCKET', 'BLUEDART', 'PORTER', 'DELHIVERY']
+
+/** Settings the admin may see: never the webhook secret itself. */
+export const publicExtra = (x = {}) => ({ clientName: x.clientName || '', logoUrl: x.logoUrl || '', gstTin: x.gstTin || '', hsnCode: x.hsnCode || '', hasWebhookSecret: Boolean(x.webhookSecret) })
 
 export class ShippingService {
   #adapters = new Map()
@@ -27,6 +30,8 @@ export class ShippingService {
       Adapter = (await import('./providers/bluedart.adapter.js')).default
     } else if (provider === 'PORTER') {
       Adapter = (await import('./providers/porter.adapter.js')).default
+    } else if (provider === 'DELHIVERY') {
+      Adapter = (await import('./providers/delhivery.adapter.js')).default
     } else {
       throw new Error(`Unknown provider ${provider}`)
     }
@@ -40,7 +45,8 @@ export class ShippingService {
 
   async listProviderSettings() {
     const { rows } = await query(
-      `SELECT provider, enabled, mode, last_tested_at, last_test_status, last_test_message
+      `SELECT provider, enabled, mode, last_tested_at, last_test_status, last_test_message,
+              (api_key_encrypted IS NOT NULL) AS has_key, extra_config
          FROM shipping_provider_settings ORDER BY provider`
     )
     // Shiprocket's own settings module remains the credential source for
@@ -49,7 +55,7 @@ export class ShippingService {
     return rows.map((r) =>
       r.provider === 'SHIPROCKET'
         ? { ...r, configured: !!sr[0]?.api_email }
-        : { ...r, configured: false }
+        : { ...r, configured: !!r.has_key, extra_config: publicExtra(r.extra_config) }
     )
   }
 
@@ -80,8 +86,16 @@ export class ShippingService {
         sets.push(`${column} = $${params.length}`)
       }
     }
-    if (patch.extraConfig !== undefined) {
-      params.push(JSON.stringify(patch.extraConfig || {}))
+    if (patch.extraConfig !== undefined || provider === 'DELHIVERY') {
+      // merge into what is saved (the secret is never sent to the browser, so a plain overwrite would wipe it)
+      const { rows: cur } = await query(`SELECT extra_config FROM shipping_provider_settings WHERE provider = $1`, [provider])
+      const merged = { ...(cur[0]?.extra_config || {}), ...(patch.extraConfig || {}) }
+      if (provider === 'DELHIVERY') {
+        if (!merged.webhookSecret || patch.extraConfig?.rotateWebhookSecret) merged.webhookSecret = (await import('node:crypto')).randomBytes(24).toString('hex')
+        delete merged.rotateWebhookSecret
+        if (merged.logoUrl && !/^https:\/\//i.test(String(merged.logoUrl))) delete merged.logoUrl
+      }
+      params.push(JSON.stringify(merged))
       sets.push(`extra_config = $${params.length}::jsonb`)
     }
     if (actorId) {
@@ -183,8 +197,18 @@ export class ShippingService {
 
   /** Public health probe used by the admin "test provider" endpoint. */
   async testProvider(provider, ctx = {}) {
-    const adapter = await this.#adapter(provider)
-    return adapter.checkServiceability(ctx)
+    let status = 'SUCCESS', message = 'Connected'
+    try {
+      const adapter = await this.#adapter(provider)
+      const res = await adapter.checkServiceability(provider === 'DELHIVERY' ? { deliveryPincode: ctx.deliveryPincode || '110001', pickupPincode: ctx.pickupPincode || '' } : ctx)
+      message = provider === 'DELHIVERY' ? 'Delhivery accepted the API token' : 'Connected'
+      return res
+    } catch (err) {
+      status = 'FAILED'; message = String(err.message || 'Failed').slice(0, 200)
+      throw err
+    } finally {
+      await query(`UPDATE shipping_provider_settings SET last_tested_at = NOW(), last_test_status = $2, last_test_message = $3 WHERE provider = $1`, [provider, status, message]).catch(() => {})
+    }
   }
 
   async createShipmentForSellerOrder(sellerOrderId, actorId = null) {
@@ -242,6 +266,13 @@ export class ShippingService {
     for (const provider of [routing.preferred, routing.fallback, 'SHIPROCKET']) {
       if (!provider) continue
       try {
+        if (provider === 'DELHIVERY') {
+          // Delhivery books through the shared courier service (own pickup-location registry, real label).
+          const courier = await import('../courier-bookings/courier-bookings.service.js')
+          await courier.book('seller', sellerOrderId, { actorId })
+          const { rows: dl } = await query(`SELECT * FROM shipments WHERE seller_order_id = $1`, [sellerOrderId])
+          return dl[0]
+        }
         const adapter = await this.#adapter(provider)
         const created = await adapter.createShipment({
           sellerOrder: { ...sellerOrder, weight_grams: weightGrams },
@@ -269,7 +300,7 @@ export class ShippingService {
            RETURNING *`,
           [sellerOrderId, provider, created.providerOrderId, created.providerShipmentId,
            created.awb, created.courier, shop.name, codAmount, created.labelUrl,
-           created.awb ? `https://track.shiprocket.co/${created.awb}` : null]
+           created.awb ? (created.trackingUrl || `https://track.shiprocket.co/${created.awb}`) : null]
         )
         await query(
           `UPDATE seller_orders SET shipping_provider = $2, shipment_id = $3, updated_at = NOW() WHERE id = $1`,
@@ -320,6 +351,10 @@ export class ShippingService {
   /** Track any AWB with a provider adapter (used for return pickups, which are not seller-order shipments). */
   async trackByAwb(provider, awb) {
     const adapter = await this.#adapter(provider)
+    if (provider === 'DELHIVERY') {
+      const { rows: [bk] } = await query(`SELECT leg FROM courier_bookings WHERE awb = $1 ORDER BY created_at DESC LIMIT 1`, [awb])
+      return adapter.trackShipment({ awb, reverse: bk?.leg === 'REVERSE' })
+    }
     return adapter.trackShipment({ awb })
   }
 
@@ -349,6 +384,23 @@ export class ShippingService {
 
   /** Webhook entry point — signature verification happens per provider. */
   async handleWebhook(provider, payload) {
+    if (provider === 'DELHIVERY') {
+      const adapter = await this.#adapter('DELHIVERY')
+      const rawAwb = payload?.Shipment?.AWB || payload?.shipment?.AWB || payload?.waybill || payload?.AWB
+      const { rows: [bk] } = await query(`SELECT leg FROM courier_bookings WHERE awb = $1 ORDER BY created_at DESC LIMIT 1`, [String(rawAwb || '')])
+      const scan = adapter.normalizeWebhook(payload, { reverse: bk?.leg === 'REVERSE' })
+      if (!scan) return { matched: false }
+      const { applyScan } = await import('../courier-bookings/courier-bookings.service.js')
+      const ours = await applyScan({ awb: scan.awb, status: scan.status, providerStatus: scan.providerStatus, note: scan.note, location: scan.location })
+      // Same shape the other providers post, so the seller-order / return / sell handlers below keep working unchanged.
+      payload = { awb: scan.awb, current_status: scan.providerStatus, remark: scan.note, location: scan.location }
+      const res = await this.#handleWebhookInner(provider, payload)
+      return { ...res, matched: res.matched || ours }
+    }
+    return this.#handleWebhookInner(provider, payload)
+  }
+
+  async #handleWebhookInner(provider, payload) {
     // Shiprocket posts { awb, current_status, ... } shaped payloads; locate
     // the shipment by AWB or provider shipment id — never by raw trust.
     const awb = payload?.awb || payload?.awb_code || payload?.data?.awb

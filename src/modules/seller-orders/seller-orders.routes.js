@@ -130,6 +130,16 @@ export const sellerOrdersRoutes = async function sellerOrderRoutes(fastify) {
           await assertLabelsDownloaded('seller', so.id)
         }
         const { courierName, awb, trackingUrl } = request.body
+        const dl = await (await import('../courier-bookings/courier-bookings.service.js')).liveBooking('seller', so.id)
+        if (dl) {
+          // Delhivery shipment already created (and its row is in `shipments`): no manual record, just hand it over.
+          if (!dl.pickup_request_id) return reply.status(409).send({ success: false, code: 'DELHIVERY_PICKUP_REQUIRED', message: 'Request the Delhivery pickup first, then mark the order shipped' })
+          const { query: q } = await import('../../config/database.js')
+          await q(`UPDATE seller_orders SET status = CASE WHEN status IN ('ORDER_PLACED','CONFIRMED') THEN 'PACKED' ELSE status END, fulfilment_status = CASE WHEN status IN ('ORDER_PLACED','CONFIRMED') THEN 'PACKED' ELSE fulfilment_status END, updated_at = NOW() WHERE id = $1`, [so.id])
+          const { rows: [dsh] } = await q(`SELECT id FROM shipments WHERE seller_order_id = $1 AND provider = 'DELHIVERY'`, [so.id])
+          if (dsh) await shipmentTracking.addEvent(dsh.id, { status: 'PICKED_UP', note: 'Handed to Delhivery' }, request.user?.id)
+          return { success: true, data: await service.getById(so.id, request.vendorId || null) }
+        }
         await shipmentTracking.createManual(so.id, { provider: 'SELF', courierName, awb, trackingUrl }, request.user?.id)
         const sh = (await service.getById(so.id, request.vendorId || null))?.shipment
         if (sh) await shipmentTracking.addEvent(sh.id, { status: 'PICKED_UP', note: 'Handed over by the seller' }, request.user?.id)
