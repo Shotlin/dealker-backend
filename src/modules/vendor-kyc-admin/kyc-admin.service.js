@@ -3,6 +3,7 @@ import { signedUrl, isPrivateKey, removeFile } from '../vendor-kyc-files/vendor-
 import { VendorsRepository } from '../vendors/vendors.repository.js'
 import { vendorUserIds, pingVendors } from '../../utils/vendor-live.js'
 import { logger } from '../../config/logger.js'
+import { cacheDeletePattern } from '../../utils/cache.js'
 
 const vendorsRepo = new VendorsRepository()
 
@@ -159,6 +160,67 @@ export const kycAdmin = {
   },
 
   /** Correct a document number the vendor typed wrongly. */
+  /**
+   * Admin edits the vendor's identity: store name, legal name, GSTIN, PAN. Saved at once, no vendor approval; each changed
+   * field is logged (old → new, who) in vendor_admin_edits. A new store name also renames the shops that carried the old one.
+   */
+  async editDetails(vendorId, input = {}, actorId = null) {
+    const clean = (v, max) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
+    const upper = (v) => clean(v, 50).toUpperCase().replace(/\s/g, '')
+    const { rows: [v] } = await query('SELECT id, name FROM vendors WHERE id = $1 AND deleted_at IS NULL', [vendorId])
+    if (!v) throw err(404, 'Vendor not found', 'NOT_FOUND')
+    const prof = (await query('SELECT legal_name, gstin, pan_number FROM vendor_profiles WHERE vendor_id = $1', [vendorId])).rows[0] || {}
+    const next = {}
+    if (input.name !== undefined) { next.name = clean(input.name, 100); if (next.name.length < 2) throw err(422, 'Store name must be at least 2 characters', 'VALIDATION') }
+    if (input.legal_name !== undefined) next.legal_name = clean(input.legal_name, 150)
+    if (input.gstin !== undefined) {
+      next.gstin = upper(input.gstin)
+      if (next.gstin && !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(next.gstin)) throw err(422, 'GSTIN must be 15 characters, like 29ABCDE1234F1Z5', 'VALIDATION')
+    }
+    if (input.pan_number !== undefined) {
+      next.pan_number = upper(input.pan_number)
+      if (next.pan_number && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(next.pan_number)) throw err(422, 'PAN must look like ABCDE1234F', 'VALIDATION')
+    }
+    const before = { name: v.name, legal_name: prof.legal_name ?? '', gstin: prof.gstin ?? '', pan_number: prof.pan_number ?? '' }
+    const changed = Object.keys(next).filter((k) => String(next[k]) !== String(before[k] ?? ''))
+    if (!changed.length) return this.detail(vendorId)
+    if (changed.includes('gstin') || changed.includes('pan_number')) {
+      const { rows: dup } = await query(
+        `SELECT 1 FROM vendor_profiles WHERE vendor_id <> $1 AND (($2::text <> '' AND gstin = $2) OR ($3::text <> '' AND pan_number = $3)) LIMIT 1`,
+        [vendorId, changed.includes('gstin') ? next.gstin : '', changed.includes('pan_number') ? next.pan_number : ''])
+      if (dup[0]) throw err(409, 'Another vendor already uses this GSTIN or PAN', 'DUPLICATE_ENTRY')
+    }
+    const client = await getClient()
+    try {
+      await client.query('BEGIN')
+      if (changed.includes('name')) {
+        await client.query('UPDATE vendors SET name = $2, updated_at = NOW() WHERE id = $1', [vendorId, next.name])
+        await client.query(
+          `UPDATE shops SET name = $2, updated_at = NOW() WHERE vendor_id = $1 AND deleted_at IS NULL AND lower(trim(name)) = lower(trim($3))`,
+          [vendorId, next.name, before.name])
+      }
+      const pcols = changed.filter((k) => k !== 'name')
+      if (pcols.length) {
+        await client.query(
+          `INSERT INTO vendor_profiles (vendor_id, ${pcols.join(', ')}) VALUES ($1, ${pcols.map((_, i) => `$${i + 2}`).join(', ')})
+           ON CONFLICT (vendor_id) DO UPDATE SET ${pcols.map((c, i) => `${c} = $${i + 2}`).join(', ')}`,
+          [vendorId, ...pcols.map((c) => next[c] || null)])
+      }
+      for (const k of changed) {
+        await client.query('INSERT INTO vendor_admin_edits (vendor_id, field, old_value, new_value, edited_by) VALUES ($1,$2,$3,$4,$5)',
+          [vendorId, k, before[k] || null, next[k] || null, actorId])
+      }
+      await client.query('COMMIT')
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {})
+      throw e
+    } finally { client.release() }
+    if (changed.includes('name')) {
+      await Promise.allSettled(['bakaloo:shops:active:*', 'bakaloo:shop-products:v1:*', 'bakaloo:tab_home:*', 'bakaloo:sections:*', 'products:*'].map((p) => cacheDeletePattern(p)))
+    }
+    return this.detail(vendorId)
+  },
+
   async editDocument(vendorId, docId, { document_number }, actorId) {
     const num = document_number == null || String(document_number).trim() === '' ? null : String(document_number).trim().slice(0, 100)
     const { rowCount } = await query(

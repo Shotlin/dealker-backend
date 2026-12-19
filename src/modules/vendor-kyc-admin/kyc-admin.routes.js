@@ -23,6 +23,14 @@ export default async function kycAdminRoutes(fastify) {
       action: { enum: ['START_REVIEW', 'APPROVE', 'ACTIVATE', 'REQUEST_CORRECTION', 'REJECT', 'SUSPEND', 'REINSTATE'] },
       comments: { type: 'string', maxLength: 500 }, override: { type: 'boolean' } }, additionalProperties: false } },
   }, wrap(async (req) => ({ success: true, data: await kycAdmin.review(req.params.vendorId, req.body, me(req)) })))
+  // Admin changes store name / legal name / GSTIN / PAN directly — no vendor approval; old and new values are logged.
+  fastify.patch('/:vendorId/details', {
+    preHandler: pre,
+    schema: { params: { type: 'object', properties: { vendorId: uuid } },
+      body: { type: 'object', minProperties: 1, additionalProperties: false, properties: {
+        name: { type: 'string', maxLength: 120 }, legal_name: { type: 'string', maxLength: 200 },
+        gstin: { type: 'string', maxLength: 30 }, pan_number: { type: 'string', maxLength: 20 } } } },
+  }, wrap(async (req) => ({ success: true, data: await kycAdmin.editDetails(req.params.vendorId, req.body, me(req)) })))
   fastify.post('/:vendorId/documents/:docId/review', {
     preHandler: pre,
     schema: { body: { type: 'object', required: ['status'], properties: { status: { enum: ['VERIFIED', 'REJECTED', 'PENDING'] }, reason: { type: 'string', maxLength: 300 } }, additionalProperties: false },

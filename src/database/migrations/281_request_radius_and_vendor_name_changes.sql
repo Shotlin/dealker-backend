@@ -49,3 +49,16 @@ END $fn$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS trg_alert_vendor_name_change ON vendor_name_change_requests;
 CREATE TRIGGER trg_alert_vendor_name_change AFTER INSERT ON vendor_name_change_requests
   FOR EACH ROW EXECUTE FUNCTION trg_alert_vendor_name_change();
+
+-- 3. Admin edits of a vendor's identity (store name, legal name, GSTIN, PAN) take effect at once, without the vendor's
+--    approval; every change keeps who, when, old and new value here.
+CREATE TABLE IF NOT EXISTS vendor_admin_edits (
+  id         BIGSERIAL PRIMARY KEY,
+  vendor_id  UUID NOT NULL REFERENCES vendors(id) ON DELETE CASCADE,
+  field      TEXT NOT NULL CHECK (field IN ('name', 'legal_name', 'gstin', 'pan_number')),
+  old_value  TEXT,
+  new_value  TEXT,
+  edited_by  UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_vendor_admin_edits_vendor ON vendor_admin_edits (vendor_id, created_at DESC);
