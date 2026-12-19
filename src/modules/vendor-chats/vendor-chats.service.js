@@ -95,6 +95,8 @@ export async function listVendorChats({ vendorId, userId }) {
   const parts = await Promise.allSettled(kinds)
   for (const p of parts) if (p.status === 'rejected') logger.error({ err: p.reason }, 'vendor chat inbox: one kind failed')
   const threads = parts.flatMap((p) => (p.status === 'fulfilled' ? p.value : []))
+  // A finished chat cannot always be opened again (auction chats close with the auction), so it must not hold the badge up.
+  for (const t of threads) if (t.closed) t.unread = 0
   threads.sort((a, b) => String(b.at).localeCompare(String(a.at)))
   return { threads, unread: threads.reduce((n, t) => n + t.unread, 0) }
 }
