@@ -13,6 +13,8 @@
  *
  * @module modules/repairs/repairs.market
  */
+import { assertImeisRecorded } from '../order-labels/device-ids.js'
+import { assertLabelsDownloaded } from '../order-labels/order-labels.service.js'
 import { reportOf } from '../sell-requests/qc-checklist.js'
 import { lockedCharge, sectionOn } from '../deal-fees/deal-fees.service.js'
 import { redactContacts } from '../../utils/contact-redact.js'
@@ -698,13 +700,23 @@ export const createDelivery = (actor, id, input = {}) => tx(async (client) => {
   // A courier is only booked once the customer has paid everything that is due.
   if (amountDue(r) > 0) throw new RepairError('PAYMENT_PENDING', `The customer has not paid ₹${amountDue(r)} yet. Send a payment reminder; you can book the courier after they pay.`, 409, { due: amountDue(r) })
   const returned = r.status !== 'READY_FOR_DELIVERY' || (await client.query(`SELECT 1 FROM repair_events WHERE request_id = $1 AND kind IN ('ESTIMATE_REJECTED','FAILED')`, [id])).rows.length > 0
-  if (r.status !== 'READY_FOR_DELIVERY') await moveTo(client, r, 'READY_FOR_DELIVERY', actor, 'Phone ready to be returned (not repaired)')
   const { meta } = parseCourierBooking({ ...input, slot: null })
+  // The parcel needs its IMEI and printed label before a courier is booked (shop's own step; platform staff may override).
+  if (actor.kind === 'VENDOR') {
+    try {
+      await assertImeisRecorded('repair', id, client)
+      await assertLabelsDownloaded('repair', id, client)
+    } catch (e) {
+      if (!['IMEI_REQUIRED', 'LABELS_REQUIRED'].includes(e.code)) throw e
+      throw new RepairError(e.code, e.message, 409)
+    }
+  }
   if (input.slot) {
     const when = new Date(input.slot)
     if (Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 300_000) throw new RepairError('VALIDATION', 'Delivery time must be in the future', 422)
     meta.slot = when.toISOString()
   }
+  if (r.status !== 'READY_FOR_DELIVERY') await moveTo(client, r, 'READY_FOR_DELIVERY', actor, 'Phone ready to be returned (not repaired)')
   await addEvent(client, id, 'DELIVERY_CREATED', returned ? 'Return booked' : 'Delivery booked', actor, { meta })
   await patch(client, id, {})
   return { returned, courier: meta.courier }

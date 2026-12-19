@@ -1142,6 +1142,27 @@ export class OrdersService {
     return orders.map((o) => (by.has(o.id) ? { ...o, exchangeDiscount: Number(o.exchange_discount_amount), exchange: by.get(o.id) } : o))
   }
 
+  /** Who sold each part and the IMEI / serial of every device, for the buyer's invoice. */
+  async #invoiceExtras(orderId) {
+    try {
+      const { query } = await import('../../config/database.js')
+      const { rows: sellers } = await query(
+        `SELECT so.seller_order_number AS number, COALESCE(vp.legal_name, v.name) AS name, vp.gstin,
+                CONCAT_WS(', ', vp.address_line1, vp.address_line2, vp.city, vp.state, vp.pincode) AS address
+           FROM seller_orders so JOIN vendors v ON v.id = so.vendor_id LEFT JOIN vendor_profiles vp ON vp.vendor_id = v.id
+          WHERE so.order_id = $1 AND so.status <> 'CANCELLED' ORDER BY so.seller_order_number`, [orderId])
+      const { rows: ids } = await query(
+        `SELECT d.line_key, d.imei FROM device_identifiers d JOIN seller_orders so ON so.id = d.order_id
+          WHERE d.order_kind = 'seller' AND so.order_id = $1 ORDER BY d.line_key, d.unit_no`, [orderId])
+      const imeis = {}
+      for (const r of ids) (imeis[r.line_key] ||= []).push(r.imei)
+      return { sellers, imeis }
+    } catch (err) {
+      logger.warn({ err: err.message, orderId }, 'invoice seller / IMEI details unavailable')
+      return {}
+    }
+  }
+
   async getInvoice(userId, orderId) {
     const order = this.repository.findById
       ? await this.repository.findById(orderId)
@@ -1165,8 +1186,8 @@ export class OrdersService {
       ? await this.repository.getStatusHistory(orderId)
       : (order.status_history || [])
 
-    const { generateInvoicePDF } = await import('../../utils/invoiceGenerator.js')
-    const buffer = await generateInvoicePDF(order, timeline)
+    const { generateCustomerInvoicePDF } = await import('../../utils/customerInvoicePdf.js')
+    const buffer = await generateCustomerInvoicePDF({ ...order, timeline }, await this.#invoiceExtras(orderId))
 
     return {
       success: true,

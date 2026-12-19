@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 // which are always undefined on that shape — every invoice request failed
 // with "Access denied" regardless of who owned the order or whether it was
 // paid. These tests pin the fix to the actual camelCase fields.
+vi.mock('../../../src/config/database.js', async (orig) => ({ ...(await orig()), query: vi.fn(async () => ({ rows: [] })) }))
 vi.mock('pdfkit', () => ({
   default: class FakePDFDocument {
     constructor() {
@@ -33,6 +34,8 @@ vi.mock('pdfkit', () => ({
     addPage() { return this }
     registerFont() { return this }
     image() { return this }
+    fill() { return this }
+    lineWidth() { return this }
     widthOfString() { return 10 }
     heightOfString() { return 10 }
     get page() { return { width: 595, height: 842 } }

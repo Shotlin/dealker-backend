@@ -918,6 +918,8 @@ export const reopen = (actor, id, { reason, itemIds } = {}) => tx(async (client)
   if (!ids.length) throw new RepairError('VALIDATION', 'Choose a repaired device to reopen', 422)
   const s = await getSettings(client)
   await client.query(`UPDATE repair_items SET item_status = 'PENDING', qc_passed = NULL, qc_notes = NULL, delivered_at = NULL WHERE id = ANY($1)`, [ids])
+  // The next return is a new parcel: its label has to be printed again.
+  await client.query(`DELETE FROM order_label_downloads WHERE order_kind = 'repair' AND order_id = $1`, [id])
   await moveTo(client, r, 'IN_REPAIR', actor, 'Warranty claim — reopened for rework', {
     reopened_count: r.reopened_count + 1, completed_at: null, decision_note: note, sla_repair_due: new Date(Date.now() + s.sla_repair_hours * 3600_000),
   }, { reason: note, itemIds: ids })

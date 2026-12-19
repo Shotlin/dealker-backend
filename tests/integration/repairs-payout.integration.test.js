@@ -11,6 +11,7 @@
  *   npx vitest run tests/integration/repairs-return.integration.test.js
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { readyRepair } from './imei-helper.js'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -28,6 +29,7 @@ d('repair payout to the shop wallet', () => {
   const rand = () => String(Math.floor(Math.random() * 1e9)).padStart(9, '0')
   const imei = () => `MK${Date.now().toString(36)}${Math.floor(Math.random() * 1e6)}`.toUpperCase()
   const call = async (method, url, who, payload) => {
+    if (url.endsWith('/create-delivery') && who !== T.cust) await readyRepair(url.split('/').at(-2))
     const res = await app.inject({ method, url, headers: { authorization: `Bearer ${who.token}` }, payload })
     let body; try { body = res.json() } catch { body = null }
     return { status: res.statusCode, body, data: body?.data }

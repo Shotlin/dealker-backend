@@ -3,10 +3,13 @@
  * Renders only from the stored snapshot, so a re-render is always identical to what was issued.
  * No IRN or QR code is drawn: e-invoicing is not integrated and nothing official is fabricated.
  */
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import PDFDocument from 'pdfkit'
 import { STORE_INFO } from '../../config/storeInfo.js'
 import { STATES, amountInWords } from './invoice-tax.js'
 
+const MARK = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../assets/dealkr-mark.png')
 const FONT = 'body'
 const BOLD = 'Helvetica-Bold'
 const M = 36, W = 523
@@ -46,7 +49,10 @@ export function renderDocumentPdf(d, { original } = {}) {
     const isNote = d.doc_type === 'CREDIT_NOTE' || d.doc_type === 'DEBIT_NOTE'
 
     // header
-    doc.font(BOLD).fontSize(18).fillColor('#111827').text(TITLES[d.doc_type], M, M, { width: W / 2 })
+    try { doc.image(MARK, M, M - 4, { fit: [30, 30] }) } catch { /* brand mark is decoration only */ }
+    doc.font(BOLD).fontSize(20).fillColor('#111827').text('Dealkr', M + 36, M + 2, { width: 150 })
+    doc.font(FONT).fontSize(7.5).fillColor('#6b7280').text('dealkr.com', M + 37, M + 24, { width: 150 })
+    doc.font(BOLD).fontSize(15).fillColor('#111827').text(TITLES[d.doc_type], M, M + 40, { width: W / 2 })
     doc.font(FONT).fontSize(8).fillColor('#6b7280').text(d.doc_type === 'TAX_INVOICE' ? 'Original for recipient' : d.doc_type === 'BILL_OF_SUPPLY' ? 'Issued by a supplier not registered for GST, or for exempt supplies' : '', M, doc.y, { width: W / 2 })
     const top = M
     doc.font(BOLD).fontSize(9).fillColor('#111827')
@@ -92,7 +98,9 @@ export function renderDocumentPdf(d, { original } = {}) {
       const gst = Number(l.cgst) + Number(l.sgst) + Number(l.igst)
       const cells = [String(i + 1), l.description, l.hsnSac || '—', String(l.qty), money(l.unitPrice), Number(l.discount) ? money(l.discount) : '—', money(l.taxable), `${l.taxRate}`, money(gst), money(l.total)]
       doc.font(FONT).fontSize(8)
-      const h = Math.max(16, doc.heightOfString(l.description, { width: COLS[1][1] - 4 }) + 8)
+      const imeis = l.meta?.imeis?.length ? `\nIMEI/Serial: ${l.meta.imeis.join(', ')}` : ''
+      cells[1] = `${l.description}${imeis}`
+      const h = Math.max(16, doc.heightOfString(cells[1], { width: COLS[1][1] - 4 }) + 8)
       if (y + h > 760) { doc.addPage(); y = header(M) }
       let x = M
       doc.fillColor('#111827')

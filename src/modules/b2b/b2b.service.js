@@ -5,6 +5,7 @@ import { moveLedgerToWallet, pullWalletToLedger, holdState } from '../vendor-wal
 import { createCharge, reconcileDeal } from '../deal-fees/deal-fees.service.js'
 import { redactContacts } from '../../utils/contact-redact.js'
 import { HIDDEN_BUYER, cleanOrderText, cleanRequirement, demandFeesOn, lockedOrders, maskRequirements, orderLeadFee, orderLock } from './demand-lock.js'
+import { assertImeisRecorded } from '../order-labels/device-ids.js'
 import { assertLabelsDownloaded } from '../order-labels/order-labels.service.js'
 import { assertPackingProof } from '../packing-proofs/packing-proofs.service.js'
 import { quoteDevicePrices, sumDevicePrices, validateQuoteDevices } from './quote-devices.js'
@@ -1245,7 +1246,10 @@ export const b2b = {
       if (status === 'DISPATCHED' && !pickup && !(courierName && awb)) throw err(400, 'Courier name and tracking number (AWB) are required', 'VALIDATION_ERROR')
       if (pickup && !(pickupAt && new Date(pickupAt) > new Date(Date.now() - 3600000))) throw err(400, 'Choose a pickup date and time in the future', 'VALIDATION_ERROR')
       // every shipping label must be downloaded (and printed) before the pickup / dispatch is created
-      if (status === 'DISPATCHED' && !actor.isAdmin) await assertLabelsDownloaded('b2b', orderId, client)
+      if (status === 'DISPATCHED' && !actor.isAdmin) {
+        await assertImeisRecorded('b2b', orderId, client)
+        await assertLabelsDownloaded('b2b', orderId, client)
+      }
       const sets = { PACKED: `packed_at=NOW()`, DISPATCHED: pickup ? `dispatched_at=NOW(), fulfilment_type='PICKUP', pickup_at=$3, pickup_note=$4` : `dispatched_at=NOW(), fulfilment_type='DELIVERY', courier_name=$3, awb=$4, tracking_url=$5`, DELIVERED: `delivered_at=NOW()` }[status]
       const args = status !== 'DISPATCHED' ? [orderId, status] : pickup ? [orderId, status, pickupAt, pickupNote || null] : [orderId, status, courierName, awb, trackingUrl || null]
       await client.query(`UPDATE b2b_orders SET status=$2, ${sets}, updated_at=NOW() WHERE id=$1`, args)

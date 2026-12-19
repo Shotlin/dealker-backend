@@ -3,6 +3,7 @@
  *   PACKING_TEST_DB=1 DB_HOST=… DB_NAME=… (fully migrated scratch DB) npx vitest run tests/integration/packing-and-commission.integration.test.js
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { recordImeis } from './imei-helper.js'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -58,6 +59,7 @@ d('packing proof and product commission (real database)', () => {
 
   /** The seller downloads every shipping label first - without that no pickup can be created. */
   const labels = async (who, kind, id) => {
+    await recordImeis(kind, id)
     const l = await call('GET', `/api/v1/manage/order-labels/${kind}/${id}`, who)
     for (const x of l.data?.labels || []) await call('GET', `/api/v1/manage/order-labels/${kind}/${id}/${x.key}/pdf`, who)
   }

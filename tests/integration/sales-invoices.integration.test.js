@@ -6,6 +6,7 @@
  *   npx vitest run tests/integration/sales-invoices.integration.test.js
  * The database must be fully migrated (npm run db:migrate).
  */
+import { execFileSync } from 'node:child_process'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -425,6 +426,23 @@ d('sales invoices', () => {
       const again = await call('POST', `${SI}/issue/order/${x.soId}`, T.admin)
       expect(again.status).toBe(200)
       expect(again.data.id).toBe(r.data.id)
+    })
+
+    it('prints the IMEI of every device recorded at packing, with a Dealkr header', async () => {
+      const x = await order()
+      const item = (await q(`SELECT id FROM order_items WHERE seller_order_id = $1`, [x.soId])).rows[0]
+      for (const [n, imei] of [[1, '490154203237518'], [2, '356938035643809']]) {
+        await q(`INSERT INTO device_identifiers (order_kind, order_id, line_key, unit_no, imei) VALUES ('seller',$1,$2,$3,$4)`, [x.soId, item.id, n, imei])
+      }
+      const r = await call('POST', `${SI}/issue/order/${x.soId}`, T.admin)
+      expect(r.status, JSON.stringify(r.body)).toBe(201)
+      expect(r.data.lines[0].meta.imeis).toEqual(['490154203237518', '356938035643809'])
+      const key = (await q(`SELECT pdf_key FROM sales_documents WHERE id = $1`, [r.data.id])).rows[0].pdf_key
+      const file = path.join(process.env.PRIVATE_UPLOAD_DIR, key)
+      expect(fs.readFileSync(file).subarray(0, 5).toString()).toBe('%PDF-')
+      let text = null
+      try { text = execFileSync('pdftotext', ['-layout', file, '-']).toString() } catch { /* poppler not installed */ }
+      if (text !== null) { expect(text).toContain('490154203237518'); expect(text).toContain('356938035643809'); expect(text).toContain('Dealkr') }
     })
 
     it('refuses when the product rate changed since checkout (tax would disagree with the payment)', async () => {

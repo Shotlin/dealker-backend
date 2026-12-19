@@ -3,15 +3,21 @@
  *   SELL_TEST_DB=1 DB_* REDIS_* JWT_* ... npx vitest run tests/integration/order-labels.integration.test.js
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { recordImeis } from './imei-helper.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import jwt from 'jsonwebtoken'
+import { execFileSync } from 'node:child_process'
+import { deviceType } from '../../src/modules/order-labels/order-lines.js'
 import { CODE128_PATTERNS, code128Widths, renderLabelPdf } from '../../src/modules/order-labels/label-pdf.js'
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(200, 7)])
 const JPG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(200, 7)])
 const PDF = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(100, 32)])
+
+/** Text of a PDF via poppler, or null where it is not installed. */
+const pdfText = (buf) => { try { return execFileSync('pdftotext', ['-layout', '-', '-'], { input: buf }).toString() } catch { return null } }
 
 describe('label PDF and Code 128 (no database)', () => {
   it('has well-formed Code 128 patterns', () => {
@@ -21,6 +27,14 @@ describe('label PDF and Code 128 (no database)', () => {
     expect(new Set(CODE128_PATTERNS).size).toBe(107)
     // "A": start B (104) + 33 * 1 -> checksum (104 + 33) % 103 = 34
     expect(code128Widths('A').join('')).toBe(['211214', CODE128_PATTERNS[33], CODE128_PATTERNS[34], '2331112'].join(''))
+  })
+  it('knows which items need an IMEI', () => {
+    expect(deviceType('Tempered Glass for iPhone 13')).toBe('ACCESSORY')
+    expect(deviceType('Back Cover for Galaxy S23', 'Mobile Covers')).toBe('ACCESSORY')
+    expect(deviceType('Redmi Pad SE')).toBe('DEVICE')
+    expect(deviceType('Galaxy Buds 2')).toBe('DEVICE')
+    expect(deviceType('iPhone 13 (128 GB)')).toBe('PHONE')
+    expect(deviceType('iPhone 13 with charger')).toBe('PHONE')
   })
   it('renders a real PDF', async () => {
     const buf = await renderLabelPdf({ orderNumber: 'MK-1', barcode: 'MK-1-1', title: 'iPhone 13', imei: '3501', index: 1, total: 2, qty: 1,
@@ -91,6 +105,23 @@ d('labels gate the pickup (real database)', () => {
     expect(r.data).toMatchObject({ total: 2, downloaded: 0, allDownloaded: false })
     expect(r.data.labels.map((l) => l.title)).toEqual(['Phone A', 'Phone B'])
 
+    // no IMEI yet: the parcel cannot leave
+    const noImei = await ship(T.a, id)
+    expect(noImei.status).toBe(409)
+    expect(noImei.body.code).toBe('IMEI_REQUIRED')
+    const D = `${L}/devices`
+    expect((await call('GET', D, T.b)).status).toBe(404)
+    const dev = (await call('GET', D, T.a)).data
+    expect(dev).toMatchObject({ total: 2, missing: 2, complete: false, editable: true })
+    const put = (imeis) => call('PUT', D, T.a, { devices: dev.devices.slice(0, imeis.length).map((x, i) => ({ lineKey: x.lineKey, unitNo: x.unitNo, imei: imeis[i] })) })
+    expect((await put(['490154203237519'])).body.code).toBe('INVALID_IMEI') // wrong check digit
+    expect((await put(['ABC12345'])).body.code).toBe('INVALID_IMEI') // a phone needs an IMEI, not a serial
+    expect((await put(['490154203237518', '490154203237518'])).body.code).toBe('DUPLICATE_IMEI')
+    const saved = await put(['490154203237518', '356938035643809'])
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200)
+    expect(saved.data.complete).toBe(true)
+    expect((await call('GET', L, T.a)).data.labels.map((l) => l.imei)).toEqual(['490154203237518', '356938035643809'])
+
     const blocked = await ship(T.a, id)
     expect(blocked.status).toBe(409)
     expect(blocked.body.code).toBe('LABELS_REQUIRED')
@@ -123,6 +154,8 @@ d('labels gate the pickup (real database)', () => {
     const L = `/api/v1/manage/order-labels/b2b/${o.id}`
     const r = await call('GET', L, T.a)
     expect(r.data).toMatchObject({ total: 1, downloaded: 0 })
+    expect((await dispatch()).body.code).toBe('IMEI_REQUIRED')
+    await recordImeis('b2b', o.id)
     const blocked = await dispatch()
     expect(blocked.status).toBe(409)
     expect(blocked.body.code).toBe('LABELS_REQUIRED')
@@ -143,5 +176,49 @@ d('labels gate the pickup (real database)', () => {
     const bad = form(Buffer.from('MZ not an invoice at all'), 'application/octet-stream')
     const r = await call('POST', `/api/v1/seller-orders/${id}/invoice`, T.a, bad.payload, bad.headers)
     expect(r.status).toBe(415)
+  })
+
+  it('wholesale of several units: one label for the line, one IMEI per unit', async () => {
+    const id = await sellerOrder(T.a, ['Redmi phone'])
+    await q(`UPDATE order_items SET quantity = 3 WHERE seller_order_id = $1`, [id])
+    const r = await call('GET', `/api/v1/manage/order-labels/seller/${id}`, T.a)
+    expect(r.data.total).toBe(1)
+    expect((await call('GET', `/api/v1/manage/order-labels/seller/${id}/devices`, T.a)).data.total).toBe(3)
+  })
+
+  it('repair return: IMEI and label come before the courier booking', async () => {
+    const no = `RP${rand().slice(0, 8)}`
+    const rep = (await q(`INSERT INTO repair_requests (code, user_id, channel, status, fulfilment, flow, assigned_vendor_id, customer_name, customer_phone, customer_city, customer_pincode, pickup_address, service_mode)
+      VALUES ($1,$2,'B2C','READY_FOR_DELIVERY','PICKUP_DELIVERY','MARKETPLACE',$3,'Anu Nair','9744444412','Kochi','682001','5 Beach Rd','PICKUP') RETURNING id`, [no, T.cust.id, T.a.vendorId])).rows[0]
+    await q(`INSERT INTO repair_items (request_id, line_no, category, brand, model, imei_serial, problem_category) VALUES ($1,1,'Smartphone','Apple','iPhone 13','1234','SCREEN')`, [rep.id])
+    const M = `/api/v1/manage/repairs/${rep.id}`
+    const L = `/api/v1/manage/order-labels/repair/${rep.id}`
+    const book = () => call('POST', `${M}/create-delivery`, T.a, { partner: 'PORTER', bookingId: 'PRT-1234' })
+    expect((await book()).body.code).toBe('IMEI_REQUIRED')
+    const dev = (await call('GET', `${L}/devices`, T.a)).data // only the last 4 digits were known
+    expect(dev).toMatchObject({ total: 1, missing: 1 })
+    expect((await call('PUT', `${L}/devices`, T.a, { devices: [{ lineKey: dev.devices[0].lineKey, unitNo: 1, imei: '490154203237518' }] })).status).toBe(200)
+    expect((await q(`SELECT imei_serial FROM repair_items WHERE request_id = $1`, [rep.id])).rows[0].imei_serial).toBe('490154203237518')
+    expect((await book()).body.code).toBe('LABELS_REQUIRED')
+    expect((await call('GET', L, T.b)).status).toBe(404)
+    const list = await call('GET', L, T.a)
+    expect(list.data).toMatchObject({ total: 1, downloaded: 0 })
+    expect(list.data.labels[0]).toMatchObject({ barcode: no, imei: '490154203237518' })
+    const pdf = await call('GET', `${L}/${list.data.labels[0].key}/pdf`, T.a)
+    expect(pdf.raw.rawPayload.subarray(0, 5).toString()).toBe('%PDF-')
+    const ok = await book()
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200)
+  })
+
+  it('buyer invoice: PDF with the Dealkr header and every IMEI', async () => {
+    const id = await sellerOrder(T.a, ['Phone I'])
+    await recordImeis('seller', id)
+    const imei = (await q(`SELECT imei FROM device_identifiers WHERE order_id = $1`, [id])).rows[0].imei
+    const o = (await q(`SELECT order_id FROM seller_orders WHERE id = $1`, [id])).rows[0]
+    const res = await call('GET', `/api/v1/orders/${o.order_id}/invoice`, T.cust)
+    expect(res.status, JSON.stringify(res.body)).toBe(200)
+    const text = pdfText(res.raw.rawPayload)
+    expect(res.raw.rawPayload.subarray(0, 5).toString()).toBe('%PDF-')
+    if (text !== null) { expect(text).toContain(imei); expect(text).toContain('Dealkr') }
   })
 })

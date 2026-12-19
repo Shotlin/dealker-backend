@@ -372,7 +372,10 @@ export async function issueForSellerOrder(sellerOrderId, actor) {
     const buyer = buyerSnapshot('B2C', { name: a.name || us[0]?.name, phone: a.phone || us[0]?.phone, email: us[0]?.email, address: full, shipTo: full, state: a.state })
     const { pos, assumed, supply } = placeOfSupply(seller, buyer)
 
-    const lines = mine.map((i) => ({ description: i.pname || i.product_name, hsnSac: i.hsn_code || '', unit: (i.unit || 'NOS').toUpperCase(), qty: Number(i.quantity), unitPrice: Number(i.unit_price), taxRate: rateOf(i) }))
+    // IMEI / serial recorded while packing, frozen into the invoice.
+    const { rows: ids } = await client.query(`SELECT line_key, imei FROM device_identifiers WHERE order_kind = 'seller' AND order_id = $1 ORDER BY line_key, unit_no`, [sellerOrderId])
+    const imeisOf = (i) => ids.filter((x) => x.line_key === i.id).map((x) => x.imei)
+    const lines = mine.map((i) => ({ meta: imeisOf(i).length ? { imeis: imeisOf(i) } : undefined, description: i.pname || i.product_name, hsnSac: i.hsn_code || '', unit: (i.unit || 'NOS').toUpperCase(), qty: Number(i.quantity), unitPrice: Number(i.unit_price), taxRate: rateOf(i) }))
     if (Number(s.shipping_charge) > 0) lines.push({ description: 'Delivery charges', hsnSac: '', unit: 'NOS', qty: 1, unitPrice: Number(s.shipping_charge), taxRate: 0 })
     const calc = computeDocument(lines, { supply })
     const doc = await persist(client, {
