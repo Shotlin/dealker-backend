@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import Fastify from "fastify";
 import { env } from "./config/env.js";
 import { query } from "./config/database.js";
@@ -164,6 +165,13 @@ export const buildApp = async () => {
     setHeaders: (res) => res.setHeader("Cross-Origin-Resource-Policy", "cross-origin"),
   });
   await app.register(import("./modules/uploads/local-uploads.routes.js"), { prefix: "/api/v1/uploads/local" });
+  // Art shipped with the code for the built-in promo pages (backend/assets/promo).
+  await app.register(import("@fastify/static"), {
+    root: fileURLToPath(new URL("../assets/promo", import.meta.url)),
+    prefix: "/promo-assets/",
+    decorateReply: false,
+    setHeaders: (res) => res.setHeader("Cross-Origin-Resource-Policy", "cross-origin"),
+  });
   // Private sell/exchange request evidence (photos + QC video): signed, expiring links only.
   await app.register(async (i) => i.register((await import("./modules/sell-requests/sell-requests.routes.js")).sellEvidenceFileRoutes), {
     prefix: "/api/v1/media",
@@ -639,6 +647,11 @@ export const buildApp = async () => {
   // Promotional campaigns (flash sale, deal of the day, clearance, coupons…)
   const { adminCampaignsRoutes } = await import("./modules/promo-campaigns/campaigns.routes.js");
   await app.register(adminCampaignsRoutes, { prefix: "/api/v1/admin/campaigns" });
+
+  // Brand / offer landing pages (dashboard page builder → customer app)
+  const { adminPromoPagesRoutes, publicPromoPagesRoutes } = await import("./modules/promo-pages/promo-pages.routes.js");
+  await app.register(adminPromoPagesRoutes, { prefix: "/api/v1/admin/promo-pages" });
+  await app.register(publicPromoPagesRoutes, { prefix: "/api/v1/promo-pages" });
 
   // Command centre — the 30-widget main dashboard
   const { adminCommandCenterRoutes } = await import("./modules/command-center/command-center.routes.js");

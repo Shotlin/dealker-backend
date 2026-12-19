@@ -1,3 +1,4 @@
+import { withCardFields } from '../../utils/product-card-fields.js'
 import { cacheGet, cacheSet, cacheDeletePattern } from '../../utils/cache.js'
 import { simpleSlug } from '../../utils/slugify.js'
 import { getOffsetLimit, buildPagination } from '../../utils/paginate.js'
@@ -147,7 +148,8 @@ export class CategoriesService {
     })
 
     return {
-      data: this._normalizeProducts(result.data),
+      // Seller and condition for the card: a used phone must never pass as new.
+      data: await withCardFields(this._normalizeProducts(result.data)),
       pagination: buildPagination({
         page: filters.page || 1,
         limit,
