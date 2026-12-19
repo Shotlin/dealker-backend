@@ -170,6 +170,8 @@ export async function createForOrder(client, { orderId, orderNumber, customerId,
                                     credit_amount, device, media_ids)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
       [orderId, so.id || null, so.vendorId || null, customerId, r.id, e.productId, e.programId, e.productName, e.unitPrice ?? 0, e.credit, JSON.stringify(device), media.map((m) => m.id)])
+    // what the vendor will actually be paid: the old device they receive is deducted (the ledger does the same on delivery)
+    if (so.id) await client.query(`UPDATE seller_orders SET payable_to_seller = GREATEST(0, payable_to_seller - $2) WHERE id = $1`, [so.id, e.credit])
     await client.query(`UPDATE sell_requests SET exchange_order_id = $2, exchange_linked_at = NOW(), exchange_linked_by = $3, updated_at = NOW() WHERE id = $1`, [r.id, orderId, customerId])
     await addRequestEvent(client, r.id, 'ORDER_LINKED', `Order ${orderNumber} placed with this exchange`, { kind: 'CUSTOMER', userId: customerId }, { orderId })
     await client.query(`INSERT INTO order_exchange_events (exchange_id, status, note, actor_id, actor_role) VALUES ($1,'SCHEDULED',$2,$3,'CUSTOMER')`,

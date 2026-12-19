@@ -9,6 +9,9 @@
  * @module modules/seller-orders/seller-orders.routes
  */
 
+import fs from 'node:fs'
+import { query } from '../../config/database.js'
+import { MAX_INVOICE_BYTES, sniffMime, saveInvoiceFile, resolveInvoicePath } from '../invoices/invoice-storage.js'
 import { assertImeisRecorded } from '../order-labels/device-ids.js'
 import { assertLabelsDownloaded } from '../order-labels/order-labels.service.js'
 import { sellerCanAct } from '../../utils/payment-state.js'
@@ -135,6 +138,74 @@ export const sellerOrdersRoutes = async function sellerOrderRoutes(fastify) {
         if (err.statusCode && err.statusCode < 500) return reply.status(err.statusCode).send({ success: false, code: err.code, message: err.message })
         throw err
       }
+    },
+  })
+  // ── Delivery steps the seller drives themselves (Porter / own rider) ─────────────────────────────────────
+  /** Parcel left for the customer. */
+  fastify.post('/:id/out-for-delivery', {
+    preHandler: [fastify.authenticate, requireVendorScope(), guard('seller_orders.manage')],
+    handler: async (request, reply) => {
+      try {
+        const so = await service.getById(request.params.id, request.vendorId || null)
+        if (!so) return reply.status(404).send({ success: false, message: 'Seller order not found' })
+        if (!so.shipment) return reply.status(409).send({ success: false, code: 'NOT_SHIPPED', message: 'Ship the order first' })
+        if (['OUT_FOR_DELIVERY', 'DELIVERED', 'CLOSED'].includes(so.status)) return { success: true, data: so }
+        await shipmentTracking.addEvent(so.shipment.id, { status: 'OUT_FOR_DELIVERY', note: 'Out for delivery (marked by the seller)' }, request.user?.id)
+        return { success: true, data: await service.getById(so.id, request.vendorId || null) }
+      } catch (err) {
+        if (err.statusCode && err.statusCode < 500) return reply.status(err.statusCode).send({ success: false, code: err.code, message: err.message })
+        throw err
+      }
+    },
+  })
+
+  /** Parcel handed over. multipart: `file` = photo of the customer with the product / phone (required). */
+  fastify.post('/:id/delivered', {
+    preHandler: [fastify.authenticate, requireVendorScope(), guard('seller_orders.manage')],
+    handler: async (request, reply) => {
+      try {
+        const so = await service.getById(request.params.id, request.vendorId || null)
+        if (!so) return reply.status(404).send({ success: false, message: 'Seller order not found' })
+        if (!so.shipment) return reply.status(409).send({ success: false, code: 'NOT_SHIPPED', message: 'Ship the order first' })
+        if (['DELIVERED', 'CLOSED'].includes(so.status)) return { success: true, data: so }
+        let file = null
+        let note = null
+        for await (const part of request.parts({ limits: { files: 1, fileSize: MAX_INVOICE_BYTES } })) {
+          if (part.type === 'file') {
+            const chunks = []
+            for await (const c of part.file) chunks.push(c)
+            if (part.file.truncated) return reply.status(413).send({ success: false, code: 'FILE_TOO_LARGE', message: 'Photo is larger than 10 MB' })
+            file = Buffer.concat(chunks)
+          } else if (part.fieldname === 'note') note = String(part.value ?? '').trim().slice(0, 300) || null
+        }
+        if (!file?.length) return reply.status(400).send({ success: false, code: 'PROOF_REQUIRED', message: 'Add a photo of the delivery (the customer with the product or phone)' })
+        const mime = sniffMime(file)
+        if (!mime || mime === 'application/pdf') return reply.status(415).send({ success: false, code: 'UNSUPPORTED_FILE', message: 'The delivery proof must be a JPG, PNG or WebP photo' })
+        const rel = await saveInvoiceFile(file, mime)
+        await query(
+          `UPDATE seller_orders SET delivery_proof_path = $2, delivery_proof_mime = $3, delivery_proof_at = NOW(), delivery_proof_by = $4, delivery_proof_note = $5 WHERE id = $1`,
+          [so.id, rel, mime, request.user?.id || null, note])
+        await shipmentTracking.addEvent(so.shipment.id, { status: 'DELIVERED', note: note || 'Delivered (marked by the seller with a delivery photo)' }, request.user?.id)
+        return { success: true, data: await service.getById(so.id, request.vendorId || null) }
+      } catch (err) {
+        if (err.statusCode && err.statusCode < 500) return reply.status(err.statusCode).send({ success: false, code: err.code, message: err.message })
+        throw err
+      }
+    },
+  })
+
+  /** The delivery photo (seller who uploaded it, or staff). */
+  fastify.get('/:id/delivery-proof', {
+    preHandler: [fastify.authenticate, requireVendorScope(), guard('seller_orders.view')],
+    handler: async (request, reply) => {
+      const params = [request.params.id]
+      let scope = ''
+      if (request.vendorId) { params.push(request.vendorId); scope = 'AND vendor_id = $2' }
+      const r = (await query(`SELECT delivery_proof_path, delivery_proof_mime FROM seller_orders WHERE id = $1 ${scope}`, params)).rows[0]
+      if (!r?.delivery_proof_path) return reply.status(404).send({ success: false, message: 'No delivery photo for this order' })
+      const abs = resolveInvoicePath(r.delivery_proof_path)
+      if (!fs.existsSync(abs)) return reply.status(410).send({ success: false, message: 'The photo is missing from storage' })
+      return reply.header('Content-Type', r.delivery_proof_mime).header('X-Content-Type-Options', 'nosniff').header('Cache-Control', 'private, no-store').send(fs.createReadStream(abs))
     },
   })
 }

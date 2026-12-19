@@ -60,8 +60,8 @@ export function invoiceMeta(row) {
 /** Remove storage-only columns before a row is sent to a client. */
 export function stripInvoicePath(row) {
   if (!row) return row
-  const { invoice_file_path, ...rest } = row
-  return { ...rest, invoice: invoiceMeta(row) }
+  const { invoice_file_path, delivery_proof_path, ...rest } = row
+  return { ...rest, invoice: invoiceMeta(row), hasDeliveryProof: !!delivery_proof_path }
 }
 
 /** Store (or replace) the invoice. `vendorId` null = platform staff. Returns the public meta. */

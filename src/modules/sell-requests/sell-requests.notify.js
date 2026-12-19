@@ -136,6 +136,11 @@ export function notifySellEvent(kind, requestId, extra = {}) {
       const r = rows[0]
       if (!r) return
       const data = { event: `${r.kind === 'EXCHANGE' ? 'exchange_request' : 'sell_request'}:${kind.toLowerCase()}`, kind: r.kind, requestId: r.id, code: r.code, status: r.status }
+      // A trade-in bought with an order: the vendor opens that order (there is no sell-lead page for it).
+      if (r.kind === 'EXCHANGE') {
+        const ox = await query('SELECT seller_order_id FROM order_exchanges WHERE sell_request_id = $1 AND seller_order_id IS NOT NULL ORDER BY created_at DESC LIMIT 1', [r.id])
+        if (ox.rows[0]) data.orderId = ox.rows[0].seller_order_id
+      }
       // Where tapping the notification should land: the buyer's chat for messages, the offers list for offers.
       if (r.kind === 'SELL') {
         if (kind === 'MESSAGE_FROM_VENDOR' && extra.vendorId) { data.vendorId = extra.vendorId; data.deepLink = `/sell/${r.id}/chat/${extra.vendorId}` }

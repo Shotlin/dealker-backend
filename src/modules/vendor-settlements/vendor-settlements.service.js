@@ -52,6 +52,16 @@ export class VendorSettlementsService {
         { type: 'LOGISTICS', amount: -Number(so.shipping_charge || 0), key: `st:${sellerOrderId}:LOG` },
       ].filter((e) => e.amount !== 0)
 
+      // Exchange (trade-in): the customer paid less because the vendor receives their old device. The credit is not
+      // money the platform owes the vendor, so it comes off the vendor's earnings (commission is still charged).
+      const { rows: ex } = await client.query(
+        `SELECT COALESCE(SUM(credit_amount), 0) AS credit FROM order_exchanges
+          WHERE seller_order_id = $1 AND status <> 'CANCELLED'`, [sellerOrderId])
+      const exchangeCredit = Number(ex[0]?.credit || 0)
+      if (exchangeCredit > 0) {
+        entries.push({ type: 'ADJUSTMENT', amount: -exchangeCredit, key: `st:${sellerOrderId}:EXCH`, reason: 'Exchange: value of the old device received from the customer' })
+      }
+
       let balance = await this.#vendorBalance(client, vendorId)
       // Cash on the doorstep is decided only when the order is first posted: a later re-run never adds to an old order.
       const { rows: posted } = await client.query(`SELECT 1 FROM settlement_ledger WHERE idempotency_key = $1 LIMIT 1`, [`st:${sellerOrderId}:GROSS`])
