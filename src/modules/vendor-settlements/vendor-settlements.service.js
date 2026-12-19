@@ -15,6 +15,7 @@
 
 import { query, getClient } from '../../config/database.js'
 import { recordProductDue } from '../commission/product-dues.js'
+import { pendingParcelAmount } from '../vendor-wallet/vendor-money.js'
 
 export class VendorSettlementsService {
   /**
@@ -209,7 +210,9 @@ export class VendorSettlementsService {
         const { rows } = await client.query('SELECT 1 FROM settlement_ledger WHERE idempotency_key = $1', [key])
         if (rows[0]) { await client.query('ROLLBACK'); return { replayed: true } }
       }
-      const balance = await this.#vendorBalance(client, vendorId) // takes the settlement lock
+      // Earnings still inside a return window reach the wallet on their own, so they cannot be moved early.
+      const ledgerTotal = await this.#vendorBalance(client, vendorId) // takes the settlement lock
+      const balance = Math.max(0, Number((ledgerTotal - await pendingParcelAmount(client, vendorId)).toFixed(2)))
       const { rows: holds } = await client.query(
         'SELECT 1 FROM settlement_holds WHERE vendor_id = $1 AND is_active = TRUE LIMIT 1', [vendorId]
       )
@@ -225,7 +228,7 @@ export class VendorSettlementsService {
       await client.query(
         `INSERT INTO settlement_ledger (vendor_id, entry_type, amount, balance_after, reason, actor_id, idempotency_key)
          VALUES ($1, 'ADJUSTMENT', $2, $3, 'Moved to Dealkr wallet', $4, $5)`,
-        [vendorId, -amountRounded, Number((balance - amountRounded).toFixed(2)), userId || null, ref]
+        [vendorId, -amountRounded, Number((ledgerTotal - amountRounded).toFixed(2)), userId || null, ref]
       )
       await client.query('INSERT INTO wallets (user_id, balance) VALUES ($1, 0) ON CONFLICT (user_id) DO NOTHING', [userId])
       const { rows: w } = await client.query('SELECT id, balance FROM wallets WHERE user_id = $1 FOR UPDATE', [userId])
@@ -377,10 +380,16 @@ export class VendorSettlementsService {
         await client.query('INSERT INTO wallets (user_id, balance) VALUES ($1, 0) ON CONFLICT (user_id) DO NOTHING', [ownerId])
         const { rows: w } = await client.query('SELECT id FROM wallets WHERE user_id = $1 FOR UPDATE', [ownerId])
         const credited = await client.query('UPDATE wallets SET balance = balance + $1, updated_at = NOW() WHERE id = $2 RETURNING balance', [payoutAmount, w[0].id])
+        let walletNote = `Payout ${payoutNumber}`
+        if (sellerOrderId) {
+          const { rows: on } = await client.query(
+            `SELECT o.order_number, so.seller_order_number FROM seller_orders so JOIN orders o ON o.id = so.order_id WHERE so.id = $1`, [sellerOrderId])
+          if (on[0]) walletNote = `Sale earnings: order ${on[0].order_number || on[0].seller_order_number}`
+        }
         await client.query(
           `INSERT INTO wallet_transactions (wallet_id, type, amount, description, reference_id, balance_after, sub_type, source_id)
            VALUES ($1, 'CREDIT', $2, $3, $4, $5, 'PAYOUT_CREDIT', $6)`,
-          [w[0].id, payoutAmount, `Payout ${payoutNumber}`, payoutNumber, credited.rows[0].balance, payout[0].id]
+          [w[0].id, payoutAmount, walletNote, payoutNumber, credited.rows[0].balance, payout[0].id]
         )
       }
       if (sellerOrderId) {

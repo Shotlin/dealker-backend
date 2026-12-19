@@ -240,7 +240,10 @@ export const shipmentTracking = {
       }
       await client.query('COMMIT')
     } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e } finally { client.release() }
-    if (delivered) await settlements.postSellerOrderEntries(soId).catch(() => {})
+    if (delivered) {
+      await settlements.postSellerOrderEntries(soId).catch(() => {})
+      await import('../vendor-wallet/vendor-money.js').then((m) => m.releaseParcelIfReady(soId)).catch(() => {})
+    }
     if (delivered) await orderDelivered({ sellerOrderId: soId })
     const so = (await query(`SELECT order_id FROM seller_orders WHERE id = $1`, [soId])).rows[0]
     if (parentNext) await announceOrderStatusById(so.order_id, parentNext)

@@ -5,6 +5,8 @@
  */
 
 import { requireVendorScope } from '../../middlewares/vendor-scope.js'
+import { ownerUserId, walletSummary } from '../vendor-wallet/vendor-money.js'
+import { query } from '../../config/database.js'
 import { VendorSettlementsService } from './vendor-settlements.service.js'
 
 const service = new VendorSettlementsService()
@@ -90,6 +92,15 @@ export const vendorSettlementsRoutes = async function settlementsVendorRoutes(fa
       success: true,
       data: await service.vendorSummary(request.vendorId),
     }),
+  })
+
+  // The one number the vendor sees: wallet balance, what is held, what can be withdrawn, and earnings still in a return window.
+  fastify.get('/wallet-summary', {
+    preHandler: [fastify.authenticate, requireVendorScope({ requireVendor: true })],
+    handler: async (request) => {
+      const owner = await ownerUserId({ query }, request.vendorId)
+      return { success: true, data: await walletSummary(request.vendorId, owner || request.user.id) }
+    },
   })
 
   fastify.get('/statement', {

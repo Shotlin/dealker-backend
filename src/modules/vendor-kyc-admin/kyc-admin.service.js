@@ -1,6 +1,8 @@
 import { query, getClient } from '../../config/database.js'
 import { signedUrl, isPrivateKey, removeFile } from '../vendor-kyc-files/vendor-kyc-files.service.js'
 import { VendorsRepository } from '../vendors/vendors.repository.js'
+import { vendorUserIds, pingVendors } from '../../utils/vendor-live.js'
+import { logger } from '../../config/logger.js'
 
 const vendorsRepo = new VendorsRepository()
 
@@ -25,6 +27,30 @@ const NOTIFY = {
   REJECT: ['KYC rejected', 'Your application could not be approved.'],
   SUSPEND: ['Your account is suspended', 'Please contact Dealkr support.'],
   REINSTATE: ['Your account is active again', 'You can continue selling.'],
+}
+
+// Where tapping the notification lands in the vendor app (resolved by PushService.routeFor / notifMeta).
+// 'business-profile' = Business profile (KYC + documents section); 'home' = the vendor home.
+const TARGET = {
+  START_REVIEW: 'business-profile', APPROVE: 'business-profile', ACTIVATE: 'home', REINSTATE: 'home',
+  REQUEST_CORRECTION: 'business-profile', REJECT: 'business-profile', SUSPEND: 'business-profile',
+}
+
+/**
+ * In-app row + real FCM push (NotificationsService.sendNotification, vendor app) + live socket ping for every login of the vendor.
+ * Runs after the review committed and never throws, so a push problem can't undo an admin's decision.
+ */
+async function notifyVendor(vendorId, { title, body, target, event, status, documentId }) {
+  try {
+    const userIds = await vendorUserIds([vendorId])
+    if (!userIds.length) return
+    const { NotificationsService } = await import('../notifications/notifications.service.js')
+    const { NotificationsRepository } = await import('../notifications/notifications.repository.js')
+    const svc = new NotificationsService(new NotificationsRepository(), null)
+    const data = { kind: 'KYC', vendorId, status, event, target, section: 'kyc', ...(documentId ? { documentId } : {}) }
+    await Promise.allSettled(userIds.map((id) => svc.sendNotification(id, { title, body, type: 'KYC', data, app: 'vendor' })))
+    pingVendors([vendorId], { kind: 'kyc', title, body, data })
+  } catch (e) { logger.warn({ err: e.message, vendorId }, 'vendor KYC notification failed (non-critical)') }
 }
 
 export const kycAdmin = {
@@ -63,7 +89,7 @@ export const kycAdmin = {
     const profile = (await query(`SELECT * FROM vendor_profiles WHERE vendor_id = $1`, [vendorId])).rows[0] ?? null
     const documents = (await query(`SELECT d.*, u.name AS reviewed_by_name FROM vendor_documents d LEFT JOIN users u ON u.id = d.reviewed_by WHERE d.vendor_id = $1 ORDER BY d.created_at`, [vendorId])).rows.map((d) => ({ ...d, file_url: signedUrl(d, 45 * 60) || d.file_url }))
     const history = (await query(`SELECT r.*, u.name AS reviewer_name FROM vendor_kyc_reviews r LEFT JOIN users u ON u.id = r.reviewer_id WHERE r.vendor_id = $1 ORDER BY r.created_at DESC`, [vendorId])).rows
-    const shops = (await query(`SELECT id, name, city, state, pincode, is_active, commission_rate, seller_rating, total_orders FROM shops WHERE vendor_id = $1 AND deleted_at IS NULL`, [vendorId])).rows
+    const shops = (await query(`SELECT id, name, address_line1, address_line2, lat, lng, city, state, pincode, is_active, commission_rate, seller_rating, total_orders FROM shops WHERE vendor_id = $1 AND deleted_at IS NULL`, [vendorId])).rows
     const stats = (await query(
       `SELECT (SELECT COUNT(*)::int FROM shop_products sp JOIN shops s ON s.id = sp.shop_id WHERE s.vendor_id = $1 AND sp.deleted_at IS NULL AND sp.demand_requirement_id IS NULL) AS listings,
               (SELECT COUNT(*)::int FROM seller_orders WHERE vendor_id = $1 AND status <> 'CANCELLED') AS orders,
@@ -78,6 +104,7 @@ export const kycAdmin = {
     const f = FLOW[action]
     if (!f) throw err(400, 'Unknown action', 'VALIDATION_ERROR')
     if (f.needsNote && !String(comments || '').trim()) throw err(400, 'A note is required for this action — the vendor will see it', 'VALIDATION_ERROR')
+    let committed = false
     const client = await getClient()
     try {
       await client.query('BEGIN')
@@ -104,23 +131,30 @@ export const kycAdmin = {
         [vendorId, actorId, action, v.status, f.to, (override ? '[Override] ' : '') + (comments || '') || null])
       if (f.to === 'ACTIVE') await client.query(`UPDATE shops SET is_active = true WHERE vendor_id = $1`, [vendorId])
       if (f.to === 'SUSPENDED') await client.query(`UPDATE shop_products sp SET listing_status = 'PAUSED', is_available = false FROM shops s WHERE s.id = sp.shop_id AND s.vendor_id = $1 AND sp.listing_status = 'ACTIVE'`, [vendorId])
-      const [title, body] = NOTIFY[action]
-      await client.query(
-        `INSERT INTO notifications (user_id, title, body, type, data)
-         SELECT DISTINCT vu.user_id, $2, $3, 'KYC', $4::jsonb FROM vendor_users vu WHERE vu.vendor_id = $1 AND vu.is_active = true`,
-        [vendorId, title, comments ? `${body} ${comments}` : body, JSON.stringify({ vendorId, status: f.to, kind: 'KYC' })])
       await client.query('COMMIT')
-      return this.detail(vendorId)
+      committed = true
     } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e } finally { client.release() }
+    if (committed) {
+      const [title, body] = NOTIFY[action]
+      const reason = String(comments || '').trim()
+      await notifyVendor(vendorId, { title, body: reason ? `${body} Reason: ${reason}` : body, target: TARGET[action], event: `kyc:${action.toLowerCase()}`, status: f.to })
+    }
+    return this.detail(vendorId)
   },
 
   async reviewDocument(vendorId, docId, { status, reason }, actorId) {
     if (!['VERIFIED', 'REJECTED', 'PENDING'].includes(status)) throw err(400, 'Invalid status', 'VALIDATION_ERROR')
     if (status === 'REJECTED' && !String(reason || '').trim()) throw err(400, 'Tell the vendor why this document was rejected', 'VALIDATION_ERROR')
-    const { rowCount } = await query(
-      `UPDATE vendor_documents SET status = $3, rejection_reason = $4, reviewed_by = $5, reviewed_at = NOW(), updated_at = NOW() WHERE id = $1 AND vendor_id = $2`,
+    const { rows } = await query(
+      `UPDATE vendor_documents SET status = $3, rejection_reason = $4, reviewed_by = $5, reviewed_at = NOW(), updated_at = NOW() WHERE id = $1 AND vendor_id = $2 RETURNING document_type`,
       [docId, vendorId, status, status === 'REJECTED' ? reason.trim() : null, actorId])
-    if (!rowCount) throw err(404, 'Document not found', 'NOT_FOUND')
+    if (!rows.length) throw err(404, 'Document not found', 'NOT_FOUND')
+    if (status !== 'PENDING') {
+      const name = String(rows[0].document_type || 'document').replace(/_/g, ' ').toLowerCase()
+      await notifyVendor(vendorId, status === 'REJECTED'
+        ? { title: 'A document was rejected', body: `Your ${name} could not be accepted. Reason: ${reason.trim()}. Please upload it again.`, target: 'business-profile', event: 'kyc:document_rejected', status, documentId: docId }
+        : { title: 'Document verified', body: `Your ${name} has been verified.`, target: 'business-profile', event: 'kyc:document_verified', status, documentId: docId })
+    }
     return this.detail(vendorId)
   },
 

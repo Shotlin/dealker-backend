@@ -56,7 +56,12 @@ d('packing proof and product commission (real database)', () => {
     return { orderId: o.id, id: so.id, number: `${no}-1` }
   }
 
-  const ship = (who, so) => call('POST', `/api/v1/seller-orders/${so.id}/ship`, who, { courierName: 'Own rider' })
+  /** The seller downloads every shipping label first - without that no pickup can be created. */
+  const labels = async (who, kind, id) => {
+    const l = await call('GET', `/api/v1/manage/order-labels/${kind}/${id}`, who)
+    for (const x of l.data?.labels || []) await call('GET', `/api/v1/manage/order-labels/${kind}/${id}/${x.key}/pdf`, who)
+  }
+  const ship = async (who, so) => { await labels(who, 'seller', so.id); return call('POST', `/api/v1/seller-orders/${so.id}/ship`, who, { courierName: 'Own rider' }) }
   const deliver = async (so) => {
     const sh = (await q(`SELECT id FROM shipments WHERE seller_order_id = $1`, [so.id])).rows[0]
     await ok('POST', `/api/v1/admin/order-overview/shipments/${sh.id}/event`, T.admin, { status: 'DELIVERED' })
@@ -262,7 +267,7 @@ d('packing proof and product commission (real database)', () => {
       await q(`UPDATE b2b_orders SET invoice_file_path = 'invoices/x.pdf' WHERE id = $1`, [o.id])
       return { o, actor }
     }
-    const dispatch = (o) => call('POST', `/api/v1/vendor/b2b/orders/${o.id}/status`, T.seller, { status: 'DISPATCHED', courierName: 'Own', awb: '1' })
+    const dispatch = async (o) => { await labels(T.seller, 'b2b', o.id); return call('POST', `/api/v1/vendor/b2b/orders/${o.id}/status`, T.seller, { status: 'DISPATCHED', courierName: 'Own', awb: '1' }) }
     const sellerGot = async (o) => Number((await q(`SELECT COALESCE(SUM(amount),0) s FROM settlement_ledger WHERE vendor_id = $1 AND idempotency_key IN ($2,$3)`, [T.seller.vendorId, `b2b:${o.id}:GROSS`, `b2b:${o.id}:COMM`])).rows[0].s)
 
     it('needs proof to dispatch, the buyer sees it, and the whole commission comes out of the advance', async () => {

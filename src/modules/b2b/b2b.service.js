@@ -1,9 +1,11 @@
 import { ensureUnits, reserveUnits, attachOrder, releaseForOrder, setOrderUnits, orderUnits, releaseNos, deviceReports, maskImei } from '../listing-units/units.service.js'
 import { resolveRule } from '../commission/commission.engine.js'
 import { recordProductDue } from '../commission/product-dues.js'
+import { moveLedgerToWallet, pullWalletToLedger, holdState } from '../vendor-wallet/vendor-money.js'
 import { createCharge, reconcileDeal } from '../deal-fees/deal-fees.service.js'
 import { redactContacts } from '../../utils/contact-redact.js'
 import { HIDDEN_BUYER, cleanOrderText, cleanRequirement, demandFeesOn, lockedOrders, maskRequirements, orderLeadFee, orderLock } from './demand-lock.js'
+import { assertLabelsDownloaded } from '../order-labels/order-labels.service.js'
 import { assertPackingProof } from '../packing-proofs/packing-proofs.service.js'
 import { quoteDevicePrices, sumDevicePrices, validateQuoteDevices } from './quote-devices.js'
 import crypto from 'node:crypto'
@@ -209,9 +211,11 @@ async function postSettlement(client, order, qty) {
   const comm = Math.min(full, gross)
   await lockSettlement(client, order.seller_vendor_id)
   let balance = await ledgerBalance(client, order.seller_vendor_id)
+  let postedNet = 0
   for (const [type, amount, key] of [['GROSS_SALES', gross, `b2b:${order.id}:GROSS`], ['COMMISSION', -comm, `b2b:${order.id}:COMM`]]) {
     const dupe = await client.query(`SELECT 1 FROM settlement_ledger WHERE idempotency_key=$1`, [key])
     if (dupe.rows[0] || !amount) continue
+    postedNet += amount
     balance = round2(balance + amount)
     await client.query(
       `INSERT INTO settlement_ledger (vendor_id, entry_type, amount, balance_after, reason, idempotency_key) VALUES ($1,$2,$3,$4,$5,$6)`,
@@ -221,6 +225,11 @@ async function postSettlement(client, order, qty) {
     orderRef: order.id, vendorId: order.seller_vendor_id, code: order.order_number, title: 'Commission on a wholesale order',
     orderAmount: value, amount: full - comm,
   })
+  // The seller's net goes straight into their wallet (the one balance they see and can withdraw).
+  if (postedNet > 0) {
+    await moveLedgerToWallet(client, order.seller_vendor_id, round2(postedNet), {
+      key: `b2b:${order.id}`, sourceId: order.id, description: `Wholesale order ${order.order_number}`, orderRef: order.order_number })
+  }
   return { gross, comm, payable: round2(gross - comm) }
 }
 
@@ -1189,7 +1198,12 @@ export const b2b = {
         await lockSettlement(client, r.buyer_vendor_id)
         const hold = (await client.query(`SELECT 1 FROM settlement_holds WHERE vendor_id=$1 AND is_active=TRUE LIMIT 1`, [r.buyer_vendor_id])).rows[0]
         if (hold) throw err(409, 'Your wallet is on hold. Contact support.', 'WALLET_HOLD')
-        const balance = await ledgerBalance(client, r.buyer_vendor_id)
+        let balance = await ledgerBalance(client, r.buyer_vendor_id)
+        // Sales money now lives in the owner's wallet: use it when the earnings side is short (held money is never used).
+        if (balance < amount) {
+          await pullWalletToLedger(client, r.buyer_vendor_id, round2(amount - Math.max(0, balance)), { key: `b2bpay:${requirementId}:${Date.now()}`, description: `Wholesale payment for requirement ${requirementId.slice(0, 8)}` })
+          balance = await ledgerBalance(client, r.buyer_vendor_id)
+        }
         if (balance < amount) {
           throw err(402, `Not enough wallet balance — you need ${inr(amount)} and have ${inr(Math.max(0, balance))}.`, 'INSUFFICIENT_WALLET',
             { required: amount, balance: Math.max(0, round2(balance)), shortfall: round2(amount - Math.max(0, balance)) })
@@ -1230,6 +1244,8 @@ export const b2b = {
       const pickup = status === 'DISPATCHED' && fulfilmentType === 'PICKUP'
       if (status === 'DISPATCHED' && !pickup && !(courierName && awb)) throw err(400, 'Courier name and tracking number (AWB) are required', 'VALIDATION_ERROR')
       if (pickup && !(pickupAt && new Date(pickupAt) > new Date(Date.now() - 3600000))) throw err(400, 'Choose a pickup date and time in the future', 'VALIDATION_ERROR')
+      // every shipping label must be downloaded (and printed) before the pickup / dispatch is created
+      if (status === 'DISPATCHED' && !actor.isAdmin) await assertLabelsDownloaded('b2b', orderId, client)
       const sets = { PACKED: `packed_at=NOW()`, DISPATCHED: pickup ? `dispatched_at=NOW(), fulfilment_type='PICKUP', pickup_at=$3, pickup_note=$4` : `dispatched_at=NOW(), fulfilment_type='DELIVERY', courier_name=$3, awb=$4, tracking_url=$5`, DELIVERED: `delivered_at=NOW()` }[status]
       const args = status !== 'DISPATCHED' ? [orderId, status] : pickup ? [orderId, status, pickupAt, pickupNote || null] : [orderId, status, courierName, awb, trackingUrl || null]
       await client.query(`UPDATE b2b_orders SET status=$2, ${sets}, updated_at=NOW() WHERE id=$1`, args)
@@ -1534,7 +1550,11 @@ export const b2b = {
 
   /** What the payment screen shows and what `pay` will check — the same ledger sum. */
   async walletFor(vendorId) {
-    const balance = await ledgerBalance({ query }, vendorId)
+    const ledger = await ledgerBalance({ query }, vendorId)
+    const owner = (await query(`SELECT user_id FROM vendor_users WHERE vendor_id=$1 AND role='VENDOR_OWNER' AND is_active AND deleted_at IS NULL ORDER BY created_at LIMIT 1`, [vendorId])).rows[0]?.user_id
+    const wallet = owner ? Number((await query(`SELECT balance FROM wallets WHERE user_id=$1`, [owner])).rows[0]?.balance || 0) : 0
+    const h = await holdState({ query }, vendorId)
+    const balance = Math.max(0, ledger) + (h.whole ? 0 : Math.max(0, wallet - h.amount))
     const hold = (await query(`SELECT 1 FROM settlement_holds WHERE vendor_id=$1 AND is_active=TRUE LIMIT 1`, [vendorId])).rows[0]
     return { balance: Math.max(0, round2(balance)), onHold: Boolean(hold), methods: [{ id: 'WALLET', label: 'Dealkr wallet', available: !hold }] }
   },

@@ -1036,6 +1036,9 @@ export class OrdersService {
             if (!so.vendor_id) continue
             try {
               await settlements.postSellerOrderEntries(so.id)
+              // Credit the vendor wallet at once when there is no return window (otherwise the hourly sweep does it later).
+              const { releaseParcelIfReady } = await import('../vendor-wallet/vendor-money.js')
+              await releaseParcelIfReady(so.id)
             } catch (err) {
               logger.warn({ err: err.message, sellerOrderId: so.id }, 'vendor settlement posting failed (non-critical)')
             }

@@ -14,6 +14,7 @@
  * @module modules/auctions/auction-settlement.service
  */
 
+import { moveLedgerToWallet } from '../vendor-wallet/vendor-money.js'
 import { auctionLive } from '../../utils/live-alerts.js'
 import { getClient, query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
@@ -155,12 +156,16 @@ async function forfeitRegistration(client, a, reg, { penalty = false } = {}) {
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`settlement:${a.vendor_id}`])
     const { rows } = await client.query('SELECT COALESCE(SUM(amount),0) AS bal FROM settlement_ledger WHERE vendor_id = $1', [a.vendor_id])
     const amount = fromPaise(split.vendor)
-    await client.query(
+    const ins = await client.query(
       `INSERT INTO settlement_ledger (vendor_id, entry_type, amount, balance_after, reason, idempotency_key)
        VALUES ($1, 'INCENTIVE', $2, $3, $4, $5) ON CONFLICT (idempotency_key) DO NOTHING`,
       [a.vendor_id, amount, Number((Number(rows[0].bal) + amount).toFixed(2)),
         `Auction ${a.auction_number} entry-fee share`, `auc:${reg.id}:vshare`]
     )
+    if (ins.rowCount) {
+      await moveLedgerToWallet(client, a.vendor_id, amount, {
+        key: `auc:${reg.id}`, sourceId: reg.id, description: `Auction ${a.auction_number} entry-fee share`, orderRef: a.auction_number })
+    }
   }
   if (split.platform > 0) {
     await ledger(client, a, reg, 'FEE_FORFEIT_PLATFORM', split.platform, penalty ? 'Winner default penalty — platform share' : 'Forfeited fee — platform share')

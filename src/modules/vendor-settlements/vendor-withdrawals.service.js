@@ -11,6 +11,7 @@
  */
 
 import { query, getClient } from '../../config/database.js'
+import { holdState, withdrawableOf } from '../vendor-wallet/vendor-money.js'
 
 const fail = (statusCode, message, code) => Object.assign(new Error(message), { statusCode, code })
 const round2 = (x) => Number(Number(x).toFixed(2))
@@ -104,12 +105,19 @@ export class VendorWithdrawalsService {
       }
       const { rows: bank } = await client.query(`SELECT * FROM vendor_bank_accounts WHERE vendor_id = $1`, [vendorId])
       if (!bank[0]) throw fail(409, 'Add your bank account details first', 'BANK_ACCOUNT_REQUIRED')
-      const { rows: holds } = await client.query('SELECT 1 FROM settlement_holds WHERE vendor_id = $1 AND is_active = TRUE LIMIT 1', [vendorId])
+      // A vendor-wide payout hold (no parcel) still freezes everything; a hold on one parcel only stops that parcel's release.
+      const { rows: holds } = await client.query('SELECT 1 FROM settlement_holds WHERE vendor_id = $1 AND is_active = TRUE AND seller_order_id IS NULL LIMIT 1', [vendorId])
       if (holds[0]) throw fail(409, 'Your payments are on hold. Contact support.', 'SETTLEMENT_HOLD')
 
       const { rows: w } = await client.query('SELECT id, balance FROM wallets WHERE user_id = $1 FOR UPDATE', [userId])
       if (!w[0] || Number(w[0].balance) < amt) {
         throw Object.assign(fail(402, 'Not enough balance in your wallet', 'INSUFFICIENT_BALANCE'), { balance: Number(w[0]?.balance || 0) })
+      }
+      // Money Dealkr has put on hold cannot be withdrawn (admin holds are taken under this same lock).
+      const hold = await holdState(client, vendorId)
+      const free = withdrawableOf(w[0].balance, hold)
+      if (free < amt) {
+        throw Object.assign(fail(409, hold.whole ? 'Your wallet is on hold. Contact support.' : `₹${hold.amount.toFixed(2)} of your wallet is on hold, so you can withdraw up to ₹${free.toFixed(2)}.`, 'WALLET_HOLD'), { balance: free })
       }
       const { rows: n } = await client.query(`SELECT nextval('vendor_withdrawal_seq') AS n`)
       const number = `WD-${String(n[0].n).padStart(6, '0')}`

@@ -9,6 +9,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import jwt from 'jsonwebtoken'
 
 const d = process.env.DEMAND_TEST_DB ? describe : describe.skip
+/** The seller has downloaded every shipping label (required before a pickup / dispatch). */
+const labelsDone = async (q, id) => {
+  const { listLabels } = await import('../../src/modules/order-labels/order-labels.service.js')
+  for (const l of (await listLabels('b2b', id, null)).labels) await q(`INSERT INTO order_label_downloads (order_kind, order_id, label_key) VALUES ('b2b',$1,$2) ON CONFLICT DO NOTHING`, [id, l.key])
+}
 
 d('vendor demand flow (real database)', () => {
   let app, q, listings, defaultQc
@@ -180,6 +185,8 @@ d('vendor demand flow (real database)', () => {
 
     expect((await call(V.sellerA, 'POST', `/orders/${orderA.id}/status`, { status: 'PACKED' })).status).toBe(200)
     const slot = new Date(Date.now() + 86400000).toISOString()
+    expect((await call(V.sellerA, 'POST', `/orders/${orderA.id}/status`, { status: 'DISPATCHED', fulfilmentType: 'PICKUP', pickupAt: slot })).body.code).toBe('LABELS_REQUIRED')
+    await labelsDone(q, orderA.id); await labelsDone(q, orderB.id)
     expect((await call(V.sellerA, 'POST', `/orders/${orderA.id}/status`, { status: 'DISPATCHED', fulfilmentType: 'PICKUP', pickupAt: slot, pickupNote: 'Ask for Raj' })).status).toBe(200)
     expect((await call(V.sellerB, 'POST', `/orders/${orderB.id}/status`, { status: 'DISPATCHED', courierName: 'Blue Dart', awb: 'BD123', trackingUrl: 'https://t.test/BD123' })).status).toBe(200)
 
@@ -270,6 +277,7 @@ d('vendor demand flow (real database)', () => {
     const [o] = (await call(V.buyer, 'POST', `/requirements/${r2.id}/award`, { selections: [{ quoteId: q1.id, quantity: 2 }] })).body.data
     await q(`UPDATE b2b_orders SET invoice_file_path='x.pdf' WHERE id=$1`, [o.id])
     await call(V.sellerA, 'POST', `/orders/${o.id}/status`, { status: 'PACKED' })
+    await labelsDone(q, o.id)
     await call(V.sellerA, 'POST', `/orders/${o.id}/status`, { status: 'DISPATCHED', courierName: 'Porter', awb: 'PT-9', trackingUrl: 'https://t.test/9' })
     const res = await call(V.buyer, 'POST', `/orders/${o.id}/qc`, { devices: [{ lineNo: 1, result: 'RETURN', note: 'Not the model' }, { lineNo: 2, result: 'RETURN', note: 'Locked' }] })
     expect(res.status).toBe(200)

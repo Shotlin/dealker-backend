@@ -386,6 +386,7 @@ export const buildApp = async () => {
     prefix: "/api/v1/seller-orders",
   });
   await app.register(import("./modules/packing-proofs/packing-proofs.routes.js"), { prefix: "/api/v1/packing-proofs" });
+  await app.register(import("./modules/order-labels/order-labels.routes.js"), { prefix: "/api/v1/manage/order-labels" });
 
   // Shop Transactions — read-only append-only ledger
   await app.register(

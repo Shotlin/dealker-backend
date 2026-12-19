@@ -8,7 +8,9 @@
  * @module modules/vendor-wallet/vendor-wallet.service
  */
 
+import crypto from 'node:crypto'
 import { query, getClient } from '../../config/database.js'
+import { moveLedgerToWallet } from './vendor-money.js'
 
 export const CREDIT_REASONS = [
   'ORDER_PAYMENT_RECEIVED', 'REFUND_ADJUSTMENT', 'CAMPAIGN_EARNING',
@@ -51,7 +53,9 @@ export class VendorWalletService {
        FROM settlement_ledger`
     )
     const { rows: holds } = await query(
-      `SELECT COUNT(DISTINCT vendor_id) AS held_vendors FROM settlement_holds WHERE is_active = TRUE`
+      `SELECT COUNT(DISTINCT vendor_id) AS held_vendors FROM (
+         SELECT vendor_id FROM settlement_holds WHERE is_active = TRUE
+         UNION SELECT vendor_id FROM vendor_wallet_holds WHERE status = 'ACTIVE') x`
     )
     const r = rows[0]
     return {
@@ -74,13 +78,19 @@ export class VendorWalletService {
               COALESCE(SUM(l.amount) FILTER (WHERE l.amount > 0), 0)  AS total_credits,
               COALESCE(-SUM(l.amount) FILTER (WHERE l.amount < 0), 0) AS total_debits,
               MAX(l.created_at)                                     AS last_activity,
-              EXISTS (SELECT 1 FROM settlement_holds h WHERE h.vendor_id = v.id AND h.is_active) AS on_hold,
+              EXISTS (SELECT 1 FROM settlement_holds h WHERE h.vendor_id = v.id AND h.is_active)
+                OR EXISTS (SELECT 1 FROM vendor_wallet_holds h WHERE h.vendor_id = v.id AND h.status = 'ACTIVE') AS on_hold,
+              COALESCE((SELECT w.balance FROM wallets w WHERE w.user_id = (
+                 SELECT vu.user_id FROM vendor_users vu WHERE vu.vendor_id = v.id AND vu.role = 'VENDOR_OWNER' AND vu.is_active AND vu.deleted_at IS NULL
+                  ORDER BY vu.created_at LIMIT 1)), 0) AS wallet_balance,
+              COALESCE((SELECT SUM(h.amount) FROM vendor_wallet_holds h WHERE h.vendor_id = v.id AND h.status = 'ACTIVE'), 0) AS held_amount,
+              EXISTS (SELECT 1 FROM vendor_wallet_holds h WHERE h.vendor_id = v.id AND h.status = 'ACTIVE' AND h.amount IS NULL) AS held_whole,
               COUNT(*) OVER() AS total_count
          FROM vendors v
          LEFT JOIN settlement_ledger l ON l.vendor_id = v.id
          ${where}
         GROUP BY v.id
-        ORDER BY balance DESC, v.name
+        ORDER BY wallet_balance DESC, balance DESC, v.name
         LIMIT ${limit} OFFSET ${offset}`,
       params
     )
@@ -90,6 +100,8 @@ export class VendorWalletService {
       data: rows.map(({ total_count, ...r }) => ({
         ...r,
         balance: Number(r.balance), total_credits: Number(r.total_credits), total_debits: Number(r.total_debits),
+        wallet_balance: Number(r.wallet_balance), held_amount: r.held_whole ? Number(r.wallet_balance) : Math.min(Number(r.held_amount), Number(r.wallet_balance)),
+        available: r.held_whole ? 0 : Math.max(0, Number(r.wallet_balance) - Number(r.held_amount)),
       })),
       meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
     }
@@ -189,6 +201,11 @@ export class VendorWalletService {
          reasonCode, text, actorId || null,
          `vw:manual:${vendorId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`]
       )
+      // A credit by Dealkr (bonus, correction…) lands in the vendor's wallet like every other earning.
+      if (signed > 0) {
+        await moveLedgerToWallet(client, vendorId, signed, {
+          key: `manual:${rows[0].id}`, sourceId: crypto.randomUUID(), description: `${text} (credit from Dealkr)`, orderRef: orderNumber ? String(orderNumber).trim() : null })
+      }
       await client.query('COMMIT')
       return { id: rows[0].id, balanceBefore: before, balanceAfter: after }
     } catch (err) {

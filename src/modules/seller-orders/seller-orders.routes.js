@@ -9,6 +9,7 @@
  * @module modules/seller-orders/seller-orders.routes
  */
 
+import { assertLabelsDownloaded } from '../order-labels/order-labels.service.js'
 import { sellerCanAct } from '../../utils/payment-state.js'
 import { requireVendorScope, isPlatformUser } from '../../middlewares/vendor-scope.js'
 import { SellerOrdersService } from './seller-orders.service.js'
@@ -119,6 +120,8 @@ export const sellerOrdersRoutes = async function sellerOrderRoutes(fastify) {
         if (request.vendorId && !so.invoice) {
           return reply.status(409).send({ success: false, code: 'INVOICE_REQUIRED', message: 'Upload your invoice for this order before shipping it' })
         }
+        // every shipping label must have been downloaded (and printed) before the pickup is created
+        if (request.vendorId) await assertLabelsDownloaded('seller', so.id)
         const { courierName, awb, trackingUrl } = request.body
         await shipmentTracking.createManual(so.id, { provider: 'SELF', courierName, awb, trackingUrl }, request.user?.id)
         const sh = (await service.getById(so.id, request.vendorId || null))?.shipment

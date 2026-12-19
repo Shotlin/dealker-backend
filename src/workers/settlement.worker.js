@@ -65,6 +65,12 @@ export function createSettlementProcessor(deps = {}) {
       return handleLateRefund(job, { service })
     }
 
+    if (type === 'release-ready') {
+      // Credit the vendor wallet for parcels whose return window has ended (one failure never stops the rest).
+      const { releaseReadyParcels } = await import('../modules/vendor-wallet/vendor-money.js')
+      return { type: 'release-ready', ...(await releaseReadyParcels({})) }
+    }
+
     logger.warn(
       { jobId: job?.id, type, action: 'settlement_unknown_job_type' },
       'Unknown settlement job type'
@@ -228,6 +234,16 @@ export async function scheduleSettlementCron(queue) {
     {
       repeat: { pattern: '0 2 * * *', tz: 'UTC' },
       jobId: 'settlement-daily-cron',
+      removeOnComplete: true,
+      removeOnFail: false,
+    }
+  )
+  await queue.add(
+    'release-ready',
+    { type: 'release-ready' },
+    {
+      repeat: { pattern: '10 * * * *', tz: 'UTC' },
+      jobId: 'vendor-wallet-release-ready-cron',
       removeOnComplete: true,
       removeOnFail: false,
     }

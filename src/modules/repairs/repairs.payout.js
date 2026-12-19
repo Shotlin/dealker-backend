@@ -8,6 +8,7 @@
  * Idempotent: ledger rows carry fixed idempotency keys, so running it twice changes nothing.
  */
 import { tx } from './repairs.service.js'
+import { moveLedgerToWallet } from '../vendor-wallet/vendor-money.js'
 import { addEvent as addChargeEvent } from '../deal-fees/deal-fees.service.js'
 import { pingVendors } from '../../utils/vendor-live.js'
 import { logger } from '../../config/logger.js'
@@ -69,6 +70,8 @@ export async function payShopForRepair(requestId) {
       }
     }
     if (!posted) return null
+    await moveLedgerToWallet(client, vendorId, round2(gross - commission), {
+      key: `repair:${requestId}`, sourceId: requestId, description: `Repair ${r.code}`, orderRef: r.code })
     await client.query(
       `UPDATE repair_requests SET commission_amount = COALESCE($2, commission_amount), vendor_payable = $3 WHERE id = $1`,
       [requestId, commission || null, round2(gross - commission)])
