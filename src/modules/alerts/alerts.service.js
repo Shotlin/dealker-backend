@@ -137,7 +137,7 @@ export class AlertsService {
    */
   async pending() {
     const q = async (sql) => { try { return (await query(sql)).rows[0].n } catch { return 0 } }
-    const [orders, b2b, auctionOrders, returns, exchanges, repairs, sell, sellPay, auctions, products, qc, vendors, subs, ads, demand, settle, support, sched, cartB2c, cartB2b, b2bUnpaid] = await Promise.all([
+    const [orders, b2b, auctionOrders, returns, exchanges, repairs, sell, sellPay, auctions, products, qc, vendors, subs, ads, demand, settle, support, sched, cartB2c, cartB2b, b2bUnpaid, nameChanges] = await Promise.all([
       q(`SELECT COUNT(*)::int n FROM orders WHERE status = 'PENDING'`),
       q(`SELECT COUNT(*)::int n FROM b2b_orders WHERE status = 'PAID'`),
       q(`SELECT COUNT(*)::int n FROM auctions WHERE status = 'AWAITING_PAYMENT'`),
@@ -161,12 +161,13 @@ export class AlertsService {
       q(`SELECT COUNT(*)::int n FROM abandoned_carts WHERE status = 'OPEN' AND price_mode = 'wholesale' AND reminder_count = 0`),
       q(`SELECT COUNT(*)::int n FROM b2b_orders o WHERE o.status = 'PENDING_PAYMENT' AND o.payment_status = 'UNPAID' AND o.created_at < NOW() - interval '24 hours'
            AND NOT EXISTS (SELECT 1 FROM b2b_checkout_followups f WHERE f.order_id = o.id)`),
+      q(`SELECT COUNT(*)::int n FROM vendor_name_change_requests WHERE status = 'PENDING'`),
     ])
     const map = {
       '/orders': orders + sched, '/orders/b2b': b2b, '/vendors-marketplace': demand, '/abandoned-carts': cartB2c, '/abandoned-carts/b2b': cartB2b + b2bUnpaid, '/orders/auction': auctionOrders,
       '/refund-requests': returns, '/exchange-requests': exchanges, '/repairs': repairs, '/sell-requests': sell,
       '/sell-requests/finance': sellPay, '/auctions': auctions, '/products': products, '/qc': qc, '/vendors': vendors,
-      '/subscriptions': subs, '/ads': ads, '/settlements': settle, '/support': support,
+      '/subscriptions': subs, '/ads': ads, '/settlements': settle, '/support': support, '/vendors/name-changes': nameChanges,
     }
     const items = [
       { key: '/orders', label: 'B2C orders & scheduled sends', count: map['/orders'] },
@@ -184,6 +185,7 @@ export class AlertsService {
       { key: '/products', label: 'Products awaiting approval', count: products },
       { key: '/qc', label: 'Products awaiting QC', count: qc },
       { key: '/vendors', label: 'New vendors & KYC to review', count: vendors },
+      { key: '/vendors/name-changes', label: 'Vendor name changes to review', count: nameChanges },
       { key: '/ads', label: 'Ad campaigns awaiting approval', count: ads },
       { key: '/settlements', label: 'Vendor payouts pending', count: settle },
       { key: '/support', label: 'Unread support messages', count: support },

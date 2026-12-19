@@ -231,6 +231,13 @@ export const buildApp = async () => {
   await app.register(import("./modules/vendors/vendor-kyc.routes.js"), {
     prefix: "/api/v1/vendor-kyc",
   });
+  // Store-name change with document check (vendor request → admin approve / reject / ask for new documents)
+  await app.register(async (i) => i.register((await import("./modules/vendor-name-changes/vendor-name-changes.routes.js")).vendorNameChangeRoutes), {
+    prefix: "/api/v1/vendor-name-change",
+  });
+  await app.register(async (i) => i.register((await import("./modules/vendor-name-changes/vendor-name-changes.routes.js")).adminVendorNameChangeRoutes), {
+    prefix: "/api/v1/admin/vendor-name-changes",
+  });
 
   await app.register(import("./modules/vendors/vendor-staff.routes.js"), {
     prefix: "/api/v1/vendor-staff",
@@ -661,6 +668,9 @@ export const buildApp = async () => {
   // Command centre — the 30-widget main dashboard
   const { adminCommandCenterRoutes } = await import("./modules/command-center/command-center.routes.js");
   await app.register(adminCommandCenterRoutes, { prefix: "/api/v1/admin/command-center" });
+
+  // Request radius — exchange / sell / repair km limits in one admin place
+  await app.register(import("./modules/service-radius/service-radius.routes.js"), { prefix: "/api/v1/admin/service-radius" });
 
   // Notification centre (alerts feed + Notification Control)
   const { adminAlertsRoutes } = await import("./modules/alerts/alerts.routes.js");

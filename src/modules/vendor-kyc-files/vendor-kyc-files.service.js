@@ -194,3 +194,9 @@ export async function linkFor(vendorId, docId) {
   if (!d || !isPrivateKey(d.file_key)) throw err(404, 'Document not found', 'NOT_FOUND')
   return { url: signedUrl(d, 30 * 60) }
 }
+
+/** Disk path + content type of a privately stored vendor file (for other modules' signed-link routes). */
+export function privateFile(key) {
+  if (!isPrivateKey(key)) return null
+  return { abs: abs(key), mime: MIME[path.extname(key).slice(1)] || 'application/octet-stream' }
+}

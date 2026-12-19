@@ -119,7 +119,7 @@ function customerRoutes(scopeKind) {
         const loc = request.body?.location || {}
         const range = journey.estimateRange(q.value, q.settings.estimate_spread_pct)
         return ok({ quote: q.value, condition: q.condition, base: q.base, deductions: q.deductions, estimateMin: range.min, estimateMax: range.max,
-          vendorsNearby: await journey.countNearbyVendors({ city: request.body?.customer?.city || null, pincode: loc.pincode || null }), offerWindowMinutes: q.settings.offer_window_minutes })
+          vendorsNearby: await journey.countNearbyVendors({ city: request.body?.customer?.city || null, pincode: loc.pincode || null, lat: loc.lat ?? null, lng: loc.lng ?? null }), offerWindowMinutes: q.settings.offer_window_minutes })
       }))
       fastify.get('/:id/offers', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await journey.listOffersForCustomer(request.user.id, request.params.id))))
       fastify.post('/:id/offers/refresh', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await journey.refreshOffers(request.user.id, request.params.id))))

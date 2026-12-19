@@ -22,6 +22,7 @@ import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { decryptSecret, encryptSecret } from '../../utils/encryption.js'
 import { haversineKm } from '../../utils/distance.js'
+import { sellRadiusKm } from './sell-radius.js'
 import { SellError, addEvent, getSettings, lock, tx, vendorPrivacy } from './sell-requests.service.js'
 import { isValidImei } from './valuation.js'
 import { notifySellEvent } from './sell-requests.notify.js'
@@ -152,8 +153,20 @@ export async function removeFromBlocklist(imei) {
 
 // ── 2 · Estimate ────────────────────────────────────────────────────────
 
-/** Verified, active vendors that could bid (with a live shop; same city when known). */
-export async function countNearbyVendors({ city = null, pincode = null } = {}) {
+/** Verified, active vendors that could bid: with a live shop inside the sell radius of the pin, else same pincode / city. */
+export async function countNearbyVendors({ city = null, pincode = null, lat = null, lng = null } = {}) {
+  const a = Number(lat), b = Number(lng)
+  if (lat != null && lng != null && Number.isFinite(a) && Number.isFinite(b) && !(a === 0 && b === 0)) {
+    const { rows } = await query(
+      `SELECT COUNT(DISTINCT v.id)::int AS n FROM vendors v JOIN shops s ON s.vendor_id = v.id AND s.deleted_at IS NULL AND s.is_active
+        WHERE v.is_active AND v.deleted_at IS NULL AND v.status IN ('VERIFIED','ACTIVE')
+          AND (($3::text IS NOT NULL AND (s.pincode = $3 OR $3 = ANY(COALESCE(s.serviceable_pincodes, '{}'))))
+            OR (s.lat IS NOT NULL AND s.lng IS NOT NULL AND NOT (s.lat = 0 AND s.lng = 0)
+                AND (6371 * acos(LEAST(1, GREATEST(-1, cos(radians($1)) * cos(radians(s.lat)) * cos(radians(s.lng) - radians($2))
+                     + sin(radians($1)) * sin(radians(s.lat)))))) <= $4))`,
+      [a, b, pincode || null, await sellRadiusKm()])
+    return rows[0].n
+  }
   const { rows } = await query(
     `SELECT COUNT(DISTINCT v.id)::int AS n FROM vendors v JOIN shops s ON s.vendor_id = v.id AND s.deleted_at IS NULL AND s.is_active
       WHERE v.is_active AND v.deleted_at IS NULL AND v.status IN ('VERIFIED','ACTIVE')

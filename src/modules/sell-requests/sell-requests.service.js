@@ -25,6 +25,7 @@ import { DEFAULT_RULES, ValidationError, assertFullCheck, isValidImei, parseQa, 
 import { SELLER_DOC_STAGES, claimMedia, listMedia } from './evidence.service.js'
 import * as offerHistory from './offer-history.service.js'
 import { assertQcAllowsApproval, assertQcAllowsCompletion, ensureQc, getQc, getQcForBuyer } from './request-qc.service.js'
+import { sellNearSql, vendorNearSellRequest } from './sell-radius.js'
 import { assertNotBlocked, countNearbyVendors, estimateRange, findPassingCheck, vendorDistanceKm } from './sell-journey.service.js'
 
 const MAX_PRICE = 99_999_999 // NUMERIC(10,2) column limit
@@ -476,7 +477,9 @@ export function scope(actor, params) {
   params.push(actor.vendorId)
   const v = `$${params.length}`
   // Its own accepted deals, open requests, and any request it made an offer on (so past sales and lost offers stay visible, with the customer masked).
-  return `${sectionSql} AND (r.assigned_vendor_id = ${v} OR (r.assigned_vendor_id IS NULL AND r.status = ANY('{PENDING,IN_PROGRESS}'))
+  // Open requests only within the admin's sell radius of one of its live shops (Settings → Request radius).
+  return `${sectionSql} AND (r.assigned_vendor_id = ${v}
+    OR (r.assigned_vendor_id IS NULL AND r.status = ANY('{PENDING,IN_PROGRESS}') AND (r.kind <> 'SELL' OR ${sellNearSql(v)}))
     OR EXISTS (SELECT 1 FROM sell_request_offers so WHERE so.request_id = r.id AND so.vendor_id = ${v}))`
 }
 
@@ -957,6 +960,9 @@ export const placeOffer = (actor, id, input) => { let fresh = null; return tx(as
   need(r, OPEN, 'This request is no longer open for offers')
   if (r.assigned_vendor_id) throw new SellError('ALREADY_ASSIGNED', 'A vendor has already been assigned', 409)
   if (r.offers_close_at && new Date(r.offers_close_at).getTime() < Date.now()) throw new SellError('OFFERS_CLOSED', 'The offer window for this request has closed', 409)
+  // Outside the sell radius the request is not shown, so it cannot be offered on either (a vendor that already offered keeps its offer).
+  const { rows: had } = await client.query('SELECT 1 FROM sell_request_offers WHERE request_id = $1 AND vendor_id = $2', [id, actor.vendorId])
+  if (!had[0] && !(await vendorNearSellRequest(client, actor.vendorId, id))) throw new SellError('NOT_FOUND', 'Sell request not found', 404)
   const computed = await vendorDistanceKm(actor.vendorId, r.pickup_lat != null ? Number(r.pickup_lat) : null, r.pickup_lng != null ? Number(r.pickup_lng) : null)
   const distance = computed ?? (input.distanceKm == null ? null : Math.max(0, Math.min(999, Number(input.distanceKm) || 0)))
   const { rows: ex } = await client.query('SELECT id, status FROM sell_request_offers WHERE request_id=$1 AND vendor_id=$2 FOR UPDATE', [id, actor.vendorId])

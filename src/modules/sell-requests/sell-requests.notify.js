@@ -13,6 +13,7 @@ import { lockedCharge } from '../deal-fees/deal-fees.service.js'
 import { redactContacts } from '../../utils/contact-redact.js'
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
+import { nearbyVendorIds } from './sell-radius.js'
 
 let svc = null
 async function notifications() {
@@ -157,10 +158,8 @@ export function notifySellEvent(kind, requestId, extra = {}) {
         } else if (v.to === 'THREAD') {
           vendorIds = extra.vendorId ? [extra.vendorId] : []
         } else if (v.to === 'ALL_ACTIVE') {
-          const { rows: a } = await query(
-            `SELECT id FROM vendors WHERE is_active AND status IN ('VERIFIED','ACTIVE') AND deleted_at IS NULL ORDER BY created_at LIMIT $1`,
-            [MAX_BROADCAST_VENDORS])
-          vendorIds = a.map((x) => x.id)
+          // Only vendors with a live shop inside the sell radius (same rule as the vendor's request list).
+          vendorIds = await nearbyVendorIds(requestId, MAX_BROADCAST_VENDORS)
         }
         let vm = forType(r, v)
         // Before the lead fee is paid, a push must not carry anything the seller typed or how to reach them.

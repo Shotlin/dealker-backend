@@ -10,6 +10,7 @@ import { haversineKm } from '../../utils/distance.js'
 import { reconcileVendorGeo } from '../../utils/vendor-geo-reconcile.js'
 import { invalidateVendorStaffCache } from '../../middlewares/vendor-scope.js'
 import { radiusKm as exchangeRadiusKm } from '../sell-requests/exchange-radius.js'
+import { readRadius } from '../service-radius/service-radius.routes.js'
 
 const LIVE_STATUSES = ['VERIFIED', 'ACTIVE']
 const PIN_RE = /^[1-9][0-9]{5}$/
@@ -79,6 +80,8 @@ export async function checkVendorVisibility(vendorId, userId = null) {
     summary: failing.length === 0 ? 'Everything is in place — you will receive requests near your shop.' : `${failing.length} thing${failing.length === 1 ? '' : 's'} may stop requests reaching you.`,
     fixable: failing.some((c) => c.fixable),
     radiusKm: await exchangeRadiusKm().catch(() => null),
+    // All three km limits the admin set (Settings → Request radius), so the app can say "you get sell requests within N km".
+    radius: await readRadius().then(({ exchangeKm, sellKm, repairKm }) => ({ exchangeKm, sellKm, repairKm })).catch(() => null),
     location: shop && realPin(shop.lat, shop.lng) ? { lat: Number(shop.lat), lng: Number(shop.lng), pincode: shop.pincode } : null,
     checks,
   }

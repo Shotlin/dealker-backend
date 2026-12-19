@@ -5,6 +5,7 @@
  * @module modules/vendors/vendors.service
  */
 
+import { nameChangeNeedsReview } from '../vendor-name-changes/vendor-name-changes.service.js'
 import { ERROR_CODES } from '../../constants/errors.js'
 import { logger } from '../../config/logger.js'
 
@@ -83,6 +84,15 @@ export class VendorsService {
       if (data.name !== undefined) data.name = String(data.name).trim()
       if (data.email !== undefined) data.email = String(data.email).trim().toLowerCase()
       if (data.name !== undefined && data.name.length < 2) throw validation('Store name must be at least 2 characters')
+      // After KYC is sent the store name changes only through a name-change request the admin approves (with documents).
+      // The app sends name with email/phone, so an unchanged name passes.
+      if (data.name !== undefined) {
+        const cur = await this.getVendorById(id)
+        if (data.name === String(cur.name ?? '').trim()) delete data.name
+        else if (nameChangeNeedsReview(cur.status)) {
+          throw Object.assign(new Error('To change your store name, send a name-change request with a document showing the new name. Our team will check and approve it.'), { statusCode: 409, code: 'NAME_CHANGE_NEEDS_REVIEW' })
+        }
+      }
     }
 
     if (data.email || data.phone) {
