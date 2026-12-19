@@ -23,7 +23,7 @@ import { createHash } from 'node:crypto'
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { fromPaise, qualityScore, remainingBudgetPaise, toPaise, withGst } from './ads-engine.js'
-import { getSettings, IST_DAY_SQL, newNonce, signImpression } from './ads.shared.js'
+import { getSettings, IST_DAY_SQL, newNonce, signImpression, windowNonce } from './ads.shared.js'
 import { recordImpressions } from './ads-serving.service.js'
 
 // Section types that list products. Others (banners, strips, hubs) are never touched.
@@ -130,10 +130,11 @@ function fits(ad, ctx, roots) {
  * @param {object} o
  * @param {(ads:Array<{productId:string, shopId:string}>) => Promise<Array<object>>} o.loadCards  card-format loader; prices come from the advertiser's own shop listing
  * @param {string|null} [o.userId]
+ * @param {string|null} [o.viewerKey]  who is looking when signed out (client IP); keeps tokens stable per viewer
  * @param {boolean} [o.preview]   dashboard preview: flag cards, sign no tokens, record no impressions
  * @returns {Promise<{data: object, injected: number}>}
  */
-export async function injectHomeAds(data, { loadCards, userId = null, preview = false }) {
+export async function injectHomeAds(data, { loadCards, userId = null, viewerKey = null, preview = false }) {
   try {
     const sections = Array.isArray(data?.sections) ? data.sections : []
     const eligible = sections.filter((sec) => AD_SECTION_TYPES.has(sec.type || sec.section_type) && sec.merch_binding?.ads !== false)
@@ -149,12 +150,16 @@ export async function injectHomeAds(data, { loadCards, userId = null, preview = 
     const roots = await loadRoots()
     const slots = Math.max(1, Number(settings.slots_per_page) || 4)
     const perVendor = Math.max(1, Number(settings.max_ads_per_vendor_per_page) || 2)
-    const exp = Date.now() + settings.impression_token_ttl_minutes * 60_000
+    // Tokens are fixed for a time window so repeated fetches return the same body (and etag).
+    const windowMs = Math.max(5, Number(settings.impression_token_ttl_minutes) || 30) * 60_000
+    const bucket = Math.floor(Date.now() / windowMs)
+    const exp = (bucket + 2) * windowMs
+    const viewer = userId ? `u:${userId}` : viewerKey ? `ip:${viewerKey}` : null
     const tokens = new Map()
     const tokenFor = (a) => {
       if (!tokens.has(a.productId)) {
         tokens.set(a.productId, signImpression({
-          n: newNonce(), c: a.campaignId, v: a.vendorId, p: a.productId, k: null, q: null, u: userId || null,
+          n: viewer ? windowNonce(bucket, a.campaignId, a.productId, viewer) : newNonce(), c: a.campaignId, v: a.vendorId, p: a.productId, k: null, q: null, u: userId || null,
           b: fromPaise(Math.max(toPaise(settings.min_cpc), Math.min(a.bidPaise, toPaise(settings.max_cpc)))), e: exp,
         }))
       }

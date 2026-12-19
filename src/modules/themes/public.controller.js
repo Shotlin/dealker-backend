@@ -442,6 +442,7 @@ export class PublicThemeController {
     // impression token and the live wallet / budget state decides who is eligible.
     const ads = await injectHomeAds(entry.data, {
       userId: request.user?.id || null,
+      viewerKey: request.ip || null,
       loadCards: (items) => loadAdCards(items, priceMode),
     })
     const baseEtag = ads.injected > 0 ? manifestEtag(ads.data) : entry._etag

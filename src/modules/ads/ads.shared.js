@@ -85,6 +85,14 @@ export function verifyImpression(token) {
 
 export const newNonce = () => crypto.randomBytes(12).toString('hex')
 
+/**
+ * Same nonce for the same viewer, ad and time window. Home sections are re-fetched in the
+ * background and the app reloads whenever the body changes, so a fresh random nonce on every
+ * request made the home screen reload forever. Clicks stay billed once per viewer per window.
+ */
+export const windowNonce = (...parts) =>
+  crypto.createHmac('sha256', tokenKey()).update(`nonce:${parts.join('|')}`).digest('hex').slice(0, 24)
+
 // ── Audit events ────────────────────────────────────────────────────────
 
 export async function logEvent(runner, { campaignId = null, vendorId = null, actor = null, event, payload = {} }) {
