@@ -218,8 +218,8 @@ d('commission & vendor wallet money paths (real database)', () => {
 
   // ── Delivery charge ───────────────────────────────────────────────────
 
-  it('the delivery charge is never taken from the seller: they get it when they delivered, Dealkr keeps it for a courier', async () => {
-    for (const [provider, earned] of [['SELF', 1179], ['SHIPROCKET', 980]]) {
+  it('the delivery charge is never taken from the seller nor added to them, whoever delivers', async () => {
+    for (const [provider, earned] of [['SELF', 980], ['SHIPROCKET', 980]]) {
       const V = await mkVendor(`MP Delivery ${provider}`)
       const no = `MP${rand()}`
       const o = (await q(`INSERT INTO orders (order_number, customer_id, items, subtotal, total_payable, delivery_address, status, payment_method, payment_status, is_marketplace)
@@ -231,7 +231,7 @@ d('commission & vendor wallet money paths (real database)', () => {
       await settlements.postSellerOrderEntries(so.id) // a re-run adds nothing
       expect(await ledger(V.vendorId), provider).toBe(earned)
       expect(Number((await q(`SELECT payable_to_seller FROM seller_orders WHERE id = $1`, [so.id])).rows[0].payable_to_seller)).toBe(earned)
-      // a refund takes back the goods' earnings only; the seller keeps the pay for a delivery they made
+      // a refund takes back exactly what was earned
       const rr = (await q(`INSERT INTO refund_requests (order_id, customer_id, scope, reason, refund_destination, computed_amount, status)
         VALUES ($1,$2,'FULL_ORDER','Damaged','WALLET',1000,'PENDING') RETURNING id`, [o.id, T.cust])).rows[0].id
       expect((await call('POST', `/admin/refund-requests/${rr}/approve`, T.admin.token, { refundTo: 'wallet' })).status).toBe(200)

@@ -3,10 +3,10 @@
  *
  * For every seller order:
  *   GMV − seller-funded discount ± platform discount reimbursement
- *       − commission − refunds/penalties + incentives + delivery charge (only when the seller delivered)
+ *       − commission − refunds/penalties + incentives
  *       = net vendor payable
  *
- * The customer pays delivery to Dealkr, so it is never deducted from the seller.
+ * The customer pays delivery to Dealkr: it is neither deducted from the seller nor added to them, whoever delivers.
  *
  * The ledger is authoritative; `seller_orders.payable_to_seller` is a cache.
  * Every entry carries a UNIQUE idempotency key so re-posting an order is a
@@ -72,12 +72,6 @@ export class VendorSettlementsService {
           await client.query('ROLLBACK')
           return { sellerOrderId, net: 0 }
         }
-        // The customer's delivery charge belongs to whoever delivered: the seller when they did it themselves, otherwise
-        // Dealkr (which pays the courier). Decided only at first posting, so an old order is never topped up by a re-run.
-        const delivery = Number(so.shipping_charge || 0)
-        if (delivery > 0 && await this.#deliveredBySeller(client, so.id)) {
-          entries.push({ type: 'ADJUSTMENT', amount: delivery, key: `st:${sellerOrderId}:DELIV`, code: 'ORDER_PAYMENT_RECEIVED', reason: 'Delivery charge paid by the customer (you delivered this order)' })
-        }
         const cash = await this.#cashKeptBySeller(client, so)
         if (cash > 0) {
           const earned = entries.reduce((s, e) => s + e.amount, 0)
@@ -96,9 +90,9 @@ export class VendorSettlementsService {
         if (dupe[0]) continue
         balance = Number((balance + entry.amount).toFixed(2))
         await client.query(
-          `INSERT INTO settlement_ledger (seller_order_id, vendor_id, entry_type, amount, balance_after, idempotency_key, reason, reason_code)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-          [sellerOrderId, vendorId, entry.type, entry.amount, balance, entry.key, entry.reason ?? null, entry.code ?? null]
+          `INSERT INTO settlement_ledger (seller_order_id, vendor_id, entry_type, amount, balance_after, idempotency_key, reason)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [sellerOrderId, vendorId, entry.type, entry.amount, balance, entry.key, entry.reason ?? null]
         )
       }
       // Cache the derived payable on the seller order (ledger is source of truth).
@@ -119,12 +113,6 @@ export class VendorSettlementsService {
     } finally {
       client.release()
     }
-  }
-
-  async #deliveredBySeller(client, sellerOrderId) {
-    const { rows } = await client.query(
-      `SELECT 1 FROM shipments WHERE seller_order_id = $1 AND provider = 'SELF' AND status NOT IN ('CANCELLED', 'FAILED') LIMIT 1`, [sellerOrderId])
-    return rows.length > 0
   }
 
   /**
