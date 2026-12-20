@@ -15,8 +15,7 @@ const shelf = `sp.shop_id = s.id AND p.owner_vendor_id = s.vendor_id AND sp.sell
   AND sp.stock_quantity >= GREATEST(sp.min_order_qty, 1)`
 
 export async function vendorShops(vendorId, shopId = null) {
-  const { rows } = await query(`SELECT s.id, s.name, s.logo_url, s.banner_url, s.city, s.state,
-      s.address_line1, s.address_line2, s.pincode, s.description, s.created_at, s.is_verified, COALESCE(s.seller_rating, 0)::float AS rating,
+  const { rows } = await query(`SELECT s.id, s.name, s.logo_url, s.banner_url, s.city, s.state, s.pincode, s.description, s.created_at, s.is_verified, COALESCE(s.seller_rating, 0)::float AS rating,
       (SELECT COUNT(*)::int FROM shop_products sp JOIN products p ON p.id = sp.product_id WHERE ${shelf}) AS product_count,
       (SELECT COUNT(*)::int FROM shop_products sp JOIN products p ON p.id = sp.product_id WHERE ${shelf} AND sp.b2b_discount_pct > 0) AS deal_count,
       (SELECT COALESCE(json_agg(x ORDER BY x.count DESC, x.name), '[]'::json) FROM (

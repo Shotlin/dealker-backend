@@ -24,8 +24,8 @@ export class ShopDirectoryService {
     const { rows } = await query(
       `SELECT * FROM (
          SELECT
-           s.id, s.name, s.slug, s.logo_url, s.banner_url, s.city, s.state,
-           s.address_line1, s.is_verified,
+           s.id, s.name, s.slug, s.logo_url, s.banner_url, s.city, s.state, s.pincode,
+           s.is_verified,
            COALESCE(s.seller_rating, 0)::float AS rating,
            COALESCE(s.rating_count, 0)::int AS rating_count,
            v.name AS vendor_name,
@@ -72,7 +72,7 @@ export class ShopDirectoryService {
   async profile(shopId, userId = null, { lat = null, lng = null, addressId = null } = {}) {
     const { rows } = await query(
       `SELECT s.id, s.name, s.slug, s.description, s.logo_url, s.banner_url, s.is_verified,
-              s.address_line1, s.address_line2, s.city, s.state, s.pincode,
+              s.state, s.pincode,
               s.created_at, COALESCE(s.seller_rating, 0)::float AS rating,
               COALESCE(s.rating_count, 0)::int AS rating_count, v.name AS vendor_name,
               (SELECT COUNT(*) FROM shop_follows f WHERE f.shop_id = s.id)::int AS follower_count,
