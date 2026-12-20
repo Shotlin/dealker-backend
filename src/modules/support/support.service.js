@@ -211,7 +211,7 @@ export const supportService = {
       if (assignTo) await addEvent(client, id, 'ASSIGNED', actorId, null, assignTo)
       await client.query('COMMIT')
       emit('support:ticket', { ticketId: id, kind: 'created' }, { customerId: userId, assigneeId: assignTo })
-      if (senderType === 'CUSTOMER' && !refundRequestId && channel !== 'VENDOR_APP' && orderId && ['ORDER', 'DELIVERY', 'PRODUCT', 'RETURN_REFUND', 'PAYMENT'].includes(category)) {
+      if (senderType === 'CUSTOMER' && !refundRequestId && channel !== 'VENDOR_APP' && orderId && ['ORDER', 'DELIVERY', 'PRODUCT', 'RETURN_REFUND'].includes(category)) {
         pingVendorsOfOrderProblem(orderId)
       }
       return this.detail(id)

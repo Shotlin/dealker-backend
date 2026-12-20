@@ -38,7 +38,7 @@ const INDEX = `
     FROM b2b_orders o WHERE o.dispute_status IS NOT NULL
   UNION ALL
   SELECT 'REPAIR', 'repair', r.id, c.raised_at, r.status NOT IN ('COMPLETED','CANCELLED','REJECTED')
-    FROM (SELECT e.request_id, MAX(e.created_at) AS raised_at FROM repair_events e WHERE is_repair_complaint(e) GROUP BY e.request_id) c
+    FROM (SELECT e.request_id, MAX(e.created_at) AS raised_at FROM repair_events e WHERE e.kind IN ('IN_REPAIR','QC_MISMATCH_RESPONSE','EVIDENCE_ADDED') AND is_repair_complaint(e) GROUP BY e.request_id) c
     JOIN repair_requests r ON r.id = c.request_id
   UNION ALL
   SELECT 'SUPPORT', 'ticket', t.id, t.created_at, t.status NOT IN ('RESOLVED','CLOSED')
@@ -119,10 +119,7 @@ async function b2bDisputes(ids) {
   }))
 }
 
-const REPAIR_LABEL = {
-  IN_REPAIR: 'Warranty claim', ESTIMATE_REJECTED: 'Declined the price', QC_MISMATCH_RESPONSE: 'Asked to replace the device',
-  QC_RECHECK_RESPONSE: 'Declined the new problems', EVIDENCE_ADDED: 'Added dispute proof',
-}
+const REPAIR_LABEL = { IN_REPAIR: 'Warranty claim', QC_MISMATCH_RESPONSE: 'Asked to replace the device', EVIDENCE_ADDED: 'Added dispute proof' }
 
 async function repairs(ids) {
   const [{ rows }, { rows: events }, { rows: chat }] = await Promise.all([
@@ -145,8 +142,7 @@ async function repairs(ids) {
     // What the shop says: the problem it reported that the customer answered, and its chat messages after the complaint.
     const shop = []
     for (const e of complaints) {
-      const prompt = e.kind === 'QC_MISMATCH_RESPONSE' ? all.find((x) => x.kind === 'QC_MISMATCH' && Number(x.id) === Number(e.meta?.mismatchId))
-        : e.kind === 'QC_RECHECK_RESPONSE' ? all.find((x) => x.kind === 'QC_RECHECK' && Number(x.id) === Number(e.meta?.recheckId)) : null
+      const prompt = e.kind === 'QC_MISMATCH_RESPONSE' ? all.find((x) => x.kind === 'QC_MISMATCH' && Number(x.id) === Number(e.meta?.mismatchId)) : null
       if (prompt) shop.push({ text: [prompt.meta?.title, prompt.meta?.note].filter(Boolean).join(' — ') || prompt.label, label: 'Problem the shop reported', at: prompt.created_at })
     }
     for (const m of (byChat[r.id] || []).filter((m) => m.sender_role === 'VENDOR' && m.created_at >= first).slice(-3)) {
@@ -267,9 +263,12 @@ export async function listDisputes({ source = '', state = 'open', vendorId = '',
   }
 }
 
+/** `returns` = the open disputes the /refund-requests badge already counts (PENDING only), so the bell total is not doubled. */
 export async function openCount() {
   const { rows } = await query(
-    `SELECT COUNT(*)::int AS n, COUNT(*) FILTER (WHERE d.entity_type = 'refund_request')::int AS returns FROM (${INDEX}) d WHERE d.is_open`)
+    `SELECT COUNT(*)::int AS n,
+            (SELECT COUNT(*)::int FROM refund_requests WHERE status = 'PENDING') AS returns
+       FROM (${INDEX}) d WHERE d.is_open`)
   return rows[0]
 }
 
