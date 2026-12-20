@@ -54,6 +54,14 @@ d('Delhivery courier bookings (real database)', () => {
     expect(fake.registerPickupLocation).toHaveBeenCalledTimes(1)
   })
 
+  it('uses the weight the sender entered', async () => {
+    const o = await one(`INSERT INTO orders (order_number, customer_id, items, subtotal, total_payable, delivery_address, payment_method, payment_status) VALUES ($1,$2,'[]',1,1,$3,'ONLINE','PAID') RETURNING id`, ['ON-' + rand(), U.cust, JSON.stringify({ name: 'W', phone: '9876543210', address_line1: 'a', city: 'c', state: 's', pincode: '400001' })])
+    const so = (await one(`INSERT INTO seller_orders (order_id, seller_order_number, vendor_id, shop_id) VALUES ($1,$2,$3,$4) RETURNING id`, [o.id, 'SO-' + rand(), U.a.v, U.a.s])).id
+    expect(await courier.suggestedWeight('seller', so, { vendorId: U.a.v })).toBeNull()
+    await courier.book('seller', so, { vendorId: U.a.v, weightGrams: 310 })
+    expect(fake.createShipment.mock.calls.at(-1)[0].weightGrams).toBe(310)
+  })
+
   it('another vendor cannot book or read it', async () => {
     await expect(courier.book('seller', U.so, { vendorId: U.b.v })).rejects.toMatchObject({ statusCode: 404 })
     await expect(courier.getBooking('seller', U.so, { vendorId: U.b.v })).rejects.toMatchObject({ statusCode: 404 })

@@ -20,8 +20,14 @@ const sendPdf = (reply, { pdf, fileName }) => reply.header('Content-Type', 'appl
 function register(fastify, pre, scopeOf) {
   const opts = (req) => ({ vendorId: scopeOf(req), leg: req.query?.leg || req.body?.leg || null })
   fastify.get('/status', { preHandler: pre }, wrap(async () => ({ success: true, data: await courier.availability() })))
-  fastify.get('/:kind/:orderId', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await courier.getBooking(req.params.kind, req.params.orderId, opts(req)) })))
-  fastify.post('/:kind/:orderId/book', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await courier.book(req.params.kind, req.params.orderId, { ...opts(req), actorId: req.user.id }) })))
+  fastify.get('/:kind/:orderId', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await courier.getBooking(req.params.kind, req.params.orderId, opts(req)),
+    suggestedWeightGrams: await courier.suggestedWeight(req.params.kind, req.params.orderId, opts(req)) })))
+  // the packed weight is mandatory: Delhivery charges by it
+  fastify.post('/:kind/:orderId/book', { preHandler: pre }, wrap(async (req, reply) => {
+    const weightGrams = Math.round(Number(req.body?.weightGrams))
+    if (!(weightGrams >= 50 && weightGrams <= 30000)) return reply.code(422).send({ success: false, code: 'WEIGHT_REQUIRED', message: 'Enter the packed parcel weight in grams (50 to 30000). If you see no weight box, update the app.' })
+    return { success: true, data: await courier.book(req.params.kind, req.params.orderId, { ...opts(req), actorId: req.user.id, weightGrams }) }
+  }))
   fastify.get('/:kind/:orderId/label.pdf', { preHandler: pre }, wrap(async (req, reply) => sendPdf(reply, await courier.label(req.params.kind, req.params.orderId, opts(req)))))
   fastify.post('/:kind/:orderId/pickup', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await courier.requestPickup(req.params.kind, req.params.orderId, { ...opts(req), date: req.body?.date, time: req.body?.time, packages: req.body?.packages }) })))
   fastify.post('/:kind/:orderId/track', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await courier.track(req.params.kind, req.params.orderId, opts(req)) })))

@@ -79,7 +79,7 @@ const LOADERS = {
       await assertPackingProof('seller', id)
     }
     const { rows: [shop] } = await query('SELECT * FROM shops WHERE id = $1', [so.shop_id])
-    const { rows: items } = await query('SELECT product_name, quantity FROM order_items WHERE seller_order_id = $1', [id])
+    const { rows: items } = await query('SELECT oi.product_name, oi.quantity, sp.weight_grams FROM order_items oi LEFT JOIN shop_products sp ON sp.id = oi.shop_product_id WHERE oi.seller_order_id = $1', [id])
     const { rows: [{ n: sellerCount }] } = await query('SELECT COUNT(*)::int AS n FROM seller_orders WHERE order_id = $1', [so.order_id])
     const { rows: [cu] } = await query('SELECT name, phone FROM users WHERE id = $1', [so.customer_id])
     const partialDue = so.payment_plan === 'PARTIAL' && so.payment_status === 'PARTIALLY_PAID'
@@ -88,16 +88,19 @@ const LOADERS = {
     // The balance sits on the shared parent order: one courier cannot be told this seller's share of it.
     if (gate && cod > 0 && sellerCount > 1) throw fail(409, 'MULTI_SELLER_COD', 'This cash-on-delivery / part-paid order has several sellers, so Delhivery cannot collect one seller\'s share. Deliver it yourself or collect the balance another way.')
     const qty = items.reduce((s, i) => s + Number(i.quantity || 1), 0) || 1
+    // the weight saved on the products, only when every item has one
+    const savedWeight = items.length && items.every((i) => i.weight_grams) ? items.reduce((s, i) => s + i.weight_grams * Number(i.quantity || 1), 0) : null
     return {
-      vendorId: so.vendor_id, ownerKey: `shop:${shop?.id}`, shop: shopParty(shop), direction: 'FORWARD', orderRef: so.seller_order_number,
+      savedWeight, vendorId: so.vendor_id, ownerKey: `shop:${shop?.id}`, shop: shopParty(shop), direction: 'FORWARD', orderRef: so.seller_order_number,
       customer: addressParty(so.delivery_address, cu),
-      cod, total: money(so.item_subtotal ?? so.payable_to_seller), weightGrams: Number(so.weight_grams) || 500 * qty, quantity: qty, description: str(items.map((i) => i.product_name).join(', '), 150) || 'Electronics',
+      cod, total: money(so.item_subtotal ?? so.payable_to_seller), weightGrams: savedWeight || 500 * qty, quantity: qty, description: str(items.map((i) => i.product_name).join(', '), 150) || 'Electronics',
     }
   },
 
   async b2b(id, _leg, gate) {
     const { rows: [o] } = await query(
-      `SELECT o.*, r.product_name FROM b2b_orders o LEFT JOIN b2b_requirements r ON r.id = o.requirement_id WHERE o.id = $1`, [id])
+      `SELECT o.*, r.product_name, sp.weight_grams AS unit_weight FROM b2b_orders o LEFT JOIN b2b_requirements r ON r.id = o.requirement_id
+         LEFT JOIN b2b_quotes bq ON bq.id = o.quote_id LEFT JOIN shop_products sp ON sp.id = bq.listing_id WHERE o.id = $1`, [id])
     if (!o) throw fail(404, 'NOT_FOUND', 'Order not found')
     if (gate) {
       if (!['PAID', 'PACKED'].includes(o.status)) throw fail(409, 'NOT_SHIPPABLE', o.status === 'PENDING_PAYMENT' ? 'The buyer has not paid yet' : 'This order is not waiting to be shipped')
@@ -106,9 +109,10 @@ const LOADERS = {
     const seller = await shopOfVendor(o.seller_vendor_id)
     const buyer = o.buyer_vendor_id ? await shopOfVendor(o.buyer_vendor_id) : null
     const qty = Math.max(1, Number(o.quantity) || 1)
+    const savedWeight = o.unit_weight ? o.unit_weight * qty : null
     return {
-      vendorId: o.seller_vendor_id, ownerKey: `shop:${seller?.id}`, shop: shopParty(seller, { name: seller?.vendor_name, phone: seller?.vendor_phone }), direction: 'FORWARD', orderRef: o.order_number,
-      customer: { ...shopParty(buyer, { name: buyer?.vendor_name, phone: buyer?.vendor_phone }) }, cod: 0, total: money(o.subtotal), weightGrams: 450 * qty, quantity: qty, description: str(o.product_name, 150) || 'Electronics',
+      savedWeight, vendorId: o.seller_vendor_id, ownerKey: `shop:${seller?.id}`, shop: shopParty(seller, { name: seller?.vendor_name, phone: seller?.vendor_phone }), direction: 'FORWARD', orderRef: o.order_number,
+      customer: { ...shopParty(buyer, { name: buyer?.vendor_name, phone: buyer?.vendor_phone }) }, cod: 0, total: money(o.subtotal), weightGrams: savedWeight || 450 * qty, quantity: qty, description: str(o.product_name, 150) || 'Electronics',
     }
   },
 
@@ -261,8 +265,12 @@ export async function getBooking(kind, orderId, { vendorId = null, leg = null } 
   return publicBooking(await liveRow(kind, orderId, legOf(kind, leg)))
 }
 
+/** The weight saved on the order's products, to prefill the box the vendor confirms (null when unknown). */
+export const suggestedWeight = async (kind, orderId, { vendorId = null, leg = null } = {}) =>
+  (await loadContext(kind, orderId, legOf(kind, leg), vendorId)).savedWeight || null
+
 /** Create the Delhivery shipment for an order. Safe to call twice: the second call returns the first booking. */
-export async function book(kind, orderId, { vendorId = null, leg = null, actorId = null } = {}) {
+export async function book(kind, orderId, { vendorId = null, leg = null, actorId = null, weightGrams = null } = {}) {
   const lg = legOf(kind, leg)
   const existing = await liveRow(kind, orderId, lg)
   if (existing) { await loadContext(kind, orderId, lg, vendorId); return publicBooking(existing) }
@@ -270,6 +278,7 @@ export async function book(kind, orderId, { vendorId = null, leg = null, actorId
   const { adapter, settings } = await adapterFactory()
   const mode = settings.mode === 'PRODUCTION' ? 'PRODUCTION' : 'TEST'
   const c = ctx.customer
+  if (weightGrams) ctx.weightGrams = weightGrams   // what the sender weighed beats the estimate
   if (ctx.total > 50000) throw fail(409, 'EWAYBILL_REQUIRED', 'Delhivery needs an e-waybill for shipments worth more than ₹50,000, which this app cannot create yet. Use your own rider or another courier for this order.')
   if (!c.address || c.pin.length !== 6) throw fail(409, 'CUSTOMER_ADDRESS_INCOMPLETE', 'The customer address or pincode is missing, so a courier cannot be booked.')
   if (c.phone.length !== 10) throw fail(409, 'CUSTOMER_PHONE_MISSING', 'The customer phone number is missing, so a courier cannot be booked.')
