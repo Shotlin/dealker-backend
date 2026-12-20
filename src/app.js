@@ -212,6 +212,11 @@ export const buildApp = async () => {
     prefix: "/api/v1/admin/b2b",
   });
 
+  // Disputes & complaints (both sides' words) for the dashboard
+  await app.register(async (i) => i.register((await import("./modules/disputes/disputes.routes.js")).adminDisputesRoutes), {
+    prefix: "/api/v1/admin/disputes",
+  });
+
   // Customer support chat (customer app) + admin inbox
   await app.register(async (i) => i.register((await import("./modules/support/support.routes.js")).customerSupportRoutes), {
     prefix: "/api/v1/support",

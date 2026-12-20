@@ -1138,7 +1138,15 @@ export const respondMismatch = (actor, id, { mismatchId, choice, note } = {}) =>
   await addEvent(client, id, 'QC_MISMATCH_RESPONSE', choice === 'APPROVE' ? 'Customer approved the repair' : 'Customer asked to replace the device', actor, { meta: { mismatchId: rows[0].id, choice, note: text(note, 300) || undefined } })
   await patch(client, id, {})
   return r
-}).then(() => getManage(actor, id))
+}).then((r) => {
+  if (r.assigned_vendor_id && choice !== 'APPROVE') {
+    pingVendors([r.assigned_vendor_id], {
+      kind: 'repair', push: true, title: `${r.code}: customer asked to replace the device`,
+      body: 'Open the job to see what they said.', data: { requestId: id, jobId: id, event: 'repair:complaint' },
+    })
+  }
+  return getManage(actor, id)
+})
 
 // ── chat between the customer and the chosen shop ───────────────────────
 

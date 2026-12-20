@@ -3,6 +3,7 @@
  * Same private storage, content sniffing and signed links as sell-request evidence; own table and rules.
  * Two steps: upload (unattached, owned by the uploader) → attach to a request in a transaction.
  */
+import { pingVendors } from '../../utils/vendor-live.js'
 import { query } from '../../config/database.js'
 import { EvidenceError, removeEvidence, saveEvidence, signEvidence } from '../sell-requests/evidence-storage.js'
 import { RepairError, addEvent, getSettings, lock, tx } from './repairs.service.js'
@@ -103,6 +104,15 @@ export const attachRepairMedia = (actor, requestId, mediaIds, stage, itemId) =>
   tx(async (client) => {
     const r = await lock(client, requestId, actor)
     await claimRepairMedia(client, r, actor, mediaIds, stage, itemId)
+    return r
+  }).then((r) => {
+    // Dispute proof from the customer: the shop on the job hears about it.
+    if (stage === 'DISPUTE' && actor.kind === 'CUSTOMER' && r.assigned_vendor_id) {
+      pingVendors([r.assigned_vendor_id], {
+        kind: 'repair', push: true, title: `${r.code}: the customer reported a problem`,
+        body: 'Open the job to check it. Dealkr may contact you.', data: { requestId, jobId: requestId, event: 'repair:complaint' },
+      })
+    }
   })
 
 export async function repairLinkFor(actor, mediaId, getRequest) {

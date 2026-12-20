@@ -17,6 +17,7 @@
 import { logAdminActivity } from '../../utils/activityLogger.js'
 import { query, getClient } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
+import { redactContacts } from '../../utils/contact-redact.js'
 import { toCustomerView } from '../refund-requests/refund-requests.service.js'
 import { ReturnJourneyService } from '../refund-requests/return-journey.service.js'
 import { supportService } from '../support/support.service.js'
@@ -436,7 +437,7 @@ export async function notifyVendorsOfNewReturn(rr, notifier) {
       [rr.order_id, rr.scope, JSON.stringify(rr.items ?? null)])
     await Promise.allSettled(rows.map((r) => notifier.sendNotification(r.user_id, {
       title: 'Customer return request',
-      body: `A customer asked to return items from order ${rr.order_number}. Open it and tell Dealkr what you think.`,
+      body: `Order ${rr.order_number}. Customer says: "${redactContacts(String(rr.reason || '')).slice(0, 160)}". Open it and tell Dealkr what you think.`,
       type: 'RETURN',
       data: { type: 'RETURN', refundRequestId: rr.id, orderId: rr.order_id, orderNumber: rr.order_number, vendorId: r.vendor_id },
       app: 'vendor',

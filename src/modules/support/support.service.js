@@ -1,5 +1,6 @@
 import { query, getClient } from '../../config/database.js'
 import { getSocketEmitter } from '../../plugins/socket-emitter.js'
+import { pingVendors } from '../../utils/vendor-live.js'
 
 const OPEN_STATUSES = ['OPEN', 'ASSIGNED', 'IN_PROGRESS', 'REOPENED']
 
@@ -56,6 +57,19 @@ async function addEvent(client, ticketId, type, actorId, from, to) {
   await client.query(
     `INSERT INTO support_ticket_events (ticket_id, type, actor_id, from_value, to_value) VALUES ($1,$2,$3,$4,$5)`,
     [ticketId, type, actorId ?? null, from ?? null, to ?? null])
+}
+
+/** A customer raised a problem about an order: tell the vendors on it. The chat text itself stays with the team. */
+async function pingVendorsOfOrderProblem(orderId) {
+  try {
+    const { rows } = await query(
+      `SELECT so.vendor_id, o.order_number FROM seller_orders so JOIN orders o ON o.id = so.order_id WHERE so.order_id = $1 AND so.vendor_id IS NOT NULL`, [orderId])
+    if (!rows.length) return
+    pingVendors(rows.map((r) => r.vendor_id), {
+      kind: 'order', push: true, title: 'A customer reported a problem',
+      body: `Order ${rows[0].order_number}: Dealkr support is looking into it and may contact you.`, data: { orderId },
+    })
+  } catch { /* a notification never fails the ticket */ }
 }
 
 export const supportService = {
@@ -197,6 +211,9 @@ export const supportService = {
       if (assignTo) await addEvent(client, id, 'ASSIGNED', actorId, null, assignTo)
       await client.query('COMMIT')
       emit('support:ticket', { ticketId: id, kind: 'created' }, { customerId: userId, assigneeId: assignTo })
+      if (senderType === 'CUSTOMER' && !refundRequestId && channel !== 'VENDOR_APP' && orderId && ['ORDER', 'DELIVERY', 'PRODUCT', 'RETURN_REFUND', 'PAYMENT'].includes(category)) {
+        pingVendorsOfOrderProblem(orderId)
+      }
       return this.detail(id)
     } catch (e) {
       await client.query('ROLLBACK').catch(() => {})

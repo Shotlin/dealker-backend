@@ -8,6 +8,34 @@
 
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
+import { disputesFor, openCount as openDisputes } from '../disputes/disputes.service.js'
+
+/** Alert types that carry the two sides of a dispute (customer in red, vendor in yellow). */
+const COMPLAINT_ALERTS = new Set(['REFUND_REQUEST', 'DISPUTE_RAISED', 'VENDOR_REPLIED', 'NEW_SUPPORT_TICKET', 'SUPPORT_MESSAGE'])
+// The older refund trigger (183) stores entity_type 'refund'.
+const complaintType = (t) => (t === 'refund' ? 'refund_request' : t)
+const lastSaid = (list) => [...list].reverse().find((x) => x.text) ?? null
+
+/** Adds `complaint` to complaint alerts. Never fails the feed. */
+async function withComplaints(rows) {
+  try {
+    const map = await disputesFor(rows.filter((r) => COMPLAINT_ALERTS.has(r.type)).map((r) => ({ entity_type: complaintType(r.entity_type), id: r.entity_id })))
+    return rows.map((r) => {
+      const d = COMPLAINT_ALERTS.has(r.type) ? map.get(`${complaintType(r.entity_type)}:${String(r.entity_id).toLowerCase()}`) : null
+      if (!d) return r
+      return {
+        ...r,
+        complaint: {
+          source: d.source, reference: d.reference, customer_name: d.customer.name, vendor_names: d.vendors.map((v) => v.name),
+          customer_says: lastSaid(d.customer_says), vendor_says: lastSaid(d.vendor_says),
+        },
+      }
+    })
+  } catch (err) {
+    logger.warn({ err: err.message }, 'Could not attach dispute details to alerts')
+    return rows
+  }
+}
 
 export const ALERT_TYPES = [
   'NEW_ORDER', 'ORDER_CANCELLED', 'PAYMENT_RECEIVED', 'AUCTION_WON', 'AUCTION_STARTED', 'AUCTION_ENDING',
@@ -54,7 +82,7 @@ export class AlertsService {
       `SELECT a.id, a.type, a.severity, a.title, a.body, a.entity_type, a.entity_id, a.link, a.created_at,
               s.label AS type_label, s.grp AS grp, (r.alert_id IS NOT NULL) AS is_read
          ${from} ORDER BY a.created_at DESC, a.id DESC LIMIT ${lim} OFFSET ${off}`, params)
-    return { data: rows, meta: { page: Number(page), limit: lim, total, totalPages: Math.ceil(total / lim) } }
+    return { data: await withComplaints(rows), meta: { page: Number(page), limit: lim, total, totalPages: Math.ceil(total / lim) } }
   }
 
   async unreadCount(userId) {
@@ -163,7 +191,9 @@ export class AlertsService {
            AND NOT EXISTS (SELECT 1 FROM b2b_checkout_followups f WHERE f.order_id = o.id)`),
       q(`SELECT COUNT(*)::int n FROM vendor_name_change_requests WHERE status = 'PENDING'`),
     ])
+    const disputes = await openDisputes().catch(() => ({ n: 0, returns: 0 }))
     const map = {
+      '/disputes': disputes.n,
       '/orders': orders + sched, '/orders/b2b': b2b, '/vendors-marketplace': demand, '/abandoned-carts': cartB2c, '/abandoned-carts/b2b': cartB2b + b2bUnpaid, '/orders/auction': auctionOrders,
       '/refund-requests': returns, '/exchange-requests': exchanges, '/repairs': repairs, '/sell-requests': sell,
       '/sell-requests/finance': sellPay, '/auctions': auctions, '/products': products, '/qc': qc, '/vendors': vendors,
@@ -177,6 +207,7 @@ export class AlertsService {
       { key: '/abandoned-carts/b2b', label: 'Abandoned carts · B2B', count: cartB2b + b2bUnpaid },
       { key: '/orders/auction', label: 'Auction orders awaiting payment', count: auctionOrders },
       { key: '/refund-requests', label: 'Return / refund requests', count: returns },
+      { key: '/disputes', label: 'Disputes & complaints', count: disputes.n },
       { key: '/exchange-requests', label: 'Exchange orders to handle', count: exchanges },
       { key: '/repairs', label: 'Repair requests', count: repairs },
       { key: '/sell-requests', label: 'Sell requests', count: sell },
@@ -190,6 +221,6 @@ export class AlertsService {
       { key: '/settlements', label: 'Vendor payouts pending', count: settle },
       { key: '/support', label: 'Unread support messages', count: support },
     ].filter((i) => i.count > 0)
-    return { map, items, total: items.reduce((n, i) => n + i.count, 0) }
+    return { map, items, total: items.reduce((n, i) => n + i.count, 0) - disputes.returns }
   }
 }
