@@ -88,7 +88,7 @@ export class AdminOrdersRepository {
       LEFT JOIN LATERAL (
         SELECT status, needs_manual_review, recovered_from_failed
         FROM payments
-        WHERE payments.order_id = o.id
+        WHERE payments.order_id = o.id AND COALESCE(payments.metadata->>'purpose','') <> 'ORDER_BALANCE'
         ORDER BY created_at DESC
         LIMIT 1
       ) p ON true
@@ -105,7 +105,7 @@ export class AdminOrdersRepository {
       LEFT JOIN LATERAL (
         SELECT status, needs_manual_review, recovered_from_failed
         FROM payments
-        WHERE payments.order_id = o.id
+        WHERE payments.order_id = o.id AND COALESCE(payments.metadata->>'purpose','') <> 'ORDER_BALANCE'
         ORDER BY created_at DESC
         LIMIT 1
       ) p ON true
@@ -249,7 +249,7 @@ export class AdminOrdersRepository {
 
   async getOrderPayment(orderId) {
     const { rows } = await query(
-      'SELECT * FROM payments WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1',
+      `SELECT * FROM payments WHERE order_id = $1 AND COALESCE(metadata->>'purpose','') <> 'ORDER_BALANCE' ORDER BY created_at DESC LIMIT 1`,
       [orderId]
     )
     return rows[0] || null

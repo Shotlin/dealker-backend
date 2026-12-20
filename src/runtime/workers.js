@@ -5,6 +5,7 @@ import {
   payoutQueue,
   addressPurgeQueue,
   auctionsQueue,
+  balanceRemindersQueue,
   closeBullMQ,
   startNotificationWorker,
   startOrderWorker,
@@ -17,6 +18,7 @@ import {
   startReportPrecomputeWorker,
   startAddressPurgeWorker,
   startAuctionWorker,
+  startBalanceReminderWorker,
 } from '../config/bullmq.js'
 
 export async function startWorkerRuntime() {
@@ -56,6 +58,10 @@ export async function startWorkerRuntime() {
     '../workers/auction.worker.js'
   )
 
+  const { createBalanceReminderProcessor, scheduleBalanceReminders } = await import(
+    '../workers/balance-reminder.worker.js'
+  )
+
   const { startEventLoopMonitor } = await import(
     '../utils/event-loop-monitor.js'
   )
@@ -85,6 +91,9 @@ export async function startWorkerRuntime() {
 
   // Auction worker — starts/closes auctions on time, sweeps payment deadlines.
   startAuctionWorker(createAuctionProcessor())
+
+  // Balance reminders — hourly sweep for unpaid partial-payment balances (B2B + B2C).
+  startBalanceReminderWorker(createBalanceReminderProcessor())
 
   // Subscription sweeper — expires lapsed plans, warns before expiry.
   const { startSubscriptionSweeper } = await import('../workers/subscription.worker.js')
@@ -124,6 +133,12 @@ export async function startWorkerRuntime() {
     await scheduleAuctionBeats(auctionsQueue)
   } catch (err) {
     logger.warn({ err: err.message }, 'Auction beat registration failed')
+  }
+
+  try {
+    await scheduleBalanceReminders(balanceRemindersQueue)
+  } catch (err) {
+    logger.warn({ err: err.message }, 'Balance reminder beat registration failed')
   }
 
   try {

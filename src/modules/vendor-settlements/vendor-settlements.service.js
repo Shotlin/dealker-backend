@@ -120,7 +120,7 @@ export class VendorSettlementsService {
    */
   async #cashKeptBySeller(client, so) {
     const { rows } = await client.query(
-      `SELECT o.total_payable, o.payment_method, o.payment_plan, o.payment_status, o.advance_amount,
+      `SELECT o.total_payable, o.payment_method, o.payment_plan, o.payment_status, o.advance_amount, o.balance_paid_at,
               (SELECT COALESCE(SUM(amount), 0) FROM payments p WHERE p.order_id = o.id AND p.status = 'PAID') AS online,
               EXISTS (SELECT 1 FROM order_stage_overrides x WHERE x.order_id = o.id AND x.stage = 'PAYMENT') AS marked_paid,
               EXISTS (SELECT 1 FROM shipments s WHERE s.seller_order_id = $2 AND s.provider = 'SELF' AND s.status NOT IN ('CANCELLED', 'FAILED')) AS by_seller,
@@ -128,6 +128,7 @@ export class VendorSettlementsService {
          FROM orders o WHERE o.id = $1`, [so.order_id, so.id])
     const o = rows[0]
     if (!o?.by_seller || o.marked_paid) return 0
+    if (o.balance_paid_at) return 0 // the customer paid the balance in the app: Dealkr holds it, the seller kept no cash
     if (o.payment_method !== 'COD' && o.payment_plan !== 'PARTIAL') return 0
     let online = Number(o.online)
     if (!online && o.payment_plan === 'PARTIAL') online = Number(o.advance_amount || 0)

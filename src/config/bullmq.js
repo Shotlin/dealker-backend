@@ -226,6 +226,21 @@ export const addressPurgeQueue = new Queue('address-purge', {
   },
 })
 
+/**
+ * Balance-reminders queue — hourly sweep that nudges buyers who still owe the balance of a
+ * partial payment (B2B wholesale + B2C). Jobs are idempotent (each reminder is claimed with an
+ * atomic UPDATE), so retries never double-send.
+ */
+export const balanceRemindersQueue = new Queue('balance-reminders', {
+  connection,
+  defaultJobOptions: {
+    attempts: 2,
+    backoff: { type: 'fixed', delay: 5000 },
+    removeOnComplete: { age: 24 * 3600 },
+    removeOnFail: { age: 7 * 24 * 3600 },
+  },
+})
+
 // ─── WORKERS ─────────────────────────────────────────────
 
 const workers = []
@@ -576,6 +591,17 @@ export function startAuctionWorker(processor) {
   return worker
 }
 
+/** Start the balance-reminders worker — see `balanceRemindersQueue`. */
+export function startBalanceReminderWorker(processor) {
+  const worker = new Worker('balance-reminders', processor, { connection, concurrency: 1 })
+  worker.on('failed', (job, err) => {
+    logger.error({ jobId: job?.id, name: job?.name, err: err.message, action: 'balance_reminder_job_failed' }, 'Balance reminder job failed')
+  })
+  workers.push(worker)
+  logger.info('Balance reminder worker started')
+  return worker
+}
+
 /**
  * Close all queues and workers (graceful shutdown)
  */
@@ -595,5 +621,6 @@ export async function closeBullMQ() {
   await reportPrecomputeQueue.close()
   await addressPurgeQueue.close()
   await auctionsQueue.close()
+  await balanceRemindersQueue.close()
   logger.info('BullMQ queues and workers closed')
 }

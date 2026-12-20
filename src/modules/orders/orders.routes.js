@@ -11,6 +11,7 @@ import { CartQuoteRepository } from '../cart-quote/cart-quote.repository.js'
 import { OrdersService } from './orders.service.js'
 import { OrdersController } from './orders.controller.js'
 import { PaymentSettingsService } from '../payment-settings/payment-settings.service.js'
+import { orderBalance } from '../partial-payment/order-balance.service.js'
 import { PlaceMobileOrderSchema, UpdateOrderStatusSchema, CreateFulfilmentTaskSchema, UpdateFulfilmentTaskSchema } from './orders.schema.js'
 
 export async function ordersRoutes(fastify) {
@@ -62,6 +63,34 @@ export async function ordersRoutes(fastify) {
     preHandler: [fastify.authenticate],
     handler: controller.getInvoice,
   })
+
+  // 1e. Pay the remaining balance of a part-paid order in the app (Razorpay or the Dealkr wallet).
+  // Own error mapping: the wallet shortfall and the courier amount must reach the app, and a payment-gateway outage
+  // (502/503) must show its own message rather than a generic one.
+  const balanceRoute = (fn) => async (request, reply) => {
+    try {
+      return { success: true, data: await fn(request.userId || request.user.id, request.params.orderId, request.body || {}) }
+    } catch (e) {
+      if (e?.statusCode && (e.statusCode < 500 || [502, 503].includes(e.statusCode)) && e.code) {
+        const extra = e.required != null ? { required: e.required, balance: e.balance, shortfall: e.shortfall } : e.courierCollects != null ? { courierCollects: e.courierCollects } : {}
+        return reply.code(e.statusCode).send({ success: false, message: e.message, code: e.code, ...extra })
+      }
+      throw e
+    }
+  }
+  const orderParams = { type: 'object', required: ['orderId'], properties: { orderId: { type: 'string', format: 'uuid' } } }
+  fastify.post('/:orderId/balance/razorpay/order', { preHandler: [fastify.authenticate], schema: { params: orderParams } },
+    balanceRoute((userId, orderId) => orderBalance.razorpayOrder(userId, orderId)))
+  fastify.post('/:orderId/balance/razorpay/verify', {
+    preHandler: [fastify.authenticate],
+    schema: { params: orderParams, body: { type: 'object', required: ['razorpayOrderId', 'razorpayPaymentId', 'razorpaySignature'], properties: { razorpayOrderId: { type: 'string', maxLength: 64 }, razorpayPaymentId: { type: 'string', maxLength: 64 }, razorpaySignature: { type: 'string', maxLength: 128 } }, additionalProperties: false } },
+  }, balanceRoute((userId, orderId, body) => orderBalance.razorpayVerify(userId, orderId, body)))
+  fastify.post('/:orderId/balance/razorpay/sync', {
+    preHandler: [fastify.authenticate],
+    schema: { params: orderParams, body: { type: 'object', required: ['razorpayOrderId'], properties: { razorpayOrderId: { type: 'string', maxLength: 64 } }, additionalProperties: false } },
+  }, balanceRoute((userId, orderId, body) => orderBalance.razorpaySync(userId, orderId, body.razorpayOrderId)))
+  fastify.post('/:orderId/balance/wallet', { preHandler: [fastify.authenticate], schema: { params: orderParams } },
+    balanceRoute((userId, orderId) => orderBalance.payWithWallet(userId, orderId)))
 
   // 2. Transition Order Status (17-State Machine)
   fastify.patch('/:orderId/status', {

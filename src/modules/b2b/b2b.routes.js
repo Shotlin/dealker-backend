@@ -1,6 +1,7 @@
 import { vendorShops, vendorShopFollow } from './vendor-shops.service.js'
 import { markPacked } from '../listing-units/units.service.js'
 import { b2b } from './b2b.service.js'
+import { remindBalance } from '../balance-reminders/balance-reminders.service.js'
 import { demandLeadGate } from './demand-lock.js'
 import { loadWholesaleCart, saveWholesaleCart } from './wholesale-cart.service.js'
 import { requireVendorScope } from '../../middlewares/vendor-scope.js'
@@ -131,6 +132,25 @@ export async function vendorB2bRoutes(fastify) {
     schema: { body: { type: 'object', properties: { packed: { type: 'boolean' } }, additionalProperties: false } },
   }, wrap(async (req) => ({ success: true, data: await markPacked(req.params.id, req.vendorId, req.params.unitNo, req.body?.packed !== false) })))
   fastify.get('/orders/:id', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2b.orderDetail(req.params.id, { vendorId: req.vendorId }) })))
+  // The seller nudges the buyer to pay the balance of a partial payment (one per 6 hours per order).
+  fastify.post('/orders/:id/remind-balance', {
+    preHandler: pre,
+    schema: { params: { type: 'object', properties: { id: uuid }, required: ['id'] } },
+  }, wrap(async (req) => ({ success: true, message: 'Reminder sent', data: await remindBalance('B2B', req.params.id, { sellerVendorId: req.vendorId }) })))
+  // The buyer pays the balance of a partial payment in the app (held in escrow, released to the seller with the advance).
+  const idParams = { type: 'object', properties: { id: uuid }, required: ['id'] }
+  fastify.post('/orders/:id/balance/razorpay/order', { preHandler: pre, schema: { params: idParams } },
+    wrap(async (req) => ({ success: true, data: await b2b.balanceRazorpayOrder(req.params.id, actor(req)) })))
+  fastify.post('/orders/:id/balance/razorpay/verify', {
+    preHandler: pre,
+    schema: { params: idParams, body: { type: 'object', required: ['razorpayOrderId', 'razorpayPaymentId', 'razorpaySignature'], properties: { razorpayOrderId: { type: 'string', maxLength: 64 }, razorpayPaymentId: { type: 'string', maxLength: 64 }, razorpaySignature: { type: 'string', maxLength: 128 } }, additionalProperties: false } },
+  }, wrap(async (req) => ({ success: true, data: await b2b.balanceRazorpayVerify(req.params.id, req.body, actor(req)) })))
+  fastify.post('/orders/:id/balance/razorpay/sync', {
+    preHandler: pre,
+    schema: { params: idParams, body: { type: 'object', required: ['razorpayOrderId'], properties: { razorpayOrderId: { type: 'string', maxLength: 64 } }, additionalProperties: false } },
+  }, wrap(async (req) => ({ success: true, data: await b2b.balanceRazorpaySync(req.params.id, req.body.razorpayOrderId, actor(req)) })))
+  fastify.post('/orders/:id/balance/wallet', { preHandler: pre, schema: { params: idParams } },
+    wrap(async (req) => ({ success: true, data: await b2b.payBalanceWallet(req.params.id, actor(req)) })))
   // The seller's own invoice for the order — required before packing / dispatching.
   fastify.post('/orders/:id/invoice', { preHandler: pre }, wrap(async (req) =>
     ({ success: true, data: await attachOrderInvoice('B2B_ORDER', req.params.id, req.vendorId, await readInvoiceUpload(req)) })))
@@ -203,6 +223,11 @@ export async function adminB2bRoutes(fastify) {
     schema: { body: { type: 'object', properties: { receivedQuantity: { type: 'integer', minimum: 0 }, ok: { type: 'boolean' }, balancePaid: { type: 'boolean' }, note: { type: 'string', maxLength: 1000 } } } },
   }, wrap(async (req) => { await b2b.receive(req.params.id, req.body || {}, actor(req)); return { success: true } }))
   fastify.get('/orders/:id', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2b.orderDetail(req.params.id, { isAdmin: true }) })))
+  // Admin nudges the buyer to pay the balance of a partial payment (one per 6 hours per order).
+  fastify.post('/orders/:id/remind-balance', {
+    preHandler: pre,
+    schema: { params: { type: 'object', properties: { id: uuid }, required: ['id'] } },
+  }, wrap(async (req) => ({ success: true, message: 'Reminder sent', data: await remindBalance('B2B', req.params.id, {}) })))
   fastify.post('/orders/:id/invoice', { preHandler: pre }, wrap(async (req) =>
     ({ success: true, data: await attachOrderInvoice('B2B_ORDER', req.params.id, null, await readInvoiceUpload(req)) })))
   fastify.get('/orders/:id/invoice', { preHandler: pre }, wrap(async (req, reply) =>

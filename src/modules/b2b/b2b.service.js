@@ -37,13 +37,21 @@ const orderAmount = (order, quantity, fromEnd = false) => {
   return sumDevicePrices(fromEnd ? order.device_prices.slice(-quantity) : order.device_prices.slice(0, quantity))
 }
 
-/** What escrow actually holds for an order: the advance when it was paid partially, else the full amount. */
-const paidShare = (order, quantity, fromEnd = false) => {
+/** The advance part of an order's money: the advance when it was paid partially, else the full amount. */
+const advanceShare = (order, quantity, fromEnd = false) => {
   const full = orderAmount(order, quantity, fromEnd)
   const adv = order.advance_amount == null ? null : Number(order.advance_amount)
   const sub = Number(order.subtotal)
   return adv != null && adv > 0 && adv < sub ? round2(full * adv / sub) : full
 }
+/** True when the buyer paid the balance inside the app (so Dealkr holds it too). DIRECT = paid to the seller outside the app. */
+const balanceInApp = (order) => ['RAZORPAY', 'WALLET'].includes(order.balance_paid_method)
+/** The balance part held in escrow (only when it was paid in the app). */
+const balanceShare = (order, quantity, fromEnd = false) =>
+  balanceInApp(order) ? round2(orderAmount(order, quantity, fromEnd) - advanceShare(order, quantity, fromEnd)) : 0
+/** What escrow actually holds for an order: the advance (+ the balance when it was paid in the app), else the full amount. */
+const paidShare = (order, quantity, fromEnd = false) => round2(advanceShare(order, quantity, fromEnd) + balanceShare(order, quantity, fromEnd))
+const BALANCE_PAYABLE_STATUSES = ['PAID', 'PACKED', 'DISPATCHED', 'DELIVERED']
 
 /** Advance per PENDING order from the listing's partial rule (no rule = pay the full amount). Map<orderId, advance>. */
 async function advances(db, orders) {
@@ -237,21 +245,39 @@ async function postSettlement(client, order, qty) {
 /** Money back to the buyer's WALLET when they paid from it, or back to the card / UPI / bank they paid with when it was Razorpay
  *  (admin-recorded offline payments move no money). */
 async function refundBuyer(client, order, units, tag) {
-  if (!order.payment_id || !order.buyer_vendor_id) return 0
-  const p = (await client.query(`SELECT method, reference FROM b2b_payments WHERE id=$1`, [order.payment_id])).rows[0]
-  const amount = paidShare(order, units, true)
-  if (!(amount > 0)) return 0
-  const key = `b2b:${order.id}:REFUND:${tag}`
-  if (p?.method === 'RAZORPAY') {
-    await refundOnline(p.reference, amount, key)
-    return amount
+  if (!order.buyer_vendor_id) return 0
+  let total = 0
+  if (order.payment_id) {
+    const p = (await client.query(`SELECT method, reference FROM b2b_payments WHERE id=$1`, [order.payment_id])).rows[0]
+    const amount = advanceShare(order, units, true)
+    if (amount > 0) {
+      const key = `b2b:${order.id}:REFUND:${tag}`
+      if (p?.method === 'RAZORPAY') {
+        await refundOnline(p.reference, amount, key)
+        total += amount
+      } else if (p?.method === 'WALLET') {
+        await lockSettlement(client, order.buyer_vendor_id)
+        await ledgerEntry(client, order.buyer_vendor_id, amount, {
+          reasonCode: 'B2B_REFUND', reason: `Refund · ${order.order_number}`, referenceId: order.id, key,
+        })
+        total += amount
+      }
+    }
   }
-  if (p?.method !== 'WALLET') return 0
-  await lockSettlement(client, order.buyer_vendor_id)
-  await ledgerEntry(client, order.buyer_vendor_id, amount, {
-    reasonCode: 'B2B_REFUND', reason: `Refund · ${order.order_number}`, referenceId: order.id, key,
-  })
-  return amount
+  // The balance the buyer paid in the app goes back the way it came (its own idempotency key).
+  const bal = balanceShare(order, units, true)
+  if (bal > 0) {
+    const key = `b2b:${order.id}:BALREFUND:${tag}`
+    if (order.balance_paid_method === 'RAZORPAY') await refundOnline(order.balance_payment_ref, bal, key)
+    else {
+      await lockSettlement(client, order.buyer_vendor_id)
+      await ledgerEntry(client, order.buyer_vendor_id, bal, {
+        reasonCode: 'B2B_REFUND', reason: `Balance refund · ${order.order_number}`, referenceId: order.id, key,
+      })
+    }
+    total += bal
+  }
+  return total
 }
 
 /** Razorpay refund of part of a payment. Idempotent per `key`, so a retry after a half-finished attempt never pays twice. */
@@ -1304,6 +1330,172 @@ export const b2b = {
     } catch (x) { await client.query('ROLLBACK').catch(() => {}); throw x } finally { client.release() }
   },
 
+  // ── Pay the balance of a partial payment in the app ──────────────────
+  /** Locks and checks the order the buyer wants to settle. `client` null = a plain read. */
+  async _balanceOrder(db, orderId, actor, { lock = false } = {}) {
+    const o = (await db.query(`SELECT * FROM b2b_orders WHERE id=$1 ${lock ? 'FOR UPDATE' : ''}`, [orderId])).rows[0]
+    if (!o || !o.buyer_vendor_id || o.buyer_vendor_id !== actor.vendorId) throw err(404, 'Order not found', 'NOT_FOUND')
+    this._assertBalancePayable(o)
+    return o
+  },
+
+  _assertBalancePayable(o) {
+    if (!(Number(o.balance_due) > 0) || o.balance_paid_at) throw err(409, 'There is no balance left to pay on this order.', 'NOTHING_DUE')
+    if (o.direct || o.payment_status !== 'ESCROW_HELD' || !BALANCE_PAYABLE_STATUSES.includes(o.status)) {
+      throw err(409, 'The balance cannot be paid for this order right now.', 'BALANCE_NOT_PAYABLE')
+    }
+  },
+
+  /** The one place an in-app balance payment becomes escrow (caller holds the order row lock and has run `_assertBalancePayable`). */
+  async _applyBalancePaid(client, o, method, ref, actor) {
+    const amount = round2(o.balance_due)
+    await client.query(`UPDATE b2b_orders SET balance_paid_at=NOW(), balance_paid_method=$2, balance_payment_ref=$3, updated_at=NOW() WHERE id=$1`, [o.id, method, ref])
+    await event(client, o.requirement_id, o.id, 'BALANCE_PAID', actor, `${inr(amount)} balance paid in the app (${method === 'WALLET' ? 'Dealkr wallet' : 'Razorpay'}) and held in escrow`)
+    await notifyVendors(client, [o.seller_vendor_id], 'Balance paid',
+      `Buyer paid the balance of ${inr(amount)} in the app for ${o.order_number}. It is released to you with the rest on delivery.`,
+      { orderId: o.id, kind: 'B2B_BALANCE_PAID' })
+    return amount
+  },
+
+  /** Pay the balance from the Dealkr wallet. Idempotent: a second call finds nothing due. */
+  async payBalanceWallet(orderId, actor) {
+    const client = await getClient()
+    try {
+      await client.query('BEGIN')
+      const o = await this._balanceOrder(client, orderId, actor, { lock: true })
+      const amount = round2(o.balance_due)
+      await lockSettlement(client, o.buyer_vendor_id)
+      const hold = (await client.query(`SELECT 1 FROM settlement_holds WHERE vendor_id=$1 AND is_active=TRUE LIMIT 1`, [o.buyer_vendor_id])).rows[0]
+      if (hold) throw err(409, 'Your wallet is on hold. Contact support.', 'WALLET_HOLD')
+      let balance = await ledgerBalance(client, o.buyer_vendor_id)
+      if (balance < amount) {
+        await pullWalletToLedger(client, o.buyer_vendor_id, round2(amount - Math.max(0, balance)), { key: `b2bbal:${orderId}`, description: `Balance for wholesale order ${o.order_number}` })
+        balance = await ledgerBalance(client, o.buyer_vendor_id)
+      }
+      if (balance < amount) {
+        throw err(402, `Not enough wallet balance — you need ${inr(amount)} and have ${inr(Math.max(0, balance))}.`, 'INSUFFICIENT_WALLET',
+          { required: amount, balance: Math.max(0, round2(balance)), shortfall: round2(amount - Math.max(0, balance)) })
+      }
+      const key = `b2bbal:${orderId}`
+      await ledgerEntry(client, o.buyer_vendor_id, -amount, {
+        reasonCode: 'B2B_PURCHASE', reason: `Balance held in escrow · ${o.order_number}`, referenceId: o.id, key, actorId: actor.userId || null,
+      })
+      await this._applyBalancePaid(client, o, 'WALLET', key, actor)
+      await commit(client)
+      return { orderId, balancePaid: true, amount }
+    } catch (x) { await client.query('ROLLBACK').catch(() => {}); throw x } finally { client.release() }
+  },
+
+  /** Start (or resume) a Razorpay Checkout for the balance of one order. `amount` is in rupees. */
+  async balanceRazorpayOrder(orderId, actor) {
+    if (!onlinePaymentsReady()) throw err(503, 'Online payments are not available right now', 'PAYMENTS_UNAVAILABLE')
+    const o = await this._balanceOrder({ query }, orderId, actor)
+    const amount = round2(o.balance_due)
+    let row = (await query(
+      `SELECT * FROM balance_razorpay_orders WHERE kind='B2B' AND order_id=$1 AND status='CREATED' AND amount=$2 ORDER BY created_at DESC LIMIT 1`, [orderId, amount])).rows[0]
+    if (!row) {
+      let rzp
+      try {
+        rzp = await razorpay.orders.create({
+          amount: paise(amount), currency: 'INR', receipt: `b2bbal-${Date.now()}`.slice(0, 40),
+          notes: { purpose: 'B2B_BALANCE', order_id: orderId, vendor_id: actor.vendorId, order_number: o.order_number },
+        })
+      } catch (e) {
+        logger.error({ err: e?.error || e?.message }, 'B2B balance Razorpay order creation failed')
+        throw err(502, 'Could not start the payment. Please try again.', 'PAYMENTS_UNAVAILABLE')
+      }
+      row = (await query(
+        `INSERT INTO balance_razorpay_orders (kind, order_id, payer_id, razorpay_order_id, amount) VALUES ('B2B',$1,$2,$3,$4) RETURNING *`,
+        [orderId, actor.vendorId, rzp.id, amount])).rows[0]
+    }
+    return { keyId: getRazorpayKeyId(), razorpayOrderId: row.razorpay_order_id, amount, amountPaise: paise(amount), currency: 'INR', orderNumber: o.order_number }
+  },
+
+  /** The app's Checkout callback for a balance payment: signature, then Razorpay itself, then escrow. */
+  async balanceRazorpayVerify(orderId, input = {}, actor) {
+    const rzpOrderId = String(input.razorpayOrderId || '').slice(0, 64); const paymentId = String(input.razorpayPaymentId || '').slice(0, 64)
+    const signature = String(input.razorpaySignature || '').slice(0, 128)
+    if (!rzpOrderId || !paymentId || !signature) throw err(422, 'Payment details are incomplete', 'VALIDATION_ERROR')
+    const row = (await query(`SELECT * FROM balance_razorpay_orders WHERE razorpay_order_id=$1 AND kind='B2B'`, [rzpOrderId])).rows[0]
+    if (!row || row.order_id !== orderId || row.payer_id !== actor.vendorId) throw err(404, 'Payment not found', 'NOT_FOUND')
+    const expected = crypto.createHmac('sha256', getRazorpayKeySecret()).update(`${rzpOrderId}|${paymentId}`).digest('hex')
+    if (!safeEqual(expected, signature)) {
+      logger.warn({ rzpOrderId }, 'B2B balance Razorpay: signature mismatch')
+      throw err(400, 'We could not verify this payment. If money was deducted it will be refunded automatically.', 'PAYMENT_VERIFICATION_FAILED')
+    }
+    await this.settleBalanceRazorpay(rzpOrderId, paymentId, 'APP_VERIFY')
+    return { orderId, balancePaid: true, amount: Number(row.amount) }
+  },
+
+  /** Recovery when the app never got the callback (and the webhook is late): ask Razorpay whether the balance was paid. */
+  async balanceRazorpaySync(orderId, razorpayOrderId, actor) {
+    const row = (await query(`SELECT * FROM balance_razorpay_orders WHERE razorpay_order_id=$1 AND kind='B2B'`, [String(razorpayOrderId || '')])).rows[0]
+    if (!row || row.order_id !== orderId || row.payer_id !== actor.vendorId) throw err(404, 'Payment not found', 'NOT_FOUND')
+    if (row.status !== 'PAID') {
+      let items = []
+      try { items = (await razorpay.orders.fetchPayments(row.razorpay_order_id))?.items || [] } catch { throw err(502, 'Could not check the payment. Please try again.', 'PAYMENTS_UNAVAILABLE') }
+      const hit = items.find((p) => ['captured', 'authorized'].includes(p.status))
+      if (!hit) throw err(409, 'No completed payment was found for this order yet', 'PAYMENT_NOT_COMPLETE')
+      await this.settleBalanceRazorpay(row.razorpay_order_id, hit.id, 'APP_SYNC')
+    }
+    return { orderId, balancePaid: true, amount: Number(row.amount) }
+  },
+
+  /** Webhook entry. False when the Razorpay order is not a B2B balance checkout. */
+  async completeBalanceByOrder(rzpOrderId, rzpPaymentId) {
+    const row = (await query(`SELECT 1 FROM balance_razorpay_orders WHERE razorpay_order_id=$1 AND kind='B2B'`, [rzpOrderId])).rows[0]
+    if (!row) return false
+    await this.settleBalanceRazorpay(rzpOrderId, rzpPaymentId, 'WEBHOOK')
+    return true
+  },
+
+  /** The one idempotent place a verified Razorpay balance payment becomes escrow. */
+  async settleBalanceRazorpay(rzpOrderId, paymentId, source) {
+    const pre = (await query(`SELECT * FROM balance_razorpay_orders WHERE razorpay_order_id=$1 AND kind='B2B'`, [rzpOrderId])).rows[0]
+    if (!pre) throw err(404, 'Payment not found', 'NOT_FOUND')
+    if (pre.status === 'PAID') return { skipped: true }
+    let pay
+    try {
+      pay = await razorpay.payments.fetch(paymentId)
+      if (pay.order_id !== rzpOrderId) throw err(400, 'This payment belongs to a different order', 'PAYMENT_VERIFICATION_FAILED')
+      if (Number(pay.amount) !== paise(pre.amount)) throw err(400, 'The paid amount does not match', 'AMOUNT_MISMATCH')
+      if (pay.status === 'authorized') pay = await razorpay.payments.capture(paymentId, paise(pre.amount), 'INR')
+    } catch (e) {
+      if (e?.statusCode && e.code) throw e
+      throw err(502, 'Could not confirm the payment with Razorpay. Please try again.', 'PAYMENTS_UNAVAILABLE')
+    }
+    if (pay.status !== 'captured') throw err(409, `The payment is ${pay.status}`, 'PAYMENT_NOT_COMPLETE')
+
+    const actor = { userId: null, vendorId: pre.payer_id, label: 'Razorpay' }
+    const client = await getClient()
+    let refundNeeded = null
+    try {
+      await client.query('BEGIN')
+      const row = (await client.query(`SELECT * FROM balance_razorpay_orders WHERE id=$1 FOR UPDATE`, [pre.id])).rows[0]
+      if (row.status === 'PAID') { await client.query('ROLLBACK'); return { skipped: true } }
+      const o = (await client.query(`SELECT * FROM b2b_orders WHERE id=$1 FOR UPDATE`, [row.order_id])).rows[0]
+      let ok = Boolean(o) && o.buyer_vendor_id === row.payer_id
+      if (ok) { try { this._assertBalancePayable(o) } catch { ok = false } }
+      if (ok && round2(o.balance_due) !== round2(row.amount)) ok = false
+      if (!ok) {
+        // The order changed since the Checkout started (balance paid another way, cancelled): hand the money straight back.
+        await client.query(`UPDATE balance_razorpay_orders SET status='FAILED', razorpay_payment_id=$2, note=$3, updated_at=NOW() WHERE id=$1`,
+          [row.id, paymentId, 'The balance was no longer due — refunded'])
+        refundNeeded = round2(row.amount)
+      } else {
+        await this._applyBalancePaid(client, o, 'RAZORPAY', paymentId, actor)
+        await client.query(`UPDATE balance_razorpay_orders SET status='PAID', razorpay_payment_id=$2, paid_at=NOW(), updated_at=NOW() WHERE id=$1`, [row.id, paymentId])
+        logger.info({ rzpOrderId, source, orderId: o.id }, 'B2B balance Razorpay payment settled')
+      }
+      await commit(client)
+    } catch (x) { await client.query('ROLLBACK').catch(() => {}); throw x } finally { client.release() }
+    if (refundNeeded != null) {
+      await refundOnline(paymentId, refundNeeded, `b2b-balance-unapplied:${paymentId}`)
+      throw err(409, 'This balance was no longer due, so the payment was returned to you.', 'BALANCE_NOT_APPLIED')
+    }
+    return { settled: true }
+  },
+
   // ── Buyer receipt → release or dispute ───────────────────────────────
   async receive(orderId, { receivedQuantity, ok = true, note, balancePaid = false }, actor) {
     const client = await getClient()
@@ -1317,9 +1509,12 @@ export const b2b = {
       if (got < 0 || got > o.quantity) throw err(400, 'Invalid received quantity', 'VALIDATION_ERROR')
       const owes = Number(o.balance_due) > 0 && !o.balance_paid_at
       if (owes && got === o.quantity && ok && !balancePaid) {
-        throw err(409, `Pay the seller the balance of ${inr(o.balance_due)} directly, then confirm — the advance is released after that.`, 'BALANCE_DUE', { balanceDue: Number(o.balance_due) })
+        throw err(409, `Pay the balance of ${inr(o.balance_due)} in the app (or tell us you paid the seller directly), then confirm.`, 'BALANCE_DUE', { balanceDue: Number(o.balance_due) })
       }
-      if (owes && got === o.quantity && ok) await client.query(`UPDATE b2b_orders SET balance_paid_at=NOW() WHERE id=$1`, [orderId])
+      if (owes && got === o.quantity && ok) {
+        await client.query(`UPDATE b2b_orders SET balance_paid_at=NOW(), balance_paid_method='DIRECT' WHERE id=$1`, [orderId])
+        o.balance_paid_method = 'DIRECT' // postSettlement below reads the same row
+      }
       await client.query(`UPDATE b2b_orders SET received_at=NOW(), received_quantity=$2, receipt_note=$3, updated_at=NOW() WHERE id=$1`, [orderId, got, note || null])
       if (got === o.quantity && ok) {
         const s = await postSettlement(client, o, o.quantity)
@@ -1510,7 +1705,7 @@ export const b2b = {
     const n = (x) => (x == null ? x : Number(x))
     const locked = vendorId && await demandFeesOn() ? await lockedOrders(rows) : new Set()
     const hide = (o) => (locked.has(o.id) ? { ...cleanOrderText(o), product_name: redactContacts(o.product_name), locked: true, seller_upi: null, direct_pay_reference: null, ...(role === 'selling' ? { buyer_name: HIDDEN_BUYER } : {}) } : o)
-    return { data: rows.map(hide).map((o) => ({ ...stripInvoicePath(o), unit_price: n(o.unit_price), subtotal: n(o.subtotal), commission_percent: n(o.commission_percent), commission_amount: n(o.commission_amount), seller_payable: n(o.seller_payable), released_amount: n(o.released_amount) })), pagination: { page: Number(page), limit: lim, total: cnt.rows[0].n } }
+    return { data: rows.map(hide).map((o) => ({ ...stripInvoicePath(o), unit_price: n(o.unit_price), subtotal: n(o.subtotal), commission_percent: n(o.commission_percent), commission_amount: n(o.commission_amount), seller_payable: n(o.seller_payable), released_amount: n(o.released_amount), advance_amount: n(o.advance_amount), balance_due: n(o.balance_due) })), pagination: { page: Number(page), limit: lim, total: cnt.rows[0].n } }
   },
 
   /** Order tracking: the order, its requirement, who the other party is (revealed once paid), payment and event trail. */
@@ -1541,7 +1736,7 @@ export const b2b = {
     }))
     return {
       devices,
-      order: { ...stripInvoicePath(locked ? { ...cleanOrderText(o), seller_upi: null, direct_pay_reference: null } : o), unit_price: n(o.unit_price), subtotal: n(o.subtotal), commission_percent: n(o.commission_percent), commission_amount: n(o.commission_amount), seller_payable: n(o.seller_payable), released_amount: n(o.released_amount) },
+      order: { ...stripInvoicePath(locked ? { ...cleanOrderText(o), seller_upi: null, direct_pay_reference: null } : o), unit_price: n(o.unit_price), subtotal: n(o.subtotal), commission_percent: n(o.commission_percent), commission_amount: n(o.commission_amount), seller_payable: n(o.seller_payable), released_amount: n(o.released_amount), advance_amount: n(o.advance_amount), balance_due: n(o.balance_due) },
       requirement: locked ? { ...cleanRequirement(num(r)), ...(isSeller ? { buyer_name: HIDDEN_BUYER } : {}) } : num(r),
       seller: { name: seller?.name, ...(paid && !isSeller ? { phone: seller?.phone, city: seller?.city, pincode: seller?.pincode, address: seller?.address } : { city: seller?.city }) },
       buyer: buyer ? { name: locked && isSeller ? HIDDEN_BUYER : buyer.name, ...(paid && !isBuyer ? { phone: buyer.phone } : {}) } : { name: 'Dealkr' },

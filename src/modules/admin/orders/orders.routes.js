@@ -67,6 +67,19 @@ export default async function adminOrdersRoutes(fastify) {
   fastify.get('/:id/razorpay-details', { schema: razorpayDetailsSchema, preHandler: adminAuthShopScoped }, ctrl.getRazorpayDetails.bind(ctrl))
   // Manual payment settlement (cash/UPI collected outside the rider app /
   // online-payment flow) — see AdminOrdersService#recordSettlement.
+  // Nudge the customer (and the seller) about an unpaid partial-payment balance — 1 per 6 hours per order.
+  fastify.post('/:id/remind-balance', {
+    schema: { tags: ['Admin Orders'], summary: 'Send a balance payment reminder', params: { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } } },
+    preHandler: adminAuthShopScoped,
+  }, async (request, reply) => {
+    try {
+      const { remindBalance } = await import('../../balance-reminders/balance-reminders.service.js')
+      const data = await remindBalance('B2C', request.params.id, { adminShopId: request.shopId ?? null })
+      return reply.send({ success: true, message: 'Reminder sent', data })
+    } catch (e) {
+      return reply.code(e.statusCode || 500).send({ success: false, message: e.message, code: e.code })
+    }
+  })
   fastify.get('/:id/settlements', { schema: settlementInfoSchema, preHandler: adminAuthShopScoped }, ctrl.getSettlementInfo.bind(ctrl))
   fastify.post('/:id/settlements', { schema: recordSettlementSchema, preHandler: adminAuthShopScoped }, ctrl.recordSettlement.bind(ctrl))
   fastify.post('/:id/settlements/:entryId/reverse', { schema: reverseSettlementSchema, preHandler: adminAuthShopScoped }, ctrl.reverseSettlement.bind(ctrl))

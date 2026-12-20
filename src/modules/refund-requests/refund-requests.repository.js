@@ -84,8 +84,8 @@ export class RefundRequestsRepository {
 
   async findPaymentForOrder(orderId) {
     const { rows: [p] } = await query(
-      `SELECT id, status, amount, razorpay_payment_id
-         FROM payments WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1`,
+      `SELECT id, status, amount, razorpay_payment_id, COALESCE(refund_amount, 0) AS refund_amount
+         FROM payments WHERE order_id = $1 AND COALESCE(metadata->>'purpose','') <> 'ORDER_BALANCE' ORDER BY created_at DESC LIMIT 1`,
       [orderId]
     )
     return p || null

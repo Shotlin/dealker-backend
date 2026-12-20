@@ -1,4 +1,5 @@
 import { hasPaidOnline } from '../../../utils/payment-state.js'
+import { balanceTotal, refundBalance } from '../../orders/balance-refund.js'
 import { notificationQueue, orderQueue } from '../../../config/bullmq.js'
 import { orderDelivered } from '../../../utils/live-alerts.js'
 import { logAdminActivity } from '../../../utils/activityLogger.js'
@@ -186,6 +187,21 @@ export class AdminOrdersService {
       quality_evidence: qualityEvidence,
       refund_request: refundRequest,
     }
+  }
+
+  /** Sends the in-app balance payment(s) of an order back the way they came (Razorpay → the card/UPI, wallet → the wallet). */
+  async _refundBalanceToOriginal(order, amount, reason) {
+    const { PaymentsService } = await import('../../payments/payments.service.js')
+    const { PaymentsRepository } = await import('../../payments/payments.repository.js')
+    const { AdminCustomersRepository } = await import('../customers/customers.repository.js')
+    const payments = new PaymentsService(new PaymentsRepository())
+    const customers = new AdminCustomersRepository()
+    try {
+      await refundBalance(order.id, amount, {
+        refundGateway: (id, a) => payments.refund(id, { amount: a, reason, markOrderRefunded: false }),
+        creditWallet: (a) => customers.creditWallet(order.customer_id, a, reason),
+      })
+    } catch (e) { throw { statusCode: 400, message: e.message || 'Refund of the balance payment failed' } }
   }
 
   async _latestRefundRequest(orderId) {
@@ -691,7 +707,9 @@ export class AdminOrdersService {
     }
 
     const payment = await this.repository.getOrderPayment(orderId)
-    const paidAmount = payment ? parseFloat(payment.amount) : paidSoFar(order)
+    // A balance the customer paid in the app (a second payment) is refunded with the rest.
+    const balancePaid = await balanceTotal(orderId)
+    const paidAmount = (payment ? parseFloat(payment.amount) : paidSoFar(order)) + balancePaid
     const hasGatewayPayment = !!(payment && payment.status === 'PAID' && payment.razorpay_payment_id)
     const refundAmount = paidAmount
 
@@ -710,6 +728,7 @@ export class AdminOrdersService {
       if (!result.success) {
         throw { statusCode: 400, message: result.message || 'Refund failed' }
       }
+      if (balancePaid > 0) await this._refundBalanceToOriginal(order, balancePaid, reason || `Refund for order ${order.order_number}`)
     } else if (refundTo === 'wallet') {
       const { AdminCustomersRepository } = await import('../customers/customers.repository.js')
       const customersRepo = new AdminCustomersRepository()
@@ -799,7 +818,8 @@ export class AdminOrdersService {
     let appliedRefundTo = 'none'
     if (refundTo && refundTo !== 'none' && hasPaidOnline(order.payment_status)) {
       const payment = await this.repository.getOrderPayment(orderId)
-      const paidAmount = payment ? parseFloat(payment.amount) : paidSoFar(order)
+      const balancePaid = await balanceTotal(orderId)
+      const paidAmount = (payment ? parseFloat(payment.amount) : paidSoFar(order)) + balancePaid
       const hasGatewayPayment = !!(payment && payment.status === 'PAID' && payment.razorpay_payment_id)
 
       if (refundTo === 'original' && hasGatewayPayment) {
@@ -809,6 +829,7 @@ export class AdminOrdersService {
           reason: reason || `Refund for cancelled order ${order.order_number}`,
         })
         if (result.success) {
+          if (balancePaid > 0) await this._refundBalanceToOriginal(order, balancePaid, reason || `Refund for cancelled order ${order.order_number}`)
           refundAmount = paidAmount
           appliedRefundTo = 'original'
         }

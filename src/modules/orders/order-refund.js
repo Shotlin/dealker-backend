@@ -21,7 +21,12 @@ const gatewayReady = () => Boolean(gatewayOverride || (razorpay && getRazorpayKe
 
 /** What the customer paid, split into wallet money and gateway money. */
 async function collected(client, order) {
-  const wallet = order.wallet_debited ? round2(order.wallet_amount) : 0
+  let wallet = order.wallet_debited ? round2(order.wallet_amount) : 0
+  // A balance paid from the wallet after checkout is its own PAID payments row (no Razorpay id).
+  const bal = await client.query(
+    `SELECT COALESCE(SUM(amount),0) AS paid FROM payments
+      WHERE order_id = $1 AND status IN ('PAID','REFUNDED') AND method = 'WALLET' AND metadata->>'purpose' = 'ORDER_BALANCE'`, [order.id])
+  wallet = round2(wallet + Number(bal.rows[0].paid))
   const { rows } = await client.query(
     `SELECT COALESCE(SUM(amount),0) AS paid FROM payments
       WHERE order_id = $1 AND status IN ('PAID','CAPTURED','REFUNDED') AND razorpay_payment_id IS NOT NULL`, [order.id])
@@ -96,29 +101,46 @@ async function creditWallet(row) {
 
 async function sendToGateway(row) {
   if (!gatewayReady()) throw new Error('Online payments are not configured')
-  const { rows: [p] } = await query(
+  // An order can have several online payments (the advance, then the balance paid later): spread the refund over them.
+  const { rows: pays } = await query(
     `SELECT id, razorpay_payment_id, amount, COALESCE(refund_amount,0) AS refunded FROM payments
       WHERE order_id = $1 AND status IN ('PAID','CAPTURED','REFUNDED') AND razorpay_payment_id IS NOT NULL
-      ORDER BY created_at DESC LIMIT 1`, [row.order_id])
-  if (!p) throw new Error('No online payment found for this order')
-  let refundId = null
-  // A retry after a half-finished attempt must never pay twice: look for our key on Razorpay first.
-  try {
-    const have = await gw().payments.fetchMultipleRefund(p.razorpay_payment_id)
-    refundId = (have?.items || []).find((x) => x.notes?.key === row.refund_key)?.id || null
-  } catch (e) { logger.warn({ err: e?.error || e?.message }, 'could not list existing refunds — trying to refund') }
-  if (!refundId) {
-    const r = await gw().payments.refund(p.razorpay_payment_id, {
-      amount: paise(row.amount), speed: 'normal', notes: { key: row.refund_key, kind: 'ORDER_CANCEL', reason: String(row.reason || '').slice(0, 100) },
-    })
-    refundId = r.id
+      ORDER BY created_at DESC`, [row.order_id])
+  if (!pays.length) throw new Error('No online payment found for this order')
+  let left = round2(row.amount)
+  let lastRefundId = null
+  for (const p of pays) {
+    if (!(left > 0)) break
+    // A retry after a half-finished attempt must never pay twice: look for our key on Razorpay first.
+    let have = null
+    try {
+      have = ((await gw().payments.fetchMultipleRefund(p.razorpay_payment_id))?.items || []).find((x) => x.notes?.key === row.refund_key) || null
+    } catch (e) { logger.warn({ err: e?.error || e?.message }, 'could not list existing refunds — trying to refund') }
+    let take
+    if (have) {
+      take = round2(Number(have.amount) / 100)
+      lastRefundId = have.id
+      await query(
+        `UPDATE payments SET refund_id = $2, refund_amount = GREATEST(COALESCE(refund_amount,0), $3), refund_status = 'PROCESSED',
+                status = CASE WHEN GREATEST(COALESCE(refund_amount,0), $3) >= amount THEN 'REFUNDED' ELSE status END, updated_at = NOW() WHERE id = $1`,
+        [p.id, have.id, take])
+    } else {
+      take = Math.min(round2(Number(p.amount) - Number(p.refunded)), left)
+      if (!(take > 0)) continue
+      const r = await gw().payments.refund(p.razorpay_payment_id, {
+        amount: paise(take), speed: 'normal', notes: { key: row.refund_key, kind: 'ORDER_CANCEL', reason: String(row.reason || '').slice(0, 100) },
+      })
+      lastRefundId = r.id
+      const total = round2(Number(p.refunded) + take)
+      await query(
+        `UPDATE payments SET refund_id = $2, refund_amount = $3, refund_status = 'PROCESSED',
+                status = CASE WHEN $3 >= amount THEN 'REFUNDED' ELSE status END, updated_at = NOW() WHERE id = $1`,
+        [p.id, r.id, total])
+    }
+    left = round2(left - take)
   }
-  const total = round2(Number(p.refunded) + Number(row.amount))
-  await query(
-    `UPDATE payments SET refund_id = $2, refund_amount = $3, refund_status = 'PROCESSED',
-            status = CASE WHEN $3 >= amount THEN 'REFUNDED' ELSE status END, updated_at = NOW() WHERE id = $1`,
-    [p.id, refundId, total])
-  await query(`UPDATE order_cancel_refunds SET status='DONE', reference=$2, done_at=NOW(), updated_at=NOW(), attempts=attempts+1 WHERE id=$1`, [row.id, refundId])
+  if (left > 0) throw new Error(`Could not refund ${left} of ${round2(row.amount)} — the online payments hold less than that`)
+  await query(`UPDATE order_cancel_refunds SET status='DONE', reference=$2, done_at=NOW(), updated_at=NOW(), attempts=attempts+1 WHERE id=$1`, [row.id, lastRefundId])
 }
 
 async function processRow(row) {

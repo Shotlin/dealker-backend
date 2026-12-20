@@ -1,4 +1,5 @@
 import { logAdminActivity } from '../../utils/activityLogger.js'
+import { balanceTotal, refundBalance } from '../orders/balance-refund.js'
 import { logger } from '../../config/logger.js'
 import { RefundRequestsRepository } from './refund-requests.repository.js'
 import { publishOrderStatus, publishRefundStatus } from '../orders/order-events.js'
@@ -373,13 +374,30 @@ export class RefundRequestsService {
     let reference = null
     try {
       if (destination === 'RAZORPAY') {
-        const result = await (await this.#payments()).refund(payment.id, {
-          amount,
-          reason: `Refund request ${claimed.id}: ${claimed.reason}`.slice(0, 250),
-          markOrderRefunded: false, // order status is set below, with audit history
-        })
-        if (!result.success) throw fail(result.message || 'Razorpay refund failed', 'GATEWAY_REFUND_FAILED')
+        const reason = `Refund request ${claimed.id}: ${claimed.reason}`.slice(0, 250)
+        const balance = await balanceTotal(order.id)
+        // The customer also paid a balance in the app: refund the checkout payment first, then the balance payment(s).
+        const mainPart = balance > 0 ? Math.min(amount, Math.max(0, money(Number(payment.amount) - Number(payment.refund_amount || 0)))) : amount
+        let result = { success: true, refundId: null }
+        if (mainPart > 0) {
+          result = await (await this.#payments()).refund(payment.id, {
+            amount: mainPart,
+            reason,
+            markOrderRefunded: false, // order status is set below, with audit history
+          })
+          if (!result.success) throw fail(result.message || 'Razorpay refund failed', 'GATEWAY_REFUND_FAILED')
+        }
         reference = result.refundId || null
+        if (balance > 0 && money(amount - mainPart) > 0) {
+          const payments = await this.#payments(); const customers = await this.#customers()
+          try {
+            await refundBalance(order.id, money(amount - mainPart), {
+              refundGateway: (id, a) => payments.refund(id, { amount: a, reason, markOrderRefunded: false }),
+              creditWallet: (a) => customers.creditWallet(claimed.customer_id, a, `Refund for order ${order.order_number} (request ${claimed.id})`),
+            })
+          } catch (e) { throw fail(e.message || 'Razorpay refund failed', 'GATEWAY_REFUND_FAILED') }
+          reference = reference || `balance:${claimed.id}`
+        }
       } else {
         await (await this.#customers()).creditWallet(
           claimed.customer_id,

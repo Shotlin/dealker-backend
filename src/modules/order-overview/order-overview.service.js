@@ -74,7 +74,7 @@ export const orderOverview = {
     const events = shipIds.length ? (await query(`SELECT * FROM shipment_events WHERE shipment_id = ANY($1) ORDER BY occurred_at`, [shipIds])).rows : []
 
     const history = (await query(`SELECT h.*, u.name AS actor FROM order_status_history h LEFT JOIN users u ON u.id = h.changed_by WHERE h.order_id = $1 ORDER BY h.changed_at`, [orderId])).rows
-    const payment = (await query(`SELECT * FROM payments WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1`, [orderId])).rows[0] ?? null
+    const payment = (await query(`SELECT * FROM payments WHERE order_id = $1 AND COALESCE(metadata->>'purpose','') <> 'ORDER_BALANCE' ORDER BY created_at DESC LIMIT 1`, [orderId])).rows[0] ?? null
     const coupon = o.coupon_code ? (await query(`SELECT code, description, discount_type, discount_value, max_discount, min_order_amount, coupon_type, absorber FROM coupons WHERE code = $1`, [o.coupon_code])).rows[0] ?? null : null
     const cashback = (await query(`SELECT amount, status, credit_trigger, source_type, created_at, credited_at FROM cashback_transactions WHERE order_id = $1 ORDER BY created_at`, [orderId])).rows
     const refunds = (await query(
@@ -264,8 +264,9 @@ export const shipmentTracking = {
       await assertPackingProof('seller', sellerOrderId, client)
       const dupe = await client.query(`SELECT 1 FROM shipments WHERE seller_order_id = $1 AND status NOT IN ('CANCELLED','FAILED')`, [sellerOrderId])
       if (dupe.rows[0]) throw err(409, 'This parcel already has a shipment', 'DUPLICATE')
-      const ord = (await client.query(`SELECT payment_method, payment_plan, total_payable, advance_amount FROM orders WHERE id = $1`, [orderId])).rows[0]
-      const toCollect = ord.payment_method === 'COD' ? Number(ord.total_payable) : ord.payment_plan === 'PARTIAL' ? Math.max(0, Number(ord.total_payable) - Number(ord.advance_amount || 0)) : 0
+      const ord = (await client.query(`SELECT payment_method, payment_plan, payment_status, total_payable, advance_amount, amount_due FROM orders WHERE id = $1`, [orderId])).rows[0]
+      // A part-paid order whose balance was paid in the app is prepaid: nothing to collect.
+      const toCollect = ord.payment_method === 'COD' ? Number(ord.total_payable) : ord.payment_plan === 'PARTIAL' ? (ord.payment_status === 'PAID' ? 0 : Math.max(0, Number(ord.total_payable) - Number(ord.advance_amount || 0))) : 0
       const sh = (await client.query(
         `INSERT INTO shipments (seller_order_id, provider, provider_order_id, awb, courier_name, shipping_charge, cod_amount, status, provider_status, estimated_delivery, tracking_url)
          VALUES ($1,$2,$3,$4,$5,$6,$7,'PICKUP_SCHEDULED','PICKUP_SCHEDULED',$8,$9) RETURNING id`,
