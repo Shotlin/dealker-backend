@@ -29,6 +29,29 @@ export class DelhiveryError extends Error {
   }
 }
 
+/**
+ * Delhivery names the reason under different keys ({ rmk }, { error: { message } }, { prepaid: "…wallet…" }, { pickup_date: ["…"] }),
+ * so fall back to whatever text the answer holds.
+ */
+export function delhiveryReason(data) {
+  const text = (v) => {
+    if (typeof v === 'string') return v.trim()
+    if (Array.isArray(v)) return v.map(text).filter(Boolean).join('; ')
+    if (v && typeof v === 'object') return text(v.message ?? Object.values(v))
+    return ''
+  }
+  const reason = text(data?.rmk) || text(data?.error) || text(data?.message) || text(data?.detail) || text(data?.prepaid) || (data?.raw ? '' : text(data))
+  return walletReason(reason) || reason
+}
+
+/** Wallet problems get words that say what to do (the wallet belongs to the platform, not the vendor). */
+export function walletReason(reason) {
+  const low = /wallet balance is\s*(-?[\d.]+).*?less than\s*([\d.]*\d)/i.exec(reason)
+  if (low) return `The Delhivery wallet has only ₹${low[1]}; Delhivery needs at least ₹${Math.round(Number(low[2]))}. Ask the Dealkr team to recharge it, then try again.`
+  if (/insufficient balance/i.test(reason)) return 'The Delhivery wallet does not have enough money for this shipment. Ask the Dealkr team to recharge it, then try again.'
+  return null
+}
+
 export class DelhiveryClient {
   constructor({ token, mode = 'TEST', fetchImpl = globalThis.fetch } = {}) {
     if (!token) throw new DelhiveryError('Delhivery API token is not set')
@@ -57,7 +80,7 @@ export class DelhiveryClient {
     try { data = text ? JSON.parse(text) : null } catch { data = { raw: text } }
     if (res.status === 401 || res.status === 403) throw new DelhiveryError('Delhivery rejected the API token', { status: res.status, body: data })
     if (!res.ok) {
-      const msg = data?.rmk || data?.error || data?.message || data?.detail || `Delhivery returned ${res.status}`
+      const msg = delhiveryReason(data) || `Delhivery returned ${res.status}`
       throw new DelhiveryError(String(msg).slice(0, 300), { status: res.status, body: data })
     }
     return data
@@ -94,7 +117,7 @@ export class DelhiveryClient {
     const pkg = data?.packages?.[0]
     if (!pkg || String(pkg.status).toLowerCase() !== 'success' || !pkg.waybill) {
       const why = (Array.isArray(pkg?.remarks) ? pkg.remarks.join('; ') : pkg?.remarks) || data?.rmk || 'Delhivery did not create the shipment'
-      throw new DelhiveryError(String(why).slice(0, 300), { body: data })
+      throw new DelhiveryError(String(walletReason(why) || why).slice(0, 300), { body: data })
     }
     return { awb: String(pkg.waybill), refnum: pkg.refnum || null, raw: data }
   }

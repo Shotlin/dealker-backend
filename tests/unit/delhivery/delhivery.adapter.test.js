@@ -1,3 +1,4 @@
+import { delhiveryReason } from '../../../src/modules/shipping/providers/delhivery.client.js'
 import { describe, it, expect, vi } from 'vitest'
 import { DelhiveryClient, DelhiveryError } from '../../../src/modules/shipping/providers/delhivery.client.js'
 import Adapter, { mapDelhiveryStatus } from '../../../src/modules/shipping/providers/delhivery.adapter.js'
@@ -140,5 +141,19 @@ describe('DelhiveryAdapter', () => {
       .toEqual({ awb: '55', status: 'DELIVERED', providerStatus: 'Delivered', note: 'ok', location: 'Pune' })
     expect(a.normalizeWebhook({ hello: 1 })).toBeNull()
     expect(a.normalizeWebhook({ Shipment: { AWB: '9', Status: { Status: 'DTO' } } }, { reverse: true })).toMatchObject({ status: 'DELIVERED', providerStatus: 'Delivered' })
+  })
+})
+
+describe('the reason Delhivery gives', () => {
+  it('turns the low-wallet answer into what to do', () => {
+    expect(delhiveryReason({ prepaid: 'Client wallet balance is 423.69 which is less than 500.0' }))
+      .toBe('The Delhivery wallet has only ₹423.69; Delhivery needs at least ₹500. Ask the Dealkr team to recharge it, then try again.')
+    expect(delhiveryReason({ rmk: "Prepaid client manifest charge API failed due to insufficient balance" })).toMatch(/recharge/)
+  })
+  it('reads other shapes, never "[object Object]"', () => {
+    expect(delhiveryReason({ error: { code: 1, message: 'Bad date' } })).toBe('Bad date')
+    expect(delhiveryReason({ pickup_date: ['Date is in the past'] })).toBe('Date is in the past')
+    expect(delhiveryReason({ raw: '<html>' })).toBe('')
+    expect(delhiveryReason(null)).toBe('')
   })
 })
