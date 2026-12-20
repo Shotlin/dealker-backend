@@ -31,9 +31,9 @@ const bodySchema = {
     videoUrl: { type: ['string', 'null'], maxLength: 2048 }, vendorQc: { type: ['object', 'null'] },
     highlights: { type: ['array', 'null'], items: { type: 'string', maxLength: 120 }, maxItems: 6 },
     unitQc: { type: 'array', maxItems: 500, items: { type: 'object' } }, unitImeis: { type: 'array', maxItems: 500, items: { type: ['string', 'null'] } },
-    // Purchase invoice (NEW devices: listing level) and, for used phones, one invoice + one visual checklist per device.
+    // Optional purchase invoice (NEW devices: listing level; used phones: per device, null where none) and one visual checklist per device.
     invoiceId: { type: 'string', format: 'uuid' },
-    unitInvoiceIds: { type: 'array', maxItems: 500, items: { type: 'string', format: 'uuid' } },
+    unitInvoiceIds: { type: 'array', maxItems: 500, items: { type: ['string', 'null'], format: 'uuid' } },
     // `answers` has no declared properties on purpose: the answers are validated against the checklist and a declared
     // sub-schema would make the server's removeAdditional strip them.
     unitChecklists: { type: 'array', maxItems: 500, items: { type: 'object', properties: { answers: { type: 'object' }, batteryHealth: { type: 'integer', minimum: 1, maximum: 100 }, notes: { type: 'string', maxLength: 300 } } } },

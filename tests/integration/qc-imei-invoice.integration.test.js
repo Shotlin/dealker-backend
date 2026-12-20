@@ -83,12 +83,11 @@ d('QC + IMEI + invoice at listing / auction time (real database)', () => {
   // ── listings ───────────────────────────────────────────────────────────
 
   describe('vendor listings', () => {
-    it('a used phone needs an IMEI, an invoice and a visual checklist for every device; with them the units carry everything', async () => {
+    it('a used phone needs an IMEI and a visual checklist for every device (invoice optional); with them the units carry everything', async () => {
       const bare = base({ condition: 'USED_GOOD', conditionNotes: 'Light scratches', stock: 2 })
-      await expect(listings.create(bare, vscope())).rejects.toMatchObject({ code: 'VALIDATION_ERROR', message: /visual QC.*IMEI.*invoice/s })
+      await expect(listings.create(bare, vscope())).rejects.toMatchObject({ code: 'VALIDATION_ERROR', message: /visual QC.*IMEI/s })
       const f = await usedPhoneFields(U.seller.id, 2, 88)
       await expect(listings.create({ ...bare, ...f, unitImeis: ['123456789012345', f.unitImeis[1]] }, vscope())).rejects.toMatchObject({ message: /IMEI/ })
-      await expect(listings.create({ ...bare, ...f, unitInvoiceIds: [f.unitInvoiceIds[0], null] }, vscope())).rejects.toMatchObject({ message: /invoice/ })
 
       const l = await listings.create({ ...bare, ...f }, vscope())
       const rows = (await q('SELECT unit_no, imei, invoice_id, checklist, qc, qc_score, battery_health, auto_filled FROM listing_units WHERE shop_product_id = $1 ORDER BY unit_no', [l.id])).rows
@@ -113,13 +112,35 @@ d('QC + IMEI + invoice at listing / auction time (real database)', () => {
       await expect(listings.create({ ...bare, ...locked }, vscope())).rejects.toMatchObject({ statusCode: 422, code: 'DEVICE_LOCKED' })
     })
 
+    it('a used phone can be listed with no invoice, or an invoice for only some devices (also over HTTP)', async () => {
+      const bare = base({ condition: 'USED_GOOD', conditionNotes: 'Light scratches', stock: 2 })
+      const f = await usedPhoneFields(U.seller.id, 2)
+      const { unitInvoiceIds, ...none } = f
+      const a = await listings.create({ ...bare, ...none }, vscope())
+      expect((await q('SELECT COUNT(invoice_id)::int n FROM listing_units WHERE shop_product_id = $1', [a.id])).rows[0].n).toBe(0)
+      const g = await usedPhoneFields(U.seller.id, 2)
+      const r = await http('POST', '/api/v1/vendor/listings', U.seller, { ...bare, ...g, name: 'Some bills ' + rand(), unitInvoiceIds: [null, g.unitInvoiceIds[0]] })
+      expect(r.status, JSON.stringify(r.body)).toBe(201)
+      const rows = (await q('SELECT invoice_id FROM listing_units WHERE shop_product_id = $1 ORDER BY unit_no', [r.data.id])).rows
+      expect(rows.map((x) => x.invoice_id)).toEqual([null, g.unitInvoiceIds[0]])
+    })
+
+    it('editing the details of a rejected listing sends it back for review; new cannot become used', async () => {
+      const l = await listings.create(base({ name: 'Wrong name ' + rand() }), vscope())
+      await listings.reject(l.id, 'model name', U.admin.id)
+      const e = await http('PATCH', `/api/v1/vendor/listings/${l.id}`, U.seller, { specifications: { product_type: 'mobile', model: 'iPhone 11', storage: '64GB' } })
+      expect(e.status, JSON.stringify(e.body)).toBe(200)
+      expect(e.data).toMatchObject({ approval_status: 'PENDING', rejection_reason: null, specifications: { model: 'iPhone 11' } })
+      await expect(listings.update(l.id, { condition: 'USED_GOOD' }, vscope())).rejects.toMatchObject({ statusCode: 422, code: 'CONDITION_LOCKED' })
+    })
+
     it("an invoice must be the vendor's own", async () => {
       const foreign = await makeInvoice(U.other.id)
       await expect(listings.create(base({ invoiceId: foreign }), vscope())).rejects.toMatchObject({ code: 'INVALID_INVOICE' })
     })
 
-    it('a NEW device needs a listing invoice (no IMEI, no QC); accessories and admins are exempt', async () => {
-      await expect(listings.create(base(), vscope())).rejects.toMatchObject({ message: /purchase invoice/ })
+    it('a NEW device takes an optional listing invoice (no IMEI, no QC)', async () => {
+      expect((await listings.create(base({ name: 'No bill ' + rand() }), vscope())).invoice_id).toBeNull()
       const inv = await makeInvoice(U.seller.id)
       const l = await listings.create(base({ invoiceId: inv }), vscope())
       expect(l.invoice_id).toBe(inv)
@@ -132,10 +153,10 @@ d('QC + IMEI + invoice at listing / auction time (real database)', () => {
       await expect(listings.create(base({ condition: 'USED_GOOD', conditionNotes: 'Used', stock: 1, unitQc: [qc] }), { vendorId: null, actorId: U.admin.id })).resolves.toBeTruthy()
     })
 
-    it('other used devices (laptop) keep the simple per-device QC and need a listing invoice', async () => {
+    it('other used devices (laptop) keep the simple per-device QC; the listing invoice is optional', async () => {
       const qc = units.defaultQc({ condition: 'USED_GOOD', productType: 'laptop' })
       const lap = base({ name: 'Laptop ' + rand(), specifications: { product_type: 'laptop' }, condition: 'USED_GOOD', conditionNotes: 'Used', stock: 1, unitQc: [qc] })
-      await expect(listings.create(lap, vscope())).rejects.toMatchObject({ message: /purchase invoice/ })
+      await expect(listings.create({ ...lap, name: 'Laptop ' + rand() }, vscope())).resolves.toBeTruthy()
       await expect(listings.create({ ...lap, invoiceId: await makeInvoice(U.seller.id) }, vscope())).resolves.toBeTruthy()
     })
   })

@@ -200,17 +200,13 @@ export const listingsService = {
         if (!Array.isArray(lists) || lists.length !== stock) e.push(`Run the visual QC for every device — ${n} need a checklist each`)
         const ims = input.unitImeis
         if (!Array.isArray(ims) || ims.length !== stock || ims.some((x) => !isValidImei(x))) e.push(`Enter a valid 15-digit IMEI for every device — ${n}`)
-        const ids = input.unitInvoiceIds
-        if (!Array.isArray(ids) || ids.length !== stock || ids.some((x) => !x)) e.push(`Upload the purchase invoice for every device — ${n}`)
       } else if (Array.isArray(lists) && lists.length) {
         if (lists.length !== stock) e.push(`Run the visual QC for every device — ${n} need a checklist each`)
       } else {
         const q = input.unitQc
         if (!Array.isArray(q) || q.length !== stock) e.push(`Complete the QC for every device — ${n} need a QC report each`)
       }
-      if (kind === 'DEVICE' && vendor && !input.invoiceId) e.push('Upload the purchase invoice of this device')
     }
-    if (cond === 'NEW' && !partial && vendor && kind !== 'ACCESSORY' && !input.invoiceId) e.push('Upload the purchase invoice of this device')
     if (Array.isArray(input.unitImeis) && input.unitImeis.some((x) => x && !isValidImei(x))) e.push('One of the IMEI numbers is not valid')
     if (!partial) this.checkChannels(input, e)
     else if (input.sellB2c === false && input.sellB2b === false) e.push('Choose at least one sales channel (B2B or B2C)')
@@ -310,9 +306,13 @@ export const listingsService = {
   async update(id, input, scope) {
     this.validate(input, { partial: true })
     const cur = await this.detail(id, scope)
-    const contentKeys = ['name', 'description', 'images', 'condition', 'conditionNotes', 'usageDuration', 'warrantyInfo', 'accessoriesIncluded', 'batteryHealth', 'categoryId', 'brand', 'serialNumber', 'imei', 'highlights']
+    const contentKeys = ['name', 'description', 'images', 'condition', 'conditionNotes', 'usageDuration', 'warrantyInfo', 'accessoriesIncluded', 'batteryHealth', 'categoryId', 'brand', 'serialNumber', 'imei', 'highlights', 'specifications']
     const contentChanged = contentKeys.some((k) => input[k] !== undefined)
     const cond = input.condition ?? cur.condition
+    // New and not-new stock are checked differently (IMEI and visual QC per device), so an edit cannot cross that line.
+    if (scope.vendorId && (cond === 'NEW') !== (cur.condition === 'NEW')) {
+      throw err(422, 'A new product cannot be changed to used (or used to new). Delete it and add it again.', 'CONDITION_LOCKED')
+    }
     const merged = {
       sellB2c: input.sellB2c ?? cur.sell_b2c, sellB2b: input.sellB2b ?? cur.sell_b2b,
       price: input.price ?? cur.selling_price, mrp: input.mrp !== undefined ? input.mrp : cur.mrp,
