@@ -110,11 +110,14 @@ export default async function adminRefundRequestRoutes(fastify) {
           refundedGross = rows.reduce((t, x) => t + Number(x.subtotal), 0)
         }
         if (!refundedGross || !so.vendor_id) continue
-        // Take back what this parcel actually earned (sale − seller discount + Dealkr-paid discount − commission − charges −
-        // delivery), in proportion to the refunded goods. The old `gross × (1 − rate)` ignored discounts and charges, so a
+        // Take back what the goods on this parcel actually earned (sale − seller discount + Dealkr-paid discount − commission −
+        // charges), in proportion to the refunded goods. A delivery charge is deducted only if the ledger really deducted it
+        // (parcels posted before delivery stopped being charged to sellers). The old `gross × (1 − rate)` ignored discounts and charges, so a
         // parcel with a seller coupon lost more than it was ever credited.
+        const charged = -Number((await client.query(
+          `SELECT COALESCE(SUM(amount), 0) AS a FROM settlement_ledger WHERE seller_order_id = $1 AND entry_type = 'LOGISTICS'`, [so.id])).rows[0].a)
         const parcelNet = Number(so.item_subtotal) - Number(so.seller_discount || 0) + Number(so.platform_discount || 0)
-          - Number(so.commission_amount || 0) - Number(so.platform_charge || 0) - Number(so.fee_tax_amount || 0) - Number(so.shipping_charge || 0)
+          - Number(so.commission_amount || 0) - Number(so.platform_charge || 0) - Number(so.fee_tax_amount || 0) - charged
         const share = Number(so.item_subtotal) > 0 ? Math.min(1, refundedGross / Number(so.item_subtotal)) : 1
         const net = Math.round(Math.max(0, parcelNet) * share * 100) / 100
         const full = Math.abs(refundedGross - Number(so.item_subtotal)) < 0.01

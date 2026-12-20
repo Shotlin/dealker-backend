@@ -216,6 +216,29 @@ d('commission & vendor wallet money paths (real database)', () => {
     expect((await q(`SELECT commission_status FROM deal_charges WHERE section = 'PRODUCT' AND deal_id = $1`, [so.id])).rows[0].commission_status).toBe('WAIVED')
   })
 
+  // ── Delivery charge ───────────────────────────────────────────────────
+
+  it('the delivery charge is never taken from the seller: they get it when they delivered, Dealkr keeps it for a courier', async () => {
+    for (const [provider, earned] of [['SELF', 1179], ['SHIPROCKET', 980]]) {
+      const V = await mkVendor(`MP Delivery ${provider}`)
+      const no = `MP${rand()}`
+      const o = (await q(`INSERT INTO orders (order_number, customer_id, items, subtotal, total_payable, delivery_address, status, payment_method, payment_status, is_marketplace)
+        VALUES ($1,$2,'[]',1000,1199,'{"pincode":"700001"}','DELIVERED','ONLINE','PAID',TRUE) RETURNING id`, [no, T.cust])).rows[0]
+      const so = (await q(`INSERT INTO seller_orders (order_id, seller_order_number, vendor_id, shop_id, status, item_subtotal, commission_rate, commission_amount, shipping_charge, payable_to_seller, delivered_at)
+        VALUES ($1,$2,$3,$4,'DELIVERED',1000,2,20,199,980,NOW()) RETURNING id`, [o.id, `${no}-S1`, V.vendorId, V.shopId])).rows[0]
+      await q(`INSERT INTO shipments (seller_order_id, provider, status) VALUES ($1,$2,'DELIVERED')`, [so.id, provider])
+      await settlements.postSellerOrderEntries(so.id)
+      await settlements.postSellerOrderEntries(so.id) // a re-run adds nothing
+      expect(await ledger(V.vendorId), provider).toBe(earned)
+      expect(Number((await q(`SELECT payable_to_seller FROM seller_orders WHERE id = $1`, [so.id])).rows[0].payable_to_seller)).toBe(earned)
+      // a refund takes back the goods' earnings only; the seller keeps the pay for a delivery they made
+      const rr = (await q(`INSERT INTO refund_requests (order_id, customer_id, scope, reason, refund_destination, computed_amount, status)
+        VALUES ($1,$2,'FULL_ORDER','Damaged','WALLET',1000,'PENDING') RETURNING id`, [o.id, T.cust])).rows[0].id
+      expect((await call('POST', `/admin/refund-requests/${rr}/approve`, T.admin.token, { refundTo: 'wallet' })).status).toBe(200)
+      expect(await ledger(V.vendorId), provider).toBe(earned - 980)
+    }
+  })
+
   // ── Repairs ───────────────────────────────────────────────────────────
 
   async function repair(V, { withCharge, inApp = 1000, legacyCommission = null }) {
