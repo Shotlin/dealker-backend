@@ -1,7 +1,7 @@
 import { vendorShops, vendorShopFollow } from './vendor-shops.service.js'
 import { markPacked } from '../listing-units/units.service.js'
 import { b2b } from './b2b.service.js'
-import { b2bHomeAds } from './home-ads.js'
+import { b2bSectionProducts } from './home-ads.js'
 import { remindBalance } from '../balance-reminders/balance-reminders.service.js'
 import { demandLeadGate } from './demand-lock.js'
 import { loadWholesaleCart, saveWholesaleCart } from './wholesale-cart.service.js'
@@ -77,7 +77,7 @@ export async function vendorB2bRoutes(fastify) {
     schema: { body: { type: 'object', required: ['lines'], additionalProperties: false, properties: { lines: { type: 'array', maxItems: 50, items: { type: 'object', required: ['listingId', 'quantity'], properties: { listingId: uuid, quantity: { type: 'integer', minimum: 1, maximum: 100000 }, unitNos: { type: 'array', maxItems: 500, items: { type: 'integer', minimum: 1 } } } } } } } },
   }, wrap(async (req) => ({ success: true, data: await saveWholesaleCart(actor(req).userId, req.vendorId, req.body.lines, fastify) })))
   fastify.get('/wholesale', { preHandler: pre }, wrap(async (req) => ({ success: true, ...(await b2b.wholesaleList(req.vendorId, req.query || {})) })))
-  fastify.get('/home-ads', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2bHomeAds.forVendor(req.vendorId) })))
+  fastify.get('/section-products', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2bSectionProducts.forVendor(req.vendorId) })))
   fastify.get('/wholesale/categories', { preHandler: pre }, wrap(async (req) => ({ success: true, ...(await b2b.wholesaleCategories(req.vendorId)) })))
   fastify.get('/wholesale/:id', { preHandler: pre, schema: { params: { type: 'object', properties: { id: uuid }, required: ['id'] } } },
     wrap(async (req) => ({ success: true, data: await b2b.wholesaleDetail(req.vendorId, req.params.id) })))
@@ -187,12 +187,10 @@ export async function adminB2bRoutes(fastify) {
   const actor = (req) => ({ userId: req.userId || req.user.id, isAdmin: true, label: 'Dealkr admin' })
 
   fastify.get('/stats', { preHandler: pre }, wrap(async () => ({ success: true, data: await b2b.stats() })))
-  // Ad blocks on the vendors' B2B market home (banner + hand-picked listings)
-  fastify.get('/home-ads', { preHandler: pre }, wrap(async () => ({ success: true, data: await b2bHomeAds.adminList() })))
-  fastify.get('/home-ads/listings', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2bHomeAds.searchListings(req.query?.search) })))
-  fastify.post('/home-ads', { preHandler: pre }, wrap(async (req, reply) => reply.code(201).send({ success: true, data: await b2bHomeAds.create(req.body || {}, actor(req).userId) })))
-  fastify.put('/home-ads/:id', { preHandler: pre, schema: { params: { type: 'object', properties: { id: uuid }, required: ['id'] } } }, wrap(async (req) => ({ success: true, data: await b2bHomeAds.update(req.params.id, req.body || {}) })))
-  fastify.delete('/home-ads/:id', { preHandler: pre, schema: { params: { type: 'object', properties: { id: uuid }, required: ['id'] } } }, wrap(async (req) => { await b2bHomeAds.remove(req.params.id); return { success: true } }))
+  // Products pinned into the vendors' B2B market sections (sections are fixed; admin only adds / removes products)
+  fastify.get('/section-products', { preHandler: pre }, wrap(async () => ({ success: true, data: await b2bSectionProducts.adminList() })))
+  fastify.get('/section-products/listings', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2bSectionProducts.searchListings(req.query?.search) })))
+  fastify.put('/section-products/:key', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2bSectionProducts.setSection(req.params.key, req.body?.listingIds, actor(req).userId) })))
   fastify.get('/insights', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2b.demandInsights({ days: req.query?.days }) })))
   fastify.get('/requirements', { preHandler: pre }, wrap(async (req) => ({ success: true, ...(await b2b.adminRequirements(req.query || {})) })))
   fastify.get('/requirements/:id', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await b2b.detail(req.params.id, { isAdmin: true }) })))
