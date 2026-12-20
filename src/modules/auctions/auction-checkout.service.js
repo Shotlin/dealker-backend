@@ -23,6 +23,9 @@ import { logger } from '../../config/logger.js'
 import { toPaise, fromPaise } from './auction-engine.js'
 import { AuctionError, logEvent } from './auction.shared.js'
 import { lockAuction, onWinnerPaid, withTx } from './auction-settlement.service.js'
+import { isDeadOrder, isPaidOrder, loadOrder, retireOrder } from './auction-order.js'
+import { auctionAdvance } from '../partial-payment/partial-payment.service.js'
+import { PaymentSettingsService } from '../payment-settings/payment-settings.service.js'
 
 const ordersRepo = new OrdersRepository()
 const walletRepo = new WalletRepository()
@@ -58,7 +61,21 @@ async function winnerIsVendor(client, userId, a) {
   return !!rows[0]
 }
 
-export async function checkout(userId, auctionId, { addressId, paymentMethod = 'WALLET', notes = null, expectedAmount = null }) {
+/** Is partial payment open for this auction right now? Throws a clear error when the winner asked for it and it is not. */
+async function assertPartial(client, a, amountDue) {
+  const bad = (code, m) => new AuctionError(code, m, 400)
+  if (!a.partial_payment_enabled) throw bad('PARTIAL_UNAVAILABLE', 'The seller did not offer partial payment for this auction')
+  const cfg = await new PaymentSettingsService().getConfig()
+  if (cfg.partialPaymentEnabled === false) throw bad('PARTIAL_DISABLED', 'Partial payment is disabled')
+  if (cfg.codEnabled === false) throw bad('PARTIAL_UNAVAILABLE', 'Partial payment needs COD for the remaining amount, and COD is disabled')
+  const { rows } = await client.query('SELECT cod_eligible FROM shop_products WHERE id = $1', [a.shop_product_id])
+  if (rows[0]?.cod_eligible === false) throw bad('PARTIAL_UNAVAILABLE', 'Cash on Delivery is switched off for this product, so partial payment is not available')
+  const split = auctionAdvance(a, amountDue)
+  if (!split) throw bad('PARTIAL_ADVANCE_INVALID', 'Partial payment is not available for this amount')
+  return split
+}
+
+export async function checkout(userId, auctionId, { addressId, paymentMethod = 'WALLET', notes = null, expectedAmount = null, partial = false, expectedAdvance = null }) {
   if (!['WALLET', 'ONLINE'].includes(paymentMethod)) {
     throw new AuctionError('INVALID_PAYMENT_METHOD', 'Pay from your wallet or online', 400)
   }
@@ -68,9 +85,26 @@ export async function checkout(userId, auctionId, { addressId, paymentMethod = '
     if (!a) throw new AuctionError('NOT_FOUND', 'Auction not found', 404)
     if (a.winner_id !== userId) throw new AuctionError('NOT_WINNER', 'Only the winning bidder can check out', 403)
     if (a.status !== 'AWAITING_PAYMENT') throw new AuctionError('INVALID_STATE', `This auction is ${a.status}`, 409)
-    if (a.order_id) throw new AuctionError('ORDER_EXISTS', 'An order already exists for this auction — complete its payment', 409, { order_id: a.order_id })
+    const linked = a.order_id ? await loadOrder(client, a.order_id, { lock: true }) : null
+    if (a.order_id && isPaidOrder(linked)) throw new AuctionError('ORDER_EXISTS', 'An order already exists for this auction — complete its payment', 409, { order_id: a.order_id })
     const now = (await client.query('SELECT clock_timestamp() AS now')).rows[0].now
     if (new Date(a.payment_deadline) <= now) throw new AuctionError('DEADLINE_PASSED', 'The payment window for this auction has closed', 409)
+    if (a.order_id) {
+      const linkedPartial = linked?.payment_plan === 'PARTIAL'
+      if (!isDeadOrder(linked) && paymentMethod === 'ONLINE' && linkedPartial === !!partial) {
+        // Payment still open: resume it on the same order (no duplicate order), at the auction's amount due.
+        logger.info({ auctionId: a.id, orderId: a.order_id }, 'Auction checkout resumed on the pending order')
+        return {
+          order_id: linked.id, order_number: linked.order_number, subtotal: Number(a.winning_bid), fee_credit: Number(a.fee_credit),
+          amount_due: Number(a.amount_due), paid: false, payment_required: true, resumed: true, auction_status: a.status,
+          partial: linkedPartial, advance_paid_now: linkedPartial ? Number(linked.advance_amount) : Number(a.amount_due),
+          balance_due: linkedPartial ? Number((Number(a.amount_due) - Number(linked.advance_amount)).toFixed(2)) : 0,
+        }
+      }
+      // dead order (payment failed / cancelled / expired), or a pending one the winner now pays from the wallet instead:
+      // retire it and build a fresh order below at the auction amount due.
+      await retireOrder(client, a, { actor: { userId, kind: 'CUSTOMER' }, reason: isDeadOrder(linked) ? 'Online payment not completed' : 'Replaced by a wallet payment' })
+    }
 
     // A business (B2B) winner has no address book in the vendor app: deliver to the business address on their profile.
     const asVendor = await winnerIsVendor(client, userId, a)
@@ -97,15 +131,22 @@ export async function checkout(userId, auctionId, { addressId, paymentMethod = '
         { data: { expectedAmount: Number(expectedAmount), amount_due: amountDue } })
     }
     const payWithWallet = paymentMethod === 'WALLET'
+    // Partial: only the advance is paid now (online, or from the wallet); the balance is paid later in the app or on delivery.
+    const split = partial ? await assertPartial(client, a, amountDue) : null
+    if (partial && expectedAdvance != null && toPaise(expectedAdvance) !== toPaise(split.advance)) {
+      throw new AuctionError('PRICE_CHANGED', 'The amount to pay changed. Please review it and confirm again.', 409,
+        { data: { expectedAdvance: Number(expectedAdvance), partial_advance: split.advance } })
+    }
+    const payNow = split ? split.advance : amountDue
 
     // wallet tender (atomic: same guarded UPDATE the normal checkout uses)
     let wallet = null
     if (payWithWallet) {
       await client.query('INSERT INTO wallets (user_id, balance) VALUES ($1, 0) ON CONFLICT (user_id) DO NOTHING', [userId])
       wallet = await walletRepo.getForUpdate(client, userId)
-      if (toPaise(wallet.balance) < toPaise(amountDue)) {
+      if (toPaise(wallet.balance) < toPaise(payNow)) {
         throw new AuctionError('INSUFFICIENT_WALLET', asVendor ? 'Not enough wallet balance — move money from your sales earnings into your Dealkr wallet' : 'Not enough wallet balance — add money or pay online', 402, {
-          required: amountDue, balance: Number(wallet.balance), shortfall: fromPaise(toPaise(amountDue) - toPaise(wallet.balance)),
+          required: payNow, balance: Number(wallet.balance), shortfall: fromPaise(toPaise(payNow) - toPaise(wallet.balance)),
         })
       }
     }
@@ -137,19 +178,28 @@ export async function checkout(userId, auctionId, { addressId, paymentMethod = '
       couponDiscountAmount: 0,
       deliveryFee: 0,
       platformFee: 0,
-      totalPayable: payWithWallet ? 0 : amountDue,
+      // total_payable is what is still to be paid after the wallet slice. Partial by wallet: the balance. Partial online:
+      // the whole amount due (Razorpay charges only advance_amount of it now; payment confirmation sets amount_paid/amount_due).
+      totalPayable: split ? (payWithWallet ? split.balance : amountDue) : (payWithWallet ? 0 : amountDue),
       paymentMethod: 'ONLINE',
-      paymentStatus: payWithWallet ? 'PAID' : 'PENDING',
+      paymentStatus: payWithWallet ? (split ? 'PARTIALLY_PAID' : 'PAID') : 'PENDING',
       deliveryAddress: addr[0],
       deliveryNotes: notes,
-      walletAmount: payWithWallet ? amountDue : 0,
+      walletAmount: payWithWallet ? payNow : 0,
       walletDebited: payWithWallet,
+      ...(split ? {
+        paymentPlan: 'PARTIAL',
+        // advance_amount = the part of total_payable collected online (the settlement / COD maths subtract it from total_payable)
+        advanceAmount: payWithWallet ? 0 : split.advance,
+        amountPaid: payWithWallet ? split.advance : 0,
+        amountDue: payWithWallet ? split.balance : amountDue,
+      } : {}),
     })
     await client.query('UPDATE orders SET auction_id = $2, order_channel = $3 WHERE id = $1', [parent.id, a.id, channel])
 
-    if (payWithWallet && amountDue > 0) {
+    if (payWithWallet && payNow > 0) {
       await walletRepo.debit(
-        client, wallet.id, amountDue, `Auction ${a.auction_number}: payment for order ${orderNumber}`, parent.id,
+        client, wallet.id, payNow, `Auction ${a.auction_number}: ${split ? 'advance' : 'payment'} for order ${orderNumber}`, parent.id,
         { subType: 'ORDER', orderId: parent.id }
       )
     }
@@ -204,7 +254,7 @@ export async function checkout(userId, auctionId, { addressId, paymentMethod = '
     await client.query('UPDATE auctions SET order_id = $2, updated_at = NOW() WHERE id = $1', [a.id, parent.id])
     a.order_id = parent.id
     await logEvent(client, a.id, 'CHECKOUT', { userId, kind: 'CUSTOMER' }, {
-      order_id: parent.id, method: paymentMethod, amount_due: amountDue,
+      order_id: parent.id, method: paymentMethod, amount_due: amountDue, ...(split ? { partial: true, advance: split.advance, balance: split.balance } : {}),
     })
 
     if (payWithWallet) await onWinnerPaid(client, a, post)
@@ -217,6 +267,9 @@ export async function checkout(userId, auctionId, { addressId, paymentMethod = '
       fee_credit: feeCredit,
       amount_due: amountDue,
       paid: payWithWallet,
+      partial: !!split,
+      advance_paid_now: payNow,
+      balance_due: split ? split.balance : 0,
       // ONLINE: the app now starts the normal Razorpay flow for this order id
       payment_required: !payWithWallet,
       auction_status: a.status,

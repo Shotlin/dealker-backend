@@ -722,6 +722,17 @@ export class OrdersService {
     const client = await getClient()
     try {
       await client.query('BEGIN')
+      // An auction order: lock the auction FIRST (same order as auction checkout), and keep the unit reserved for it.
+      if (order.auctionId) {
+        const { rows: [auc] } = await client.query(`SELECT id, status FROM auctions WHERE id = $1 FOR UPDATE`, [order.auctionId])
+        if (auc && auc.status === 'AWAITING_PAYMENT') {
+          // the payment did not complete: free the link now so the winner sees Pay again straight away
+          await client.query(`UPDATE auctions SET order_id = NULL, updated_at = NOW() WHERE id = $1 AND order_id = $2`, [auc.id, orderId])
+          await client.query(
+            `INSERT INTO auction_events (auction_id, event_type, actor_id, actor_role, payload) VALUES ($1,'CHECKOUT_PAYMENT_FAILED',$2,'CUSTOMER',$3)`,
+            [auc.id, customerId, JSON.stringify({ order_id: orderId, reason: reason || null })])
+        }
+      }
       await client.query(
         `UPDATE orders SET status = 'CANCELLED', payment_status = 'FAILED', updated_at = NOW() WHERE id = $1`,
         [orderId]
@@ -735,13 +746,16 @@ export class OrdersService {
         [orderId, reason || 'Cancelled by customer']
       )
       await orderExchanges.release(client, { orderId })
-      const items = await this.repository.getOrderItems(orderId)
-      await this.shopProductsRepo.restoreStockForCancelledOrder(client, {
-        orderId,
-        items,
-        source: 'API',
-        actor: { userId: customerId },
-      })
+      // The auction took this unit off sale when it was scheduled; the cancelled order must not put it back on sale.
+      if (!order.auctionId) {
+        const items = await this.repository.getOrderItems(orderId)
+        await this.shopProductsRepo.restoreStockForCancelledOrder(client, {
+          orderId,
+          items,
+          source: 'API',
+          actor: { userId: customerId },
+        })
+      }
       await client.query('COMMIT')
     } catch (err) {
       await client.query('ROLLBACK')
@@ -804,6 +818,16 @@ export class OrdersService {
       const err = new Error('Order not found')
       err.statusCode = 404
       err.code = 'ORDER_NOT_FOUND'
+      throw err
+    }
+
+    // An auction win is paid for from the auction page at the auction amount due — re-adding the product to the cart would
+    // sell it at its normal shop price.
+    if (order.auctionId) {
+      const err = new Error('This order was won in an auction. Pay for it from the auction page.')
+      err.statusCode = 409
+      err.code = 'AUCTION_ORDER_NO_REORDER'
+      err.auction_id = order.auctionId
       throw err
     }
 

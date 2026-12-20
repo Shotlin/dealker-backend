@@ -40,3 +40,19 @@ export async function resolvePartial(items, payable, { db = query } = {}) {
   const available = anyRule && advance > 0 && advance < payable && codBlocked.length === 0
   return { codBlocked, available, payNow: available ? advance : 0, payOnDelivery: available ? r2(payable - advance) : 0, items: lines }
 }
+
+/**
+ * Advance an auction winner pays now. Same rule shape as a product: PERCENT of the amount due, or FLAT per unit
+ * (capped at the amount due). Returns null when partial does not apply (switched off, no value, or the advance would be
+ * under ₹1 or not less than the amount due).
+ * a: auction row ({ partial_payment_enabled, partial_type, partial_value, quantity }).
+ */
+export function auctionAdvance(a, amountDue) {
+  const due = Number(amountDue)
+  const value = Number(a?.partial_value)
+  if (!a?.partial_payment_enabled || !(value > 0) || !(due > 0)) return null
+  const raw = a.partial_type === 'FLAT' ? Math.min(value * Number(a.quantity || 1), due) : (due * value) / 100
+  const advance = r2(raw)
+  if (!(advance >= 1) || !(advance < due)) return null
+  return { advance, balance: r2(due - advance) }
+}

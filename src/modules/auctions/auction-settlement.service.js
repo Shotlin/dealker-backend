@@ -24,6 +24,7 @@ import { holdForAuction, releaseForAuction, soldForAuction } from '../listing-un
 import {
   fromPaise, pickSecondChance, resolveClose, splitForfeitedFee, toPaise, winnerAmountDue,
 } from './auction-engine.js'
+import { isDeadOrder, isPaidOrder, retireOrder } from './auction-order.js'
 import {
   AuctionError, aliasOf, broadcastState, emitToRoom, getSettings, logEvent, notifyUser, rupees,
 } from './auction.shared.js'
@@ -466,12 +467,12 @@ export async function onWinnerPaid(client, a, post) {
 
 async function orderState(client, orderId) {
   if (!orderId) return null
-  const { rows } = await client.query('SELECT status, payment_status FROM orders WHERE id = $1', [orderId])
+  const { rows } = await client.query('SELECT status, payment_status, wallet_debited FROM orders WHERE id = $1', [orderId])
   return rows[0] || null
 }
 
-const orderIsPaid = (o) => o && String(o.payment_status).toUpperCase() === 'PAID' && String(o.status).toUpperCase() !== 'CANCELLED'
-const orderIsDead = (o) => !o || String(o.status).toUpperCase() === 'CANCELLED' || ['FAILED', 'EXPIRED'].includes(String(o.payment_status).toUpperCase())
+const orderIsPaid = isPaidOrder
+const orderIsDead = isDeadOrder
 
 /** The current winner missed the deadline: penalise, then offer to the next bidder or give up. */
 async function defaultLocked(client, a, post) {
@@ -550,30 +551,17 @@ export async function processPaymentDeadlines() {
           return
         }
         if (a.order_id && orderIsDead(order)) {
-          const restored = String(order?.status || 'CANCELLED').toUpperCase() === 'CANCELLED'
-          if (!restored) {
-            // The payment failed (declined card, bad callback) but the order was never cancelled, so the unit is STILL held
-            // for this auction. Close the stale order without touching stock and let the winner try again.
-            await client.query(`UPDATE orders SET status = 'CANCELLED', cancelled_reason = COALESCE(cancelled_reason, 'Online payment failed'), updated_at = NOW() WHERE id = $1`, [a.order_id])
-            await client.query(`UPDATE seller_orders SET status = 'CANCELLED', fulfilment_status = 'CANCELLED', cancelled_at = NOW(), updated_at = NOW() WHERE order_id = $1`, [a.order_id])
-            await client.query('UPDATE auctions SET order_id = NULL WHERE id = $1', [a.id])
-            a.order_id = null
-            result.released += 1
-          } else {
-            // the online payment window lapsed and the order was cancelled (which restored the unit):
-            // take the unit back off sale and let the winner try again, if there is still time.
-            await client.query('UPDATE auctions SET order_id = NULL, stock_reserved = FALSE WHERE id = $1', [a.id])
-            a.order_id = null
-            a.stock_reserved = false
-            try {
-              await reserveStock(client, a)
-            } catch (err) {
-              await settleAsRefunded(client, a, 'CANCELLED', 'item no longer available', post, { cancelledReason: 'Stock no longer available after order expiry' })
-              await logEvent(client, a.id, 'CANCELLED', {}, { reason: 'STOCK_UNAVAILABLE_AFTER_ORDER_EXPIRY' })
-              return
-            }
-            result.released += 1
+          // Payment never completed. Free the slot (the unit stays reserved for this auction; if some path put it back
+          // on sale, retireOrder takes it off again) so the winner can pay again while the deadline is open.
+          try {
+            await retireOrder(client, a, { actor: { kind: 'SYSTEM' }, reason: 'Online payment failed' })
+          } catch (err) {
+            if (err.code !== 'OUT_OF_STOCK') throw err
+            await settleAsRefunded(client, a, 'CANCELLED', 'item no longer available', post, { cancelledReason: 'Stock no longer available after order expiry' })
+            await logEvent(client, a.id, 'CANCELLED', {}, { reason: 'STOCK_UNAVAILABLE_AFTER_ORDER_EXPIRY' })
+            return
           }
+          result.released += 1
         }
         if (new Date(a.payment_deadline) <= (await dbNow(client)) && !a.order_id) {
           await defaultLocked(client, a, post)

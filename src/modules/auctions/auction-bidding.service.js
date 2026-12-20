@@ -10,6 +10,7 @@
  * @module modules/auctions/auction-bidding.service
  */
 
+import { isDeadOrder } from './auction-order.js'
 import crypto from 'node:crypto'
 import { query } from '../../config/database.js'
 import { redis } from '../../config/redis.js'
@@ -116,7 +117,9 @@ async function hydrate(rows, userId) {
         WHERE a.id = ANY($1)`, [ids]
     ),
     query(`SELECT a.id, c.name FROM auctions a JOIN products p ON p.id = a.product_id JOIN categories c ON c.id = p.category_id WHERE a.id = ANY($1)`, [ids]),
-    query(`SELECT a.id, o.status, o.order_number FROM auctions a JOIN orders o ON o.id = a.order_id WHERE a.id = ANY($1) AND a.winner_id = $2`, [ids, userId]),
+    query(`SELECT a.id, o.status, o.payment_status, o.wallet_debited, o.order_number, (a.order_id IS NOT NULL AND o.id IS NULL) AS missing,
+                  EXISTS (SELECT 1 FROM orders p WHERE p.auction_id = a.id AND p.customer_id = $2) AS had_order
+             FROM auctions a LEFT JOIN orders o ON o.id = a.order_id WHERE a.id = ANY($1) AND a.winner_id = $2`, [ids, userId]),
   ])
   const orderOf = new Map(ords.rows.map((r) => [r.id, r]))
   const catOf = new Map(cats.rows.map((r) => [r.id, r.name]))
@@ -131,11 +134,25 @@ async function hydrate(rows, userId) {
     return null
   }
   const devOf = await auctionDevicesBatch(rows)
+  // Partial payment is offered to the winner only while the global switch and the product's Cash on Delivery are on.
+  const needPartial = rows.filter((r) => r.status === 'AWAITING_PAYMENT' && r.winner_id === userId && r.partial_payment_enabled)
+  const partialOk = new Set()
+  if (needPartial.length) {
+    const { PaymentSettingsService } = await import('../payment-settings/payment-settings.service.js')
+    const cfg = await new PaymentSettingsService().getConfig()
+    if (cfg.partialPaymentEnabled !== false && cfg.codEnabled !== false) {
+      const { rows: cod } = await query('SELECT id FROM shop_products WHERE id = ANY($1::uuid[]) AND cod_eligible IS NOT FALSE', [needPartial.map((r) => r.shop_product_id)])
+      const okSp = new Set(cod.map((r) => r.id))
+      for (const r of needPartial) if (okSp.has(r.shop_product_id)) partialOk.add(r.id)
+    }
+  }
   const myReg = new Map(regs.rows.map((r) => [r.auction_id, r]))
   const watching = new Set(watch.rows.map((r) => r.auction_id))
   const noOf = new Map(nos.rows.map((r) => [`${r.auction_id}:${r.user_id}`, r.bidder_no]))
-  return rows.map((a) => serializePublic({ ...a, category_name: catOf.get(a.id) || null, badge: badgeOf(a), order_status: orderOf.get(a.id)?.status || null, order_number: orderOf.get(a.id)?.order_number || null }, {
+  return rows.map((a) => serializePublic({ ...a, category_name: catOf.get(a.id) || null, badge: badgeOf(a), order_status: orderOf.get(a.id)?.status || null, order_number: orderOf.get(a.id)?.order_number || null,
+    order_dead: a.status === 'AWAITING_PAYMENT' && orderOf.has(a.id) && (a.order_id ? (orderOf.get(a.id).missing || isDeadOrder(orderOf.get(a.id))) : orderOf.get(a.id).had_order) }, {
     my: myReg.get(a.id) || null,
+    partialAllowed: partialOk.has(a.id),
     devices: devOf.get(a.id) || [],
     watching: watching.has(a.id),
     leaderBidderNo: a.leader_id ? noOf.get(`${a.id}:${a.leader_id}`) : null,

@@ -314,6 +314,9 @@ export class OrdersRepository {
       amountDue: Number(row.amount_due || 0),
       couponCode: row.coupon_code || null,
       clientOrderRef: row.client_order_ref || null,
+      auctionId: row.auction_id || null,
+      auction_id: row.auction_id || null,
+      balance_due: row.payment_plan === 'PARTIAL' ? Number(row.amount_due || 0) : 0,
       deliveryAddress: typeof row.delivery_address === 'string'
         ? JSON.parse(row.delivery_address)
         : row.delivery_address,
@@ -363,6 +366,9 @@ export class OrdersRepository {
       // customer_id ownership check) still rely on.
       totalAmount: Number(order.total_payable || 0),
       walletAmountUsed: Number(order.wallet_amount || 0),
+      auction_id: order.auction_id || null,
+      auctionId: order.auction_id || null,
+      balance_due: order.payment_plan === 'PARTIAL' ? Number(order.amount_due || 0) : 0,
       items: itemsRes.rows.map((row) => this._formatOrderItem(row)),
       fulfilment_tasks: tasksRes.rows,
       status_history: historyRes.rows,
@@ -576,6 +582,9 @@ export class OrdersRepository {
       ...order,
       totalAmount: Number(order.total_payable || 0),
       walletAmountUsed: Number(order.wallet_amount || 0),
+      auction_id: order.auction_id || null,
+      auctionId: order.auction_id || null,
+      balance_due: order.payment_plan === 'PARTIAL' ? Number(order.amount_due || 0) : 0,
       items: itemsByOrder.get(order.id) || [],
     }))
   }

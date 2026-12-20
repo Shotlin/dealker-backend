@@ -484,7 +484,9 @@ d('auctions (real database)', () => {
     expect(out.paid).toBe(false)
     expect(out.payment_required).toBe(true)
     expect((await row(id)).status).toBe('AWAITING_PAYMENT')
-    await expect(svc.checkout.checkout(U.A, id, { addressId: addr.id, paymentMethod: 'ONLINE' })).rejects.toMatchObject({ code: 'ORDER_EXISTS' })
+    // a second ONLINE attempt while the payment is still open resumes the SAME order (no duplicate)
+    const again = await svc.checkout.checkout(U.A, id, { addressId: addr.id, paymentMethod: 'ONLINE' })
+    expect(again).toMatchObject({ order_id: out.order_id, payment_required: true, paid: false, resumed: true })
 
     // payment arrives (what the Razorpay flow does)
     await q(`UPDATE orders SET payment_status = 'PAID' WHERE id = $1`, [out.order_id])

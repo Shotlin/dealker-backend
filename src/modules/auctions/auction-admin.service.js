@@ -234,6 +234,49 @@ async function applyDevices(client, actor, { spId, product, categoryName, spInvo
 
 const genNumber = () => `AU-${new Date().toISOString().slice(2, 10).replaceAll('-', '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`
 
+const PARTIAL_KEYS = ['partialPaymentEnabled', 'partialType', 'partialValue']
+
+/**
+ * Partial payment rule for an auction - same shape and checks as a product listing (switch + PERCENT/FLAT + value).
+ * `input` holds the request fields; `cur` the stored rule (update). Returns { enabled, type, value }.
+ * Needs Cash on Delivery on (the balance is cash on delivery or paid in the app) and the global partial switch on.
+ */
+async function partialRule(input, cur, { startPrice, quantity, sp = null, client = null }) {
+  const given = PARTIAL_KEYS.some((k) => input[k] !== undefined)
+  const bad = (m, code = 'VALIDATION') => new AuctionError(code, m, 422)
+  const run = client ? client.query.bind(client) : query
+  const { PaymentSettingsService } = await import('../payment-settings/payment-settings.service.js')
+  const cfg = await new PaymentSettingsService().getConfig()
+  const allowed = cfg.partialPaymentEnabled !== false && cfg.codEnabled !== false
+  const off = { enabled: false, type: 'PERCENT', value: 0 }
+  if (!given && !cur) {
+    // New auction, nothing sent: start from the product's own rule when it has a usable one.
+    if (!sp?.partial_payment_enabled) return off
+    const t = sp.partial_type || 'PERCENT'
+    const v = Number(sp.partial_value || 0)
+    if (!allowed || sp.cod_eligible === false || !(v > 0)) return off
+    if (t === 'PERCENT' ? v >= 100 : v * quantity >= startPrice) return off
+    return { enabled: true, type: t, value: v }
+  }
+  const enabled = input.partialPaymentEnabled !== undefined ? !!input.partialPaymentEnabled : !!cur?.partial_payment_enabled
+  const type = input.partialType ?? cur?.partial_type ?? 'PERCENT'
+  const value = Number(input.partialValue ?? cur?.partial_value ?? 0)
+  if (!['PERCENT', 'FLAT'].includes(type)) throw bad('Partial payment type must be PERCENT or FLAT')
+  if (!Number.isFinite(value) || value < 0) throw bad('Enter the partial payment amount or percentage')
+  if (!enabled) return { enabled: false, type, value }
+  if (!(value > 0)) throw bad('Enter the partial payment amount or percentage', 'PARTIAL_VALUE_REQUIRED')
+  if (type === 'PERCENT' && value >= 100) throw bad('Partial payment percentage must be below 100', 'PARTIAL_VALUE_INVALID')
+  if (type === 'FLAT' && value * quantity >= startPrice) throw bad('The flat partial amount must be less than the auction start price', 'PARTIAL_VALUE_INVALID')
+  if (cfg.partialPaymentEnabled === false) throw bad('Partial payment is switched off', 'PARTIAL_DISABLED')
+  if (cfg.codEnabled === false) throw bad('Partial payment needs Cash on Delivery for the balance, and COD is disabled', 'PARTIAL_UNAVAILABLE')
+  let codOk = sp ? sp.cod_eligible !== false : null
+  if (codOk == null && cur?.shop_product_id) {
+    codOk = (await run('SELECT cod_eligible FROM shop_products WHERE id = $1', [cur.shop_product_id])).rows[0]?.cod_eligible !== false
+  }
+  if (codOk === false) throw bad('Cash on Delivery is switched off for this product, so partial payment (balance on delivery) is not available', 'PARTIAL_UNAVAILABLE')
+  return { enabled: true, type, value }
+}
+
 // ── create / update ─────────────────────────────────────────────────────
 
 export async function createAuction(actor, input) {
@@ -254,7 +297,7 @@ export async function createAuction(actor, input) {
   if (dup[0]) throw new AuctionError('PRODUCT_ALREADY_IN_AUCTION', 'This product already has an active auction', 409)
 
   const { rows: sp } = await query(
-    `SELECT id, shop_id, stock_quantity, vendor_qc, invoice_id FROM shop_products
+    `SELECT id, shop_id, stock_quantity, vendor_qc, invoice_id, cod_eligible, partial_payment_enabled, partial_type, partial_value FROM shop_products
       WHERE product_id = $1 AND deleted_at IS NULL ORDER BY stock_quantity DESC LIMIT 1`, [p.id]
   )
   if (!sp[0]) throw new AuctionError('PRODUCT_NOT_LISTED', 'This product is not listed in any shop', 409)
@@ -284,6 +327,8 @@ export async function createAuction(actor, input) {
     }
   }
 
+  const partial = await partialRule(input, null, { startPrice: fromPaise(n.startPrice), quantity, sp: sp[0] })
+
   if (!p.condition || p.condition !== 'NEW') await ensureUnits(sp[0].id) // devices of an older listing that has none yet
   const status = input.saveAsDraft
     ? 'DRAFT'
@@ -309,8 +354,9 @@ export async function createAuction(actor, input) {
            title, description, image_url, images, status, start_price, reserve_price, bid_increment, increment_tiers, buy_now_price,
            registration_fee, fee_vendor_share_pct, loser_fee_refund_pct, anti_snipe_window_sec, anti_snipe_extend_sec,
            max_extensions, payment_window_hours, max_offer_rounds, starts_at, ends_at, original_ends_at, current_price, relisted_from,
-           audience, quantity, eligible_vendor_ids, video_url, qc_report, devices, invoice_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$28,$14,$29,$30,$31,$32,$33,$34,$35,$36)
+           audience, quantity, eligible_vendor_ids, video_url, qc_report, devices, invoice_id,
+           partial_payment_enabled, partial_type, partial_value)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$28,$14,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39)
          RETURNING *`,
         [
           genNumber(), p.id, sp[0].id, sp[0].shop_id, p.owner_vendor_id || null, p.owner_type, actor.userId, actor.kind,
@@ -328,6 +374,7 @@ export async function createAuction(actor, input) {
           input.videoUrl !== undefined ? (input.videoUrl ? String(input.videoUrl).slice(0, 2048) : null) : (p.video_url || null),
           input.qcReport !== undefined ? cleanQc(input.qcReport) : (dev.qcReport ? { ...dev.qcReport, photos: qcFromProduct(sp[0].vendor_qc)?.photos || [] } : qcFromProduct(sp[0].vendor_qc)),
           dev.devices ? JSON.stringify(dev.devices) : null, dev.invoiceId,
+          partial.enabled, partial.type, partial.value,
         ]
       )
       row = rows[0]
@@ -362,9 +409,19 @@ export async function updateAuction(actor, id, input) {
     if (pricingLocked && pricingKeys.some((k) => input[k] !== undefined)) {
       throw new AuctionError('PRICING_LOCKED', 'Pricing and start time cannot change once bidders have registered', 409)
     }
+    if (pricingLocked && PARTIAL_KEYS.some((k) => input[k] !== undefined)) {
+      throw new AuctionError('PRICING_LOCKED', 'Partial payment cannot change once bidders have registered', 409)
+    }
     const sets = ['updated_at = NOW()']
     const vals = [a.id]
     const set = (col, v) => { vals.push(v); sets.push(`${col} = $${vals.length}`) }
+    if (PARTIAL_KEYS.some((k) => input[k] !== undefined)) {
+      const rule = await partialRule(input, a, {
+        startPrice: input.startPrice !== undefined ? Number(input.startPrice) : Number(a.start_price),
+        quantity: input.quantity !== undefined ? Number(input.quantity) : Number(a.quantity || 1), client,
+      })
+      set('partial_payment_enabled', rule.enabled); set('partial_type', rule.type); set('partial_value', rule.value)
+    }
     if (input.title !== undefined) set('title', String(input.title).slice(0, 200))
     if (input.description !== undefined) set('description', input.description)
     if (input.imageUrl !== undefined) set('image_url', input.imageUrl)
@@ -597,6 +654,7 @@ export async function relist(actor, id, { startsAt, endsAt, durationHours } = {}
     audience: a.audience, quantity: Number(a.quantity), eligibleVendorIds: a.eligible_vendor_ids || undefined,
     // the devices keep the IMEI / invoice / checklist already saved on their units
     devices: Array.isArray(a.devices) ? a.devices.map((d) => ({ unitNo: d.unitNo, imei: d.imei, invoiceId: d.invoiceId })) : undefined, invoiceId: a.invoice_id || undefined,
+    ...(a.partial_payment_enabled ? { partialPaymentEnabled: true, partialType: a.partial_type, partialValue: Number(a.partial_value) } : {}),
     relistedFrom: a.id, saveAsDraft: true,
   })
 }
@@ -895,6 +953,7 @@ export async function listOrders(actor, { audience = '', status = '', q = '', pa
     query(
       `SELECT a.id, a.auction_number, a.title, a.audience, a.quantity, a.winning_bid, a.amount_due, a.status AS auction_status, a.ended_at, a.payment_deadline,
               u.name AS winner_name, u.phone AS winner_phone, o.id AS order_id, o.order_number, o.status AS order_status, o.payment_status,
+              a.partial_payment_enabled, a.partial_type, a.partial_value, o.payment_plan, o.amount_paid AS order_amount_paid, o.amount_due AS order_amount_due,
               sp.qc_status, (SELECT MIN(so.shipped_at) FROM seller_orders so WHERE so.order_id = o.id) AS shipped_at, o.delivered_at,
               (SELECT string_agg(DISTINCT vv.name, ', ') FROM seller_orders so JOIN vendors vv ON vv.id = so.vendor_id WHERE so.order_id = o.id) AS seller_name
          ${base} ORDER BY COALESCE(a.ended_at, a.updated_at) DESC LIMIT ${Number(limit)} OFFSET ${Number(offset)}`, params),
@@ -912,7 +971,9 @@ export async function listOrders(actor, { audience = '', status = '', q = '', pa
       { key: 'DELIVERED', label: 'Delivered', done: delivered },
     ]
     return {
-      ...r, winning_bid: Number(r.winning_bid), amount_due: Number(r.amount_due), quantity: Number(r.quantity || 1),
+      ...r, partial_value: Number(r.partial_value), order_amount_paid: Number(r.order_amount_paid || 0), order_amount_due: Number(r.order_amount_due || 0),
+      balance_due: r.payment_plan === 'PARTIAL' ? Number(r.order_amount_due || 0) : 0,
+      winning_bid: Number(r.winning_bid), amount_due: Number(r.amount_due), quantity: Number(r.quantity || 1),
       unit_price: Number(r.quantity) > 1 ? Math.round((Number(r.winning_bid) / Number(r.quantity)) * 100) / 100 : null,
       stages, current: (stages.find((s) => !s.done) || { key: 'DELIVERED' }).key,
     }

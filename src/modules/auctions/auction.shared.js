@@ -12,6 +12,7 @@
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { urlOrNull } from '../device-invoices/device-invoices.service.js'
+import { auctionAdvance } from '../partial-payment/partial-payment.service.js'
 import { fromPaise, minNextBid, incrementFor, reserveMet, toPaise } from './auction-engine.js'
 
 export class AuctionError extends Error {
@@ -119,6 +120,8 @@ export function serializePublic(a, ctx = {}) {
   const isLeader = !!(my && a.leader_id && a.leader_id === my.user_id)
   const isWinner = !!(my && a.winner_id && a.winner_id === my.user_id)
   const showMin = live || a.status === 'SCHEDULED'
+  const retry = isWinner && a.status === 'AWAITING_PAYMENT' && !!a.order_dead
+  const pay = isWinner && a.status === 'AWAITING_PAYMENT' && ctx.partialAllowed !== false ? auctionAdvance(a, a.amount_due) : null
 
   return {
     id: a.id,
@@ -147,6 +150,9 @@ export function serializePublic(a, ctx = {}) {
     increment: fromPaise(incrementFor(state.currentPrice || state.startPrice, cfg.increment)),
     buy_now_price: live && a.buy_now_price != null && a.bid_count === 0 ? num(a.buy_now_price) : null,
     reserve_status: a.reserve_price == null ? 'NONE' : reserveMet(state) && a.bid_count > 0 ? 'MET' : 'NOT_MET',
+    partial_payment_enabled: !!a.partial_payment_enabled,
+    partial_type: a.partial_payment_enabled ? a.partial_type || 'PERCENT' : null,
+    partial_value: a.partial_payment_enabled ? num(a.partial_value) : null,
     registration_fee: num(a.registration_fee),
     fee_policy: feePolicyText(a),
     loser_fee_refund_pct: num(a.loser_fee_refund_pct),
@@ -172,11 +178,16 @@ export function serializePublic(a, ctx = {}) {
           my_max: isLeader ? num(a.leader_max) : my.highest_bid == null ? null : num(my.highest_bid),
           is_winner: isWinner,
           amount_due: isWinner && a.status === 'AWAITING_PAYMENT' ? num(a.amount_due) : null,
+          partial_advance: pay ? pay.advance : null,
+          partial_balance: pay ? pay.balance : null,
           fee_credit: isWinner ? num(a.fee_credit) : null,
           payment_deadline: isWinner && a.status === 'AWAITING_PAYMENT' ? a.payment_deadline : null,
-          order_id: isWinner ? a.order_id : null,
-          order_status: isWinner ? a.order_status || null : null,
-          order_number: isWinner ? a.order_number || null : null,
+          // A winner whose order was never paid (payment failed / cancelled / expired) is shown as having NO order, so every app
+          // offers Pay again; `can_retry_payment` says so explicitly. Checkout then builds a fresh order at amount_due.
+          order_id: isWinner && !retry ? a.order_id : null,
+          order_status: isWinner && !retry ? a.order_status || null : null,
+          order_number: isWinner && !retry ? a.order_number || null : null,
+          can_retry_payment: retry,
         }
       : { registered: false },
   }
@@ -200,6 +211,7 @@ export function serializeAdmin(a, { includePrivate = true } = {}) {
     winning_bid: num(a.winning_bid),
     fee_credit: num(a.fee_credit),
     amount_due: num(a.amount_due),
+    partial_value: num(a.partial_value),
     server_time: new Date().toISOString(),
     // Owner / admin only: the purchase invoices, as short-lived signed links.
     invoice_url: urlOrNull(a.invoice_id),
