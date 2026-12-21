@@ -117,7 +117,7 @@ d('auctions (real database)', () => {
   }
 
   // ───────────────────────────────────────────────────────────────────────
-  it('THE BRIEF: ₹20,000 start, ₹500 fee — D wins at ₹24,000 and pays ₹23,500; losers forfeit ₹1,500 (₹750 vendor / ₹750 platform)', async () => {
+  it('THE BRIEF: ₹20,000 start, ₹500 fee — D wins at ₹24,000 and pays ₹23,500; losers are refunded ₹1,500 at close', async () => {
     const { id, shopProductId } = await live()
     expect(await stockOf(shopProductId)).toBe(0) // unit held out of normal sale
 
@@ -140,8 +140,9 @@ d('auctions (real database)', () => {
     expect(Number(a.fee_credit)).toBe(500)
     expect(Number(a.amount_due)).toBe(23500)
 
-    // fees are still in escrow until the winner pays
-    expect((await q(`SELECT COUNT(*)::int n FROM auction_registrations WHERE auction_id=$1 AND status='ACTIVE'`, [id])).rows[0].n).toBe(4)
+    // losers got their fee back immediately; only the winner's fee is still held
+    expect((await q(`SELECT COUNT(*)::int n FROM auction_registrations WHERE auction_id=$1 AND status='ACTIVE'`, [id])).rows[0].n).toBe(1)
+    for (const n of ['A', 'B', 'C']) expect(await balance(n)).toBe(5000)
 
     await q('UPDATE wallets SET balance = 30000 WHERE user_id = $1', [U.D])
     const { rows: [addr] } = await q('SELECT id FROM addresses WHERE user_id = $1', [U.D])
@@ -167,20 +168,15 @@ d('auctions (real database)', () => {
 
     // fee accounting
     const regs = Object.fromEntries((await q('SELECT r.status, u.name FROM auction_registrations r JOIN users u ON u.id=r.user_id WHERE auction_id=$1', [id])).rows.map((r) => [r.name, r.status]))
-    expect(regs).toEqual({ 'Bidder A': 'FORFEITED', 'Bidder B': 'FORFEITED', 'Bidder C': 'FORFEITED', 'Bidder D': 'APPLIED' })
+    expect(regs).toEqual({ 'Bidder A': 'REFUNDED', 'Bidder B': 'REFUNDED', 'Bidder C': 'REFUNDED', 'Bidder D': 'APPLIED' })
     const led = await feeLedger(id)
     expect(led.FEE_CHARGED).toBe(2000)
     expect(led.FEE_APPLIED_TO_ORDER).toBe(500)
-    expect(led.FEE_FORFEIT_VENDOR).toBe(750)
-    expect(led.FEE_FORFEIT_PLATFORM).toBe(750)
-    expect(led.FEE_REFUNDED).toBeUndefined()
-    // conservation: charged = applied + forfeited + refunded
-    expect(led.FEE_CHARGED).toBe(led.FEE_APPLIED_TO_ORDER + led.FEE_FORFEIT_VENDOR + led.FEE_FORFEIT_PLATFORM)
-    // vendor's share reached the settlement ledger
-    const { rows: [sl] } = await q(`SELECT SUM(amount)::float AS t FROM settlement_ledger WHERE vendor_id=$1 AND entry_type='INCENTIVE' AND reason LIKE $2`, [U.vendor.id, '%entry-fee share'])
-    expect(sl.t).toBeGreaterThanOrEqual(750)
-    // losers' wallets untouched (fee gone), no refund
-    for (const n of ['A', 'B', 'C']) expect(await balance(n)).toBe(4500)
+    expect(led.FEE_REFUNDED).toBe(1500)
+    expect(led.FEE_FORFEIT_VENDOR).toBeUndefined()
+    expect(led.FEE_FORFEIT_PLATFORM).toBeUndefined()
+    expect(led.FEE_CHARGED).toBe(led.FEE_APPLIED_TO_ORDER + led.FEE_REFUNDED)
+    for (const n of ['A', 'B', 'C']) expect(await balance(n)).toBe(5000)
     // unit stays sold
     expect(await stockOf((await row(id)).shop_product_id)).toBe(0)
   })
@@ -220,7 +216,7 @@ d('auctions (real database)', () => {
     await expect(bid('B', id, 25000)).rejects.toMatchObject({ code: 'NOT_LIVE' })
   })
 
-  it('loser_fee_refund_pct=50 → each loser gets ₹250 back, the rest is split', async () => {
+  it('losers always get the whole fee back, whatever loser_fee_refund_pct says', async () => {
     const { id } = await live({ loserFeeRefundPct: 50 }, { vendor: false })
     for (const n of ['A', 'B', 'C']) await join(n, id)
     await bid('A', id, 20000); await bid('B', id, 21000); await bid('C', id, 22000)
@@ -228,13 +224,12 @@ d('auctions (real database)', () => {
     await q('UPDATE wallets SET balance = 30000 WHERE user_id = $1', [U.C])
     const { rows: [addr] } = await q('SELECT id FROM addresses WHERE user_id = $1', [U.C])
     await svc.checkout.checkout(U.C, id, { addressId: addr.id, paymentMethod: 'WALLET' })
-    expect(await balance('A')).toBe(4500 + 250)
-    expect(await balance('B')).toBe(4500 + 250)
+    expect(await balance('A')).toBe(5000)
+    expect(await balance('B')).toBe(5000)
     const led = await feeLedger(id)
-    expect(led.FEE_REFUNDED).toBe(500)
-    expect(led.FEE_FORFEIT_PLATFORM).toBe(500) // platform-owned: vendor share is 0, platform takes all
-    expect(led.FEE_FORFEIT_VENDOR).toBeUndefined()
-    expect(led.FEE_CHARGED).toBe(led.FEE_APPLIED_TO_ORDER + led.FEE_REFUNDED + led.FEE_FORFEIT_PLATFORM)
+    expect(led.FEE_REFUNDED).toBe(1000)
+    expect(led.FEE_FORFEIT_PLATFORM).toBeUndefined()
+    expect(led.FEE_CHARGED).toBe(led.FEE_APPLIED_TO_ORDER + led.FEE_REFUNDED)
   })
 
   it('winner never pays → penalty + strike, SECOND CHANCE to the next bidder, who pays', async () => {
@@ -253,7 +248,7 @@ d('auctions (real database)', () => {
     expect(a.status).toBe('AWAITING_PAYMENT')
     expect(String(a.winner_id)).toBe(U.B)           // B's own highest bid
     expect(Number(a.winning_bid)).toBe(21000)
-    expect(Number(a.amount_due)).toBe(20500)
+    expect(Number(a.amount_due)).toBe(21000)       // B's fee was already refunded at close, so no fee credit
     expect(a.offer_round).toBe(2)
     expect((await q('SELECT strikes FROM auction_bidder_profiles WHERE user_id=$1', [U.C])).rows[0].strikes).toBe(1)
     expect((await q(`SELECT status FROM auction_registrations WHERE auction_id=$1 AND user_id=$2`, [id, U.C])).rows[0].status).toBe('FORFEITED')
@@ -272,7 +267,7 @@ d('auctions (real database)', () => {
     const before = await feeLedger(id)
     await svc.settle.processPaymentDeadlines()
     expect(await feeLedger(id)).toEqual(before)
-    expect(before.FEE_CHARGED).toBe(before.FEE_APPLIED_TO_ORDER + before.FEE_FORFEIT_PLATFORM)
+    expect(before.FEE_CHARGED).toBe(before.FEE_REFUNDED + before.FEE_FORFEIT_PLATFORM)
   })
 
   it('every candidate defaults → DEFAULTED, remaining bidders refunded, stock released', async () => {
@@ -289,7 +284,8 @@ d('auctions (real database)', () => {
     expect(await stockOf(shopProductId)).toBe(1)
     const led = await feeLedger(id)
     expect(led.FEE_CHARGED).toBe(1000)
-    expect(led.FEE_FORFEIT_PLATFORM).toBe(1000) // both penalised
+    expect(led.FEE_FORFEIT_PLATFORM).toBe(500)  // only the first winner (fee still held) is penalised
+    expect(led.FEE_REFUNDED).toBe(500)          // the second-chance bidder's fee was returned at close
   })
 
   it('3 strikes → auto-blocked from auctions', async () => {

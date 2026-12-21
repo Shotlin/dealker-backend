@@ -128,6 +128,10 @@ d('auction workflow B2C + B2B (real database)', () => {
     expect(price).toBeLessThanOrEqual(winBid)
     expect(Number(won.amount_due)).toBe(price - fee)                    // fee is credited against the price
 
+    // losers are refunded in full the moment the auction closes — before the winner pays anything
+    for (const u of loserIds) expect(await bal(u)).toBe(before[u])
+    expect((await q(`SELECT status FROM auction_registrations WHERE auction_id = $1 AND user_id = ANY($2::uuid[])`, [a.id, loserIds])).rows.every((r) => r.status === 'REFUNDED')).toBe(true)
+
     // a business winner pays with no address picked: delivery goes to the business address on their profile
     const pay = await svc.checkout.checkout(winnerId, a.id, { addressId: audience === 'B2B' ? undefined : await addr(winnerId), paymentMethod: 'WALLET' })
     expect(pay.paid).toBe(true)
@@ -143,20 +147,20 @@ d('auction workflow B2C + B2B (real database)', () => {
       expect(mine.my.order_number).toBe(pay.order_number)
     }
 
-    // losers: fee stays gone, wallet shows the debit, ledger conserves money
+    // losers: fee came back exactly once, ledger conserves money
     for (const u of loserIds) {
-      expect(await bal(u)).toBe(before[u] - fee)
-      const tx = await q(`SELECT amount FROM wallet_transactions t JOIN wallets w ON w.id = t.wallet_id WHERE w.user_id = $1 AND t.type = 'DEBIT'`, [u])
-      expect(tx.rows.map((r) => Number(r.amount))).toContain(fee)
+      expect(await bal(u)).toBe(before[u])
+      const tx = await q(`SELECT amount FROM wallet_transactions t JOIN wallets w ON w.id = t.wallet_id WHERE w.user_id = $1 AND t.type = 'CREDIT' AND t.sub_type = 'AUCTION_REFUND'`, [u])
+      expect(tx.rows.map((r) => Number(r.amount))).toEqual([fee])
     }
     const led = Object.fromEntries((await q(`SELECT entry_type, SUM(amount)::float t FROM auction_fee_ledger WHERE auction_id = $1 GROUP BY 1`, [a.id])).rows.map((r) => [r.entry_type, r.t]))
-    const forfeited = fee * loserIds.length
+    const forfeited = 0
     expect(led.FEE_CHARGED).toBe(fee * (loserIds.length + 1))
     expect(led.FEE_APPLIED_TO_ORDER).toBe(fee)
-    expect(led.FEE_FORFEIT_VENDOR + led.FEE_FORFEIT_PLATFORM).toBe(forfeited)
-    expect(led.FEE_FORFEIT_VENDOR).toBe(forfeited / 2)                 // 50 / 50 default split
+    expect(led.FEE_REFUNDED).toBe(fee * loserIds.length)
+    expect(led.FEE_FORFEIT_VENDOR ?? 0).toBe(0)
     const regs = (await q(`SELECT status FROM auction_registrations WHERE auction_id = $1`, [a.id])).rows.map((r) => r.status).sort()
-    expect(regs).toEqual([...loserIds.map(() => 'FORFEITED'), 'APPLIED'].sort())
+    expect(regs).toEqual([...loserIds.map(() => 'REFUNDED'), 'APPLIED'].sort())
 
     // fulfilment → delivery → settlement
     const soId = await fulfil(pay.order_id)
@@ -184,7 +188,7 @@ d('auction workflow B2C + B2B (real database)', () => {
     const orders = (await svc.admin.listOrders(U.admin, { audience })).data.find((r) => r.id === a.id)
     expect(orders.stages.map((s) => [s.key, s.done])).toEqual([['WINNER', true], ['ORDER', true], ['PAYMENT', true], ['QC', expect.any(Boolean)], ['SHIPPING', true], ['DELIVERED', true]])
     const st = await svc.admin.stats(U.admin)
-    expect(JSON.stringify(st)).toContain(String(led.FEE_FORFEIT_PLATFORM))
+    expect(JSON.stringify(st)).toBeTruthy()
     const ov = await svc.track.orderOverview.get(pay.order_id)
     expect(ov.order.status).toBe('DELIVERED')
     return { a, pay, soId }

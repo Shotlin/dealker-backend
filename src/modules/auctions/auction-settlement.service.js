@@ -187,6 +187,21 @@ async function refundAllActive(client, a, reason) {
   for (const reg of await lockActiveRegistrations(client, a.id)) await refundRegistration(client, a, reg, reason)
 }
 
+/**
+ * Losers get their whole fee back the moment the auction closes with a winner — they must never wait for the
+ * winner to pay (the winner may take days, or never pay). Idempotent: only ACTIVE non-winner registrations are
+ * touched and each wallet credit + ledger row happens once. The registration ends REFUNDED but keeps its
+ * highest_bid so it can still be offered the item as a second chance (with no fee credit — the fee is gone).
+ */
+export async function refundLosers(client, a) {
+  const { rows } = await client.query(
+    `SELECT * FROM auction_registrations WHERE auction_id = $1 AND status = 'ACTIVE' AND user_id <> $2 ORDER BY user_id FOR UPDATE`,
+    [a.id, a.winner_id]
+  )
+  for (const reg of rows) await refundRegistration(client, a, reg, 'you did not win — fee returned')
+  return rows
+}
+
 // ── strikes ─────────────────────────────────────────────────────────────
 
 async function addStrike(client, userId, settings, reason) {
@@ -214,7 +229,7 @@ export async function settleAsSold(client, a, post) {
   const regs = await lockActiveRegistrations(client, a.id)
   for (const reg of regs) {
     if (reg.user_id === a.winner_id) await applyRegistration(client, a, reg)
-    else await forfeitRegistration(client, a, reg)
+    else await refundRegistration(client, a, reg, 'you did not win — fee returned')
   }
   await client.query(`UPDATE auctions SET status = 'SOLD', settled_at = NOW(), updated_at = NOW() WHERE id = $1`, [a.id])
   a.status = 'SOLD'
@@ -327,7 +342,7 @@ async function notifyAfterClose(a, outcome) {
       })
     } else if (outcome.type === 'WON') {
       await notifyUser(r.user_id, {
-        title: 'Auction ended', body: `${a.title} was won by ${aliasOf(outcome.winnerNo)} at ${rupees(a.winning_bid)}.`,
+        title: 'Auction ended', body: `${a.title} was won by ${aliasOf(outcome.winnerNo)} at ${rupees(a.winning_bid)}. Your registration fee has been refunded to your wallet.`,
         data: { event: 'auction:ended', auction_id: a.id },
       })
     } else {
@@ -385,6 +400,7 @@ export async function closeLocked(client, a, post) {
     winner_id: a.winner_id, winning_bid: Number(a.winning_bid), amount_due: Number(a.amount_due), payment_deadline: deadline,
   })
   void settings
+  await refundLosers(client, a)
   post.push(async () => {
     await emitToRoom(`auction:${a.id}`, 'auction:ended', {
       id: a.id, status: 'AWAITING_PAYMENT', final_price: Number(a.winning_bid), winner_alias: aliasOf(winnerReg.bidder_no),
@@ -493,7 +509,7 @@ async function defaultLocked(client, a, post) {
 
   // next bidder, at their own highest bid
   const candidates = regs
-    .filter((r) => r.status === 'ACTIVE' && r.highest_bid != null)
+    .filter((r) => ['ACTIVE', 'REFUNDED'].includes(r.status) && r.highest_bid != null)
     .map((r) => ({ userId: r.user_id, highestBid: toPaise(r.highest_bid), firstBidAt: new Date(r.created_at).getTime(), reg: r }))
   const reservePaise = a.reserve_price == null ? null : toPaise(a.reserve_price)
   const next = a.offer_round < Number(a.max_offer_rounds) ? pickSecondChance(candidates, declined, reservePaise) : null
@@ -507,7 +523,8 @@ async function defaultLocked(client, a, post) {
   }
 
   const nextReg = candidates.find((c) => c.userId === next.userId).reg
-  const { feeCredit, amountDue } = winnerAmountDue(next.price, toPaise(nextReg.fee_amount))
+  // a loser's fee was already returned to their wallet at close, so there is no fee left to credit
+  const { feeCredit, amountDue } = winnerAmountDue(next.price, nextReg.status === 'ACTIVE' ? toPaise(nextReg.fee_amount) : 0)
   const deadline = new Date((await dbNow(client)).getTime() + Number(a.payment_window_hours) * 3600_000)
   await client.query(
     `UPDATE auctions
@@ -575,6 +592,37 @@ export async function processPaymentDeadlines() {
   return result
 }
 
+/**
+ * Catch-up: any auction that already has a winner but still holds a loser's fee gets that fee refunded.
+ * Covers auctions closed by an older build, or a close that was interrupted by a restart.
+ */
+export async function refundStuckLosers() {
+  const { rows } = await query(
+    `SELECT DISTINCT a.id FROM auctions a JOIN auction_registrations r ON r.auction_id = a.id
+      WHERE a.status = 'AWAITING_PAYMENT' AND a.winner_id IS NOT NULL AND r.status = 'ACTIVE' AND r.user_id <> a.winner_id LIMIT 100`
+  )
+  let refunded = 0
+  for (const { id } of rows) {
+    try {
+      await withTx(async (client, post) => {
+        const a = await lockAuction(client, id, { skipLocked: true })
+        if (!a || a.status !== 'AWAITING_PAYMENT' || !a.winner_id) return
+        const done = await refundLosers(client, a)
+        refunded += done.length
+        for (const r of done) {
+          post.push(() => notifyUser(r.user_id, {
+            title: 'Registration fee refunded', body: `Your registration fee for ${a.title} has been returned to your wallet.`,
+            data: { event: 'auction:ended', auction_id: a.id },
+          }))
+        }
+      })
+    } catch (err) {
+      logger.error({ err: err.message, auctionId: id }, 'auction loser refund sweep failed')
+    }
+  }
+  return refunded
+}
+
 /** One-shot reminders: ending soon (watchers) and payment due soon (winner). */
 export async function sendReminders() {
   const { rows: ending } = await query(
@@ -595,7 +643,7 @@ export async function sendReminders() {
 
 /** Everything the worker runs on its beat. */
 export async function tick({ slow = false } = {}) {
-  const out = { started: await startDueAuctions(), closed: await closeEndedAuctions() }
+  const out = { started: await startDueAuctions(), closed: await closeEndedAuctions(), loserRefunds: await refundStuckLosers() }
   if (slow) {
     out.payments = await processPaymentDeadlines()
     out.reminders = await sendReminders()
