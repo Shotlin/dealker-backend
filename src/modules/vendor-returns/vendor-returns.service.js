@@ -118,6 +118,17 @@ const YOUR_TURN = `(rr.status = 'PENDING' AND CASE
   WHEN rr.return_approved_at IS NULL THEN vr.id IS NULL
   ELSE COALESCE(rp.status, 'FAILED') IN ('FAILED', 'CANCELLED') END)`
 
+/** Returns that wait for this vendor now, for the pending-work list. */
+export async function waitingForVendor(vendorId) {
+  const { rows } = await query(
+    `SELECT rr.id, o.order_number, rr.updated_at, rr.return_approved_at, rp.status AS pickup_status
+       FROM refund_requests rr JOIN orders o ON o.id = rr.order_id
+       LEFT JOIN refund_pickups rp ON rp.refund_request_id = rr.id
+       LEFT JOIN refund_vendor_responses vr ON vr.refund_request_id = rr.id AND vr.vendor_id = $1
+      WHERE ${MINE} AND ${YOUR_TURN} ORDER BY rr.updated_at LIMIT 20`, [vendorId])
+  return rows
+}
+
 /** Where in the vendor's day the return sits. */
 function vendorStage(row) {
   if (row.status === 'APPROVED') return 'REFUNDED'

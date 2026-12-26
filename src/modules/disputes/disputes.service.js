@@ -69,9 +69,9 @@ const group = (rows, key) => rows.reduce((m, r) => ((m[r[key]] ||= []).push(r), 
 const vendorRef = (v) => ({ id: v.id, name: v.name, phone: v.phone })
 
 async function returns(ids) {
-  const [{ rows }, vendors, { rows: answers }, { rows: decisions }] = await Promise.all([
+  const [{ rows }, vendors, { rows: answers }, { rows: decisions }, { rows: chats }] = await Promise.all([
     query(
-      `SELECT rr.id, rr.order_id, rr.status, rr.reason, rr.reason_code, rr.evidence, rr.computed_amount, rr.created_at, o.order_number, rr.return_approved_at, rr.receive_problem,
+      `SELECT rr.id, rr.order_id, rr.status, rr.reason, rr.reason_code, rr.evidence, rr.computed_amount, rr.created_at, o.order_number, rr.return_approved_at, rr.receive_problem, rr.receive_problem_at,
               (SELECT p.status FROM refund_pickups p WHERE p.refund_request_id = rr.id) AS pickup_status,
               u.name AS customer_name, u.phone AS customer_phone, EXISTS (SELECT 1 FROM auctions a WHERE a.order_id = rr.order_id) AS auction
          FROM refund_requests rr JOIN orders o ON o.id = rr.order_id JOIN users u ON u.id = rr.customer_id
@@ -85,7 +85,14 @@ async function returns(ids) {
       `SELECT e.refund_request_id AS rid, (e.metadata->>'vendorId')::uuid AS vendor_id, v.name AS name, e.metadata->>'kind' AS kind, e.body AS note, e.created_at AS at
          FROM refund_case_events e LEFT JOIN vendors v ON v.id = (e.metadata->>'vendorId')::uuid
         WHERE e.refund_request_id = ANY($1::uuid[]) AND e.metadata->>'kind' IN ('VENDOR_APPROVED','VENDOR_REJECTED') ORDER BY e.created_at`, [ids]),
+    // the last thing each side wrote in its private chat about this return
+    query(
+      `SELECT DISTINCT ON (t.refund_request_id, t.user_id, t.channel = 'VENDOR_APP') t.refund_request_id AS rid, t.channel = 'VENDOR_APP' AS by_vendor, t.agent_unread, m.body, m.created_at AS at
+         FROM support_tickets t JOIN support_messages m ON m.ticket_id = t.id AND m.sender_type = 'CUSTOMER' AND NOT m.is_internal
+        WHERE t.refund_request_id = ANY($1::uuid[]) ORDER BY t.refund_request_id, t.user_id, t.channel = 'VENDOR_APP', m.created_at DESC`, [ids]),
   ])
+  const byChats = group(chats, 'rid')
+  const wrote = (id, vendor) => (byChats[id] || []).filter((c) => c.by_vendor === vendor).map((c) => ({ text: c.body || 'Sent a file', label: 'In chat', evidence: [], at: c.at }))
   const byVendors = group(vendors, 'rid'), byAnswers = group(answers, 'rid'), byDecisions = group(decisions, 'rid')
   return rows.map((r) => ({
     entity_type: 'refund_request', id: r.id, source: r.auction ? 'AUCTION' : 'RETAIL', reference: r.order_number, order_id: r.order_id,
@@ -94,10 +101,13 @@ async function returns(ids) {
     raised_at: r.created_at, amount: Number(r.computed_amount),
     customer: { name: r.customer_name, phone: r.customer_phone },
     vendors: (byVendors[r.id] || []).map(vendorRef),
-    customer_says: [{ text: r.reason, label: REASONS[r.reason_code] || null, evidence: r.evidence || [], at: r.created_at }],
+    customer_says: [{ text: r.reason, label: REASONS[r.reason_code] || null, evidence: r.evidence || [], at: r.created_at }, ...wrote(r.id, false)],
+    unread: (byChats[r.id] || []).reduce((s, c) => s + Number(c.agent_unread || 0), 0),
     vendor_says: [
       ...(byAnswers[r.id] || []).map((a) => ({ vendor_name: a.name, text: a.note, label: a.stance === 'AGREE' ? 'Agrees to the return' : 'Disputes the return', evidence: a.evidence || [], at: a.at })),
       ...(byDecisions[r.id] || []).map((d) => ({ vendor_name: d.name, text: d.note, label: d.kind === 'VENDOR_APPROVED' ? 'Approved the return' : 'Rejected the return', evidence: [], at: d.at })),
+      ...(r.receive_problem ? [{ text: r.receive_problem, label: 'Problem with the returned item', evidence: [], at: r.receive_problem_at }] : []),
+      ...wrote(r.id, true),
     ],
   }))
 }

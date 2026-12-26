@@ -4,7 +4,7 @@
  *
  * item = { key, target, id, tone 'PAY' | 'WORK', title, text, amount, action, count, overdue, chargeIds, since }
  *   target  which page the button opens (the app knows the routes): COMMISSION, LEAD_FEE, DEMAND_PAY, DEMAND_ORDER, REQUIREMENT,
- *           REPAIR_PAY, REPAIR_MINE, REPAIR_JOB, ORDERS
+ *           REPAIR_PAY, REPAIR_MINE, REPAIR_JOB, RETURN, ORDERS
  *
  * @module modules/pending-work
  */
@@ -20,11 +20,12 @@ const SOURCES = {
   /** Commission first: overdue commission blocks new leads. */
   async commission({ vendorId }) {
     const { rows: [c] } = await query(
-      `SELECT COALESCE(SUM(commission_amount), 0) AS due, COUNT(*)::int AS deals, array_agg(id) AS ids, bool_or(commission_due_at < NOW()) AS late, MIN(completed_at) AS since
+      `SELECT COALESCE(SUM(commission_amount), 0) AS due, COUNT(*)::int AS deals, array_agg(id) AS ids, bool_or(commission_due_at < NOW()) AS late, MIN(completed_at) AS since,
+              (array_agg(COALESCE(CASE WHEN section = 'PRODUCT' THEN (SELECT i.product_name FROM order_items i WHERE i.seller_order_id = deal_id ORDER BY i.created_at LIMIT 1) END, NULLIF(title, ''), deal_code) ORDER BY completed_at))[1] AS first
          FROM deal_charges WHERE vendor_id = $1 AND commission_status = 'DUE'`, [vendorId])
     if (!c.deals || !(n(c.due) > 0)) return []
     return [{ key: 'commission', target: 'COMMISSION', tone: 'PAY', title: c.late ? 'Commission is overdue' : 'Commission to pay',
-      text: c.late ? 'Pay it to accept new customers again.' : `Dealkr commission for ${c.deals} finished ${c.deals === 1 ? 'job' : 'jobs'}.`,
+      text: c.late ? 'Pay it to accept new customers again.' : `Dealkr commission for ${c.first}${c.deals > 1 ? ` and ${c.deals - 1} more` : ''}.`,
       amount: n(c.due), action: 'Pay now', chargeIds: c.ids, overdue: Boolean(c.late), since: c.since }]
   },
 
@@ -96,6 +97,15 @@ const SOURCES = {
                       AND e.id > (SELECT COALESCE(MAX(b.id), 0) FROM repair_events b WHERE b.request_id = r.id AND b.kind = 'IN_REPAIR'))))
         ORDER BY r.updated_at DESC LIMIT 20`, [vendorId])
     return rows.map((r) => ({ key: `job:${r.id}`, target: 'REPAIR_JOB', id: r.id, tone: 'WORK', title: r.status === 'ACCEPTED' ? 'Book the repair pickup' : 'Send the repaired phone back', text: r.code, action: 'Book', since: r.since }))
+  },
+
+  /** Customer returns: answer, collect the item, or say that it is back. */
+  async returns({ vendorId }) {
+    const { waitingForVendor } = await import('../vendor-returns/vendor-returns.service.js')
+    return (await waitingForVendor(vendorId)).map((r) => {
+      const [title, action] = r.pickup_status === 'RECEIVED' ? ['Check the returned item', 'Check'] : r.return_approved_at ? ['Arrange the return pickup', 'Arrange'] : ['A customer asks for a return', 'Answer']
+      return { key: `return:${r.id}`, target: 'RETURN', id: r.id, tone: 'WORK', title, text: `Order ${r.order_number}`, action, since: r.updated_at }
+    })
   },
 
   async newOrders({ vendorId }) {

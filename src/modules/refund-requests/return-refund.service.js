@@ -112,9 +112,13 @@ export async function splitRefund(client, { orderId, amount, destination }) {
 /** What will happen with the money, for the approve dialog. */
 export async function refundPreview(id) {
   const r = await load(id)
-  const amount = round2(r.computed_amount)
+  // After a check the customer may have accepted a lower price: that is what startRefund sends.
+  const { rows: [qc] } = await query('SELECT price_status, revised_price FROM refund_qc WHERE refund_request_id = $1', [id])
+  const lower = qc?.revised_price != null ? round2(qc.revised_price) : null
+  const amount = r.resolved_amount != null ? round2(r.resolved_amount) : qc?.price_status === 'ACCEPTED' && lower != null ? lower : round2(r.computed_amount)
+  const asked = ['PROPOSED', 'CLARIFICATION'].includes(qc?.price_status) ? { status: qc.price_status, price: lower } : null
   const online = r.status === 'PENDING' ? await onlineLeft({ query }, r.order_id) : 0
-  return { amount, online: Math.min(amount, online), other: round2(amount - Math.min(amount, online)) }
+  return { amount, online: Math.min(amount, online), other: round2(amount - Math.min(amount, online)), asked }
 }
 
 // ── approve ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -330,6 +334,8 @@ export async function finishRefund(id) {
       await client.query('UPDATE refund_requests SET last_error = $2 WHERE id = $1', [id, err ?? null])
       return null
     }
+    // "Refunded" needs the money on record: the sent parts must add up to the amount.
+    if (cur.resolved_amount == null || Math.abs(parts.reduce((s, p) => s + Number(p.amount), 0) - Number(cur.resolved_amount)) > 0.01) return null
     const full = cur.scope === 'FULL_ORDER'
     await client.query(
       `UPDATE refund_requests SET status = 'APPROVED', refunded_at = NOW(), resolved_at = NOW(), last_error = NULL,
@@ -365,6 +371,13 @@ async function closed(id) {
 export async function retryRefund(id) {
   const r = await load(id)
   if (r.status !== 'PROCESSING') throw fail('There is no refund waiting to be sent.', 'INVALID_STATE')
+  if (!(await refundParts(id)).length && !(Number(r.resolved_amount) === 0 && r.refund_started_at)) {
+    // Started before refunds were recorded, and never finished. The money may or may not have gone out: a person must look.
+    const text = 'An old refund attempt did not finish. Check the customer’s Dealkr wallet and Razorpay first. Refund only if the money was not sent.'
+    await query(`UPDATE refund_requests SET status = 'PENDING', last_error = $2, updated_at = NOW() WHERE id = $1 AND status = 'PROCESSING'`, [id, text])
+    await alertTeam(r, `Check an old refund · ${r.order_number}`, text, 'return-old')
+    return { refunded: false }
+  }
   await query(`UPDATE order_cancel_refunds SET status = 'PENDING', attempts = 0, updated_at = NOW() WHERE refund_request_id = $1 AND status = 'FAILED'`, [id])
   const { processCancelRefunds } = await import('../orders/order-refund.js')
   await processCancelRefunds(r.order_id)

@@ -93,10 +93,16 @@ d('return first, refund after (real database)', () => {
     expect(await request(id)).toMatchObject({ status: 'PENDING', order_status: 'DELIVERED', payment_status: 'PAID', refunded_at: null })
     expect(gateway.sent).toHaveLength(0); expect(await wallet(o.cust.id)).toBe(0); expect(await ledger(V.vendorId)).toBe(980)
     expect(await stage(id, V)).toBe('ARRANGE_PICKUP')
+    // it is the vendor's turn: counted, listed first, and in the pop-up when the app opens
+    const waiting = async () => (await ok('GET', '/manage/pending-work', V.token)).items.find((i) => i.target === 'RETURN')
+    expect(await waiting()).toMatchObject({ id, title: 'Arrange the return pickup' })
+    expect(await ok('GET', '/manage/returns/summary', V.token)).toMatchObject({ needs_response: 1, with_team: 0 })
     // not before the item is back
     expect((await call('POST', `/admin/refund-requests/${id}/refund`, T.admin.token, {})).body.code).toBe('NOT_RECEIVED')
     await pickup(id, V)
     expect(await stage(id, V)).toBe('ON_THE_WAY')
+    expect(await waiting()).toBeUndefined()
+    expect(await ok('GET', '/manage/returns/summary', V.token)).toMatchObject({ needs_response: 0, with_team: 1 })
     const det = await ok('GET', `/manage/returns/${id}`, V.token)
     expect(det).toMatchObject({ can_confirm_received: true, refund_on_receive: true, money: { on_hold: 980, commission_cancelled: 20 } })
     // double tap
@@ -108,6 +114,41 @@ d('return first, refund after (real database)', () => {
     expect(await stage(id, V)).toBe('REFUNDED')
     expect((await call('POST', `/admin/refund-requests/${id}/refund`, T.admin.token, {})).status).toBe(409)
     expect((await one(`SELECT COUNT(*)::int n FROM order_status_history WHERE order_id = $1 AND to_status = 'REFUNDED'`, [o.id])).n).toBe(1)
+  })
+
+  it('an old unfinished refund without any payment on record is never closed as refunded', async () => {
+    const V = await mkVendor('RR Old'); const o = await order([V], { online: 1000 }); const id = await ask(o)
+    await q(`UPDATE refund_requests SET status = 'PROCESSING', last_error = NULL WHERE id = $1`, [id])
+    await refunds.finishRefund(id)
+    expect((await request(id)).status).toBe('PROCESSING')
+    expect((await ok('POST', `/admin/refund-requests/${id}/refund/retry`, T.admin.token)).refunded).toBe(false)
+    expect(await request(id)).toMatchObject({ status: 'PENDING', order_status: 'DELIVERED', payment_status: 'PAID' })
+    expect((await request(id)).last_error).toMatch(/Check the customer/)
+    expect(gateway.sent).toHaveLength(0); expect(await wallet(o.cust.id)).toBe(0)
+  })
+
+  it('a lower price after the check: the page shows and sends the accepted price', async () => {
+    const V = await mkVendor('RR Lower'); const o = await order([V], { online: 1000 }); const id = await ask(o)
+    await approve(id, { refundTo: 'wallet' }); await pickup(id, V)
+    await q(`INSERT INTO refund_qc (refund_request_id, checks, original_price, revised_price, price_status) VALUES ($1, '[]'::jsonb, 1000, 700, 'PROPOSED')`, [id])
+    const flow = async () => (await ok('GET', `/admin/refund-requests/${id}/case`, T.admin.token)).flow
+    expect((await flow()).money).toMatchObject({ amount: 1000, asked: { status: 'PROPOSED', price: 700 } })
+    await q(`UPDATE refund_qc SET price_status = 'ACCEPTED' WHERE refund_request_id = $1`, [id])
+    expect((await flow()).money).toMatchObject({ amount: 700, asked: null })
+    await ok('POST', `/manage/returns/${id}/received`, V.token, { ok: true })
+    expect(await wallet(o.cust.id)).toBe(700); expect((await request(id)).status).toBe('APPROVED')
+  })
+
+  it('what the vendor writes in chat is in the dispute, with a new-message count and an alert', async () => {
+    const V = await mkVendor('RR Chat'); const o = await order([V], { online: 1000 }); const id = await ask(o)
+    const t = (await ok('POST', '/admin/support/tickets/start', T.admin.token, { refundRequestId: id, vendorId: V.vendorId })).ticket.id
+    await ok('POST', `/support/tickets/${t}/messages`, V.token, { body: 'I have the packing video' })
+    const d1 = await ok('GET', `/admin/disputes/refund_request/${id}`, T.admin.token)
+    expect(d1.unread).toBe(1); expect(d1.vendor_says.at(-1)).toMatchObject({ label: 'In chat', text: 'I have the packing video' })
+    expect(d1.customer_says).toHaveLength(1)
+    const c = await ok('GET', `/admin/refund-requests/${id}/case`, T.admin.token)
+    expect(c.conversations.find((x) => x.id === t)).toMatchObject({ by_seller: true, vendor_id: V.vendorId, unread: 1 })
+    expect(await one(`SELECT link FROM admin_alerts WHERE type = 'VENDOR_REPLIED' ORDER BY created_at DESC LIMIT 1`)).toMatchObject({ link: `/refund-requests/${id}` })
   })
 
   it('advance online + cash on delivery: the advance goes back online, the cash part to the wallet', async () => {
