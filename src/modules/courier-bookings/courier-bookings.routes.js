@@ -6,6 +6,7 @@
  */
 import { requireVendorScope } from '../../middlewares/vendor-scope.js'
 import * as courier from './courier-bookings.service.js'
+import { listPricing, savePricing } from './delivery-pricing.service.js'
 
 const wrap = (fn) => async (req, reply) => {
   try { return await fn(req, reply) } catch (e) {
@@ -43,6 +44,17 @@ export default async function vendorCourierRoutes(fastify) {
 
 /** Admin dashboard — /api/v1/admin/courier */
 export async function adminCourierRoutes(fastify) {
+  const view = [fastify.authenticate, fastify.requirePermission('shipping.view')]
+  // which price each kind of cart order uses: Dealkr's own or Delhivery's
+  fastify.get('/pricing', { preHandler: view }, wrap(async () => ({ success: true, data: { flows: await listPricing(), delhivery: await courier.availability() } })))
+  fastify.put('/pricing/:flow', { preHandler: [fastify.authenticate, fastify.requirePermission('shipping_providers.manage')] }, wrap(async (req) => ({ success: true, data: await savePricing(req.params.flow, req.body || {}, req.user.id) })))
+  // Delhivery's price calculator: nothing is booked
+  fastify.get('/rate', { preHandler: view }, wrap(async (req) => {
+    const { shopPin, customerPin, weightGrams, trip, cod } = req.query || {}
+    return { success: true, data: await courier.lookupRate({ leg: trip === 'REVERSE' ? 'REVERSE' : 'FORWARD', shopPin, customerPin, weightGrams: Number(weightGrams), cod: Number(cod) || 0 }) }
+  }))
+  fastify.get('/:kind/:orderId/cost', { preHandler: view }, wrap(async (req) => ({ success: true,
+    data: await courier.parcelCost(req.params.kind, req.params.orderId, { leg: req.query?.leg || null, weightGrams: Math.round(Number(req.query?.weightGrams)) || null }) })))
   register(fastify, [fastify.authenticate, fastify.requirePermission('shipping.manage')], () => null)
   fastify.get('/', { preHandler: [fastify.authenticate, fastify.requirePermission('shipping.view')] },
     wrap(async (req) => ({ success: true, ...(await courier.listBookings({ page: Number(req.query?.page) || 1, limit: Math.min(100, Number(req.query?.limit) || 25), status: String(req.query?.status || '') })) })))

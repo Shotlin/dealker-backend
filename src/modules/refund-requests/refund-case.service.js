@@ -1,5 +1,6 @@
 import { query, getClient } from '../../config/database.js'
 import { orderOverview } from '../order-overview/order-overview.service.js'
+import { returnStep, STEP_LABEL } from './return-steps.js'
 import { supportService } from '../support/support.service.js'
 
 /**
@@ -27,10 +28,12 @@ const CHECK_KEYS = new Set(CHECKS.map((c) => c.key))
 const REQUEST_SELECT = `
   SELECT r.*, o.order_number, o.total_payable AS order_total, o.wallet_amount AS order_wallet_amount, o.status AS order_status,
          u.name AS customer_name, u.phone AS customer_phone, u.email AS customer_email,
+         rp.status AS pickup_status, rp.awb AS pickup_awb, rp.courier_name AS pickup_courier, rp.tracking_url AS pickup_url, rp.scheduled_at AS pickup_at, rp.received_at,
          io.name AS owner_name, io.email AS owner_email, ru.name AS resolved_by_name
     FROM refund_requests r
     JOIN orders o ON o.id = r.order_id
     LEFT JOIN users u ON u.id = r.customer_id
+    LEFT JOIN refund_pickups rp ON rp.refund_request_id = r.id
     LEFT JOIN users io ON io.id = r.investigation_owner
     LEFT JOIN users ru ON ru.id = r.resolved_by`
 
@@ -111,7 +114,9 @@ export const refundCaseService = {
 
     // Every chat about this return (or this order). Staff see internal notes too.
     const ticketRows = (await query(
-      `SELECT t.id, t.ticket_number, t.subject, t.status, t.created_at, t.refund_request_id, t.channel, a.name AS assignee_name, ou.name AS owner_name
+      `SELECT t.id, t.ticket_number, t.subject, t.status, t.created_at, t.refund_request_id, t.channel, t.agent_unread, a.name AS assignee_name, ou.name AS owner_name,
+              (SELECT vu.vendor_id FROM vendor_users vu JOIN seller_orders so ON so.vendor_id = vu.vendor_id
+                WHERE vu.user_id = t.user_id AND so.order_id = $2 AND t.channel = 'VENDOR_APP' LIMIT 1) AS vendor_id
          FROM support_tickets t LEFT JOIN users a ON a.id = t.assigned_to LEFT JOIN users ou ON ou.id = t.user_id
         WHERE t.refund_request_id = $1 OR (t.order_id = $2 AND t.refund_request_id IS NULL)
         ORDER BY t.created_at`, [id, r.order_id])).rows
@@ -123,7 +128,7 @@ export const refundCaseService = {
       id: t.id, number: t.ticket_number, subject: t.subject, status: t.status, started_at: t.created_at, assignee: t.assignee_name,
       linked_to_request: t.refund_request_id === id,
       // A ticket opened from the vendor app is the SELLER's chat, not the customer's.
-      by_seller: t.channel === 'VENDOR_APP',
+      by_seller: t.channel === 'VENDOR_APP', vendor_id: t.vendor_id, unread: Number(t.agent_unread || 0),
       messages: msgRows.filter((m) => m.ticket_id === t.id).map((m) => ({
         id: m.id, from: m.sender_type,
         name: m.sender_type === 'CUSTOMER' ? (t.channel === 'VENDOR_APP' ? `${t.owner_name || 'Seller'} (seller)` : r.customer_name) : m.sender_type === 'SYSTEM' ? 'Dealkr' : m.sender_name,
@@ -213,16 +218,26 @@ export const refundCaseService = {
     const due = r.investigation_due_at ? new Date(r.investigation_due_at) : null
     const msLeft = due ? due.getTime() - Date.now() : null
     const agents = await supportService.agents()
+    const { refundParts, refundPreview, CHECK_HOURS } = await import('./return-refund.service.js')
+    const step = returnStep(r)
     const amount = r.resolved_amount != null ? Number(r.resolved_amount) : Number(r.computed_amount)
 
     return {
       request: {
         id: r.id, status: r.status === 'PROCESSING' ? 'PENDING' : r.status, scope: wholeOrder ? 'ALL' : 'SPECIFIC', reason: r.reason, source: r.source,
-        amount, claimed_amount: Number(r.computed_amount), refund_to: r.status === 'APPROVED' ? (r.refund_destination === 'WALLET' ? 'wallet' : 'original') : null,
-        preferred_destination: r.refund_destination === 'WALLET' ? 'wallet' : 'original',
+        amount, claimed_amount: Number(r.computed_amount), refund_to: r.status === 'APPROVED' ? ({ WALLET: 'wallet', UPI: 'upi' }[r.refund_destination] ?? 'original') : null,
+        preferred_destination: { WALLET: 'wallet', UPI: 'upi' }[r.refund_destination] ?? 'original', upi_id: r.refund_upi_id,
         created_at: r.created_at, resolved_at: r.resolved_at, resolved_by: r.resolved_by_name, admin_note: r.admin_notes, last_error: r.last_error,
         order: { id: r.order_id, number: r.order_number, status: r.order_status, total: Number(r.order_total), wallet_used: Number(r.order_wallet_amount || 0) },
         customer: { id: r.customer_id, name: r.customer_name, phone: r.customer_phone, email: r.customer_email },
+      },
+      // The return itself: where it is, what happens to the money, and what stops it.
+      flow: {
+        step, label: STEP_LABEL[step], team_approved: Boolean(r.team_approved_at), return_approved_at: r.return_approved_at,
+        pickup: r.pickup_status ? { status: r.pickup_status, awb: r.pickup_awb, courier: r.pickup_courier, tracking_url: r.pickup_url, scheduled_at: r.pickup_at, received_at: r.received_at } : null,
+        problem: r.receive_problem, waiting: r.status === 'PENDING' ? r.last_error : null, no_return_reason: r.no_return_reason,
+        auto_refund_at: step === 'RECEIVED' && r.team_approved_at && !r.last_error && r.received_at ? new Date(new Date(r.received_at).getTime() + CHECK_HOURS * 3600000).toISOString() : null,
+        money: await refundPreview(id), parts: await refundParts(id),
       },
       investigation: {
         status: r.investigation_status, started_at: r.investigation_started_at, due_at: iso(due), owner: r.investigation_owner ? { id: r.investigation_owner, name: r.owner_name, email: r.owner_email } : null,
@@ -357,10 +372,10 @@ export const refundCaseService = {
   },
 
   /** Called inside approve/reject transactions so the case file always records the decision. */
-  async recordDecision(client, id, { approved, amount, destination, note, actorId }) {
+  async recordDecision(client, id, { approved, amount, destination, note, actorId, sentTo = null }) {
     await client.query(`UPDATE refund_requests SET investigation_status = 'DECIDED' WHERE id = $1`, [id])
     await logEvent(client, id, approved
-      ? { type: 'APPROVED', party: 'TEAM', title: 'Refund approved', body: `₹${Number(amount).toLocaleString('en-IN')} sent to ${destination === 'WALLET' ? 'the customer’s wallet' : 'the original payment method'}.${note ? ` ${note}` : ''}`, actorId, metadata: { amount, destination } }
+      ? { type: 'APPROVED', party: 'TEAM', title: 'Refund sent', body: `${sentTo || `₹${Number(amount).toLocaleString('en-IN')} to ${destination === 'WALLET' ? 'the customer’s wallet' : 'the original payment method'}`}.${note ? ` ${note}` : ''}`, actorId, metadata: { amount, destination } }
       : { type: 'REJECTED', party: 'TEAM', title: 'Refund rejected', body: note || null, actorId })
   },
 }

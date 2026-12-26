@@ -8,7 +8,7 @@ vi.mock('../../../src/plugins/socketio.plugin.js', () => ({ getSocketIo: vi.fn((
 vi.mock('../../../src/plugins/socket-emitter.js', () => ({ getSocketEmitter: vi.fn(() => ({ to: vi.fn() })) }))
 
 const { ReturnJourneyService, pickupStatusFromShipping } = await import('../../../src/modules/refund-requests/return-journey.service.js')
-const { RefundRequestsService, toCustomerView } = await import('../../../src/modules/refund-requests/refund-requests.service.js')
+const { toCustomerView } = await import('../../../src/modules/refund-requests/refund-requests.service.js')
 
 beforeEach(() => { db.query.mockReset(); db.query.mockImplementation(async () => ({ rows: [] })) })
 
@@ -78,37 +78,5 @@ describe('QC price revision', () => {
     expect(await svc.approvalAmount('rr1')).toBeNull()
     db.query.mockImplementation(async () => ({ rows: [] }))
     expect(await svc.approvalAmount('rr1')).toBeNull()
-  })
-})
-
-describe('RefundRequestsService.approve with a QC price', () => {
-  const pending = { id: 'rr1', order_id: 'o1', order_number: 'M-1', customer_id: 'c1', shop_id: null, status: 'PENDING', scope: 'FULL_ORDER', computed_amount: '10499.00', refund_destination: 'WALLET', reason: 'x' }
-  function build(journey) {
-    const repo = {
-      findById: vi.fn(async () => pending),
-      findOrderForRefund: vi.fn(async () => ({ id: 'o1', order_number: 'M-1', status: 'DELIVERED', payment_status: 'PAID' })),
-      findPaymentForOrder: vi.fn(async () => null),
-      claimForProcessing: vi.fn(async () => ({ ...pending, status: 'PROCESSING' })),
-      releaseClaim: vi.fn(), finalize: vi.fn(async () => ({ ...pending, status: 'APPROVED' })),
-    }
-    const creditWallet = vi.fn(async () => ({}))
-    const service = new RefundRequestsService({
-      repository: repo, journey, fastify: { io: null }, notifier: null,
-      adminOrdersRepo: { updateStatus: vi.fn() }, customersRepo: { creditWallet },
-    })
-    return { service, repo, creditWallet }
-  }
-  it('refunds the price the customer accepted, not the original', async () => {
-    const { service, creditWallet, repo } = build({ approvalAmount: vi.fn(async () => 9999) })
-    await service.approve('rr1', { userId: 'a1', role: 'ADMIN' })
-    expect(creditWallet).toHaveBeenCalledWith('c1', 9999, expect.any(String))
-    expect(repo.finalize).toHaveBeenCalledWith('rr1', expect.objectContaining({ resolvedAmount: 9999 }))
-  })
-  it('does not claim or move money while the price is unanswered', async () => {
-    const err = Object.assign(new Error('wait'), { code: 'QC_PRICE_PENDING', statusCode: 409 })
-    const { service, creditWallet, repo } = build({ approvalAmount: vi.fn(async () => { throw err }) })
-    await expect(service.approve('rr1', { userId: 'a1', role: 'ADMIN' })).rejects.toMatchObject({ code: 'QC_PRICE_PENDING' })
-    expect(repo.claimForProcessing).not.toHaveBeenCalled()
-    expect(creditWallet).not.toHaveBeenCalled()
   })
 })

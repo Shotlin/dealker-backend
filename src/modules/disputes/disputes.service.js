@@ -8,6 +8,7 @@
  *
  * @module modules/disputes/disputes.service
  */
+import { returnStep, STEP_LABEL } from '../refund-requests/return-steps.js'
 import { query } from '../../config/database.js'
 
 export const ENTITY_TYPES = ['refund_request', 'b2b_order', 'repair', 'ticket']
@@ -70,7 +71,8 @@ const vendorRef = (v) => ({ id: v.id, name: v.name, phone: v.phone })
 async function returns(ids) {
   const [{ rows }, vendors, { rows: answers }, { rows: decisions }] = await Promise.all([
     query(
-      `SELECT rr.id, rr.order_id, rr.status, rr.reason, rr.reason_code, rr.evidence, rr.computed_amount, rr.created_at, o.order_number,
+      `SELECT rr.id, rr.order_id, rr.status, rr.reason, rr.reason_code, rr.evidence, rr.computed_amount, rr.created_at, o.order_number, rr.return_approved_at, rr.receive_problem,
+              (SELECT p.status FROM refund_pickups p WHERE p.refund_request_id = rr.id) AS pickup_status,
               u.name AS customer_name, u.phone AS customer_phone, EXISTS (SELECT 1 FROM auctions a WHERE a.order_id = rr.order_id) AS auction
          FROM refund_requests rr JOIN orders o ON o.id = rr.order_id JOIN users u ON u.id = rr.customer_id
         WHERE rr.id = ANY($1::uuid[])`, [ids]),
@@ -87,6 +89,7 @@ async function returns(ids) {
   const byVendors = group(vendors, 'rid'), byAnswers = group(answers, 'rid'), byDecisions = group(decisions, 'rid')
   return rows.map((r) => ({
     entity_type: 'refund_request', id: r.id, source: r.auction ? 'AUCTION' : 'RETAIL', reference: r.order_number, order_id: r.order_id,
+    step: returnStep(r), step_label: STEP_LABEL[returnStep(r)],
     title: 'Return request', link: `/refund-requests/${r.id}`, status: r.status, is_open: ['PENDING', 'PROCESSING'].includes(r.status),
     raised_at: r.created_at, amount: Number(r.computed_amount),
     customer: { name: r.customer_name, phone: r.customer_phone },

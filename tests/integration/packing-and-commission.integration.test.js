@@ -203,7 +203,7 @@ d('packing proof and product commission (real database)', () => {
       expect(fees.items.find((i) => i.dealId === so.id)).toMatchObject({ section: 'PRODUCT', commission: 400, commissionStatus: 'DUE' })
 
       const r = await ok('POST', '/api/v1/admin/refund-requests', T.admin, { orderId: so.orderId, scope: 'FULL_ORDER', reason: 'Returned' })
-      await ok('POST', `/api/v1/admin/refund-requests/${r.id}/approve`, T.admin, {})
+      await ok('POST', `/api/v1/admin/refund-requests/${r.id}/refund`, T.admin, { withoutReturn: 'Test: nothing to send back' })
       expect(await due(so.id)).toMatchObject({ commission_status: 'WAIVED' })
       expect(await credited(so)).toBe(-9900) // exactly the cash the seller still holds
     })
@@ -218,7 +218,7 @@ d('packing proof and product commission (real database)', () => {
     it('refunded before delivery: nothing is debited and nothing is credited later', async () => {
       const so = await order(T.seller)
       const r = await ok('POST', '/api/v1/admin/refund-requests', T.admin, { orderId: so.orderId, scope: 'FULL_ORDER', reason: 'Changed mind' })
-      await ok('POST', `/api/v1/admin/refund-requests/${r.id}/approve`, T.admin, {})
+      await ok('POST', `/api/v1/admin/refund-requests/${r.id}/refund`, T.admin, { withoutReturn: 'Test: nothing to send back' })
       const { VendorSettlementsService } = await import('../../src/modules/vendor-settlements/vendor-settlements.service.js')
       await new VendorSettlementsService().postSellerOrderEntries(so.id)
       expect(await credited(so)).toBe(0)

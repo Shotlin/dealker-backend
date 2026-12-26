@@ -92,8 +92,9 @@ async function creditWallet(row) {
     const up = await client.query('UPDATE wallets SET balance = balance + $1, updated_at = NOW() WHERE id = $2 RETURNING balance', [r.amount, w.id])
     await client.query(
       `INSERT INTO wallet_transactions (wallet_id, type, amount, description, reference_id, balance_after, sub_type, order_id)
-       VALUES ($1,'CREDIT',$2,'Refund for your cancelled order',$3,$4,'REFUND',$5)`,
-      [w.id, r.amount, r.refund_key.slice(0, 100), up.rows[0].balance, r.order_id])
+       VALUES ($1,'CREDIT',$2,$6,$3,$4,'REFUND',$5)`,
+      [w.id, r.amount, r.refund_key.slice(0, 100), up.rows[0].balance, r.order_id,
+        r.refund_request_id ? `Refund for your return (${r.reason || 'order'})` : 'Refund for your cancelled order'])
     await client.query(`UPDATE order_cancel_refunds SET status='DONE', reference=$2, done_at=NOW(), updated_at=NOW(), attempts=attempts+1 WHERE id=$1`, [r.id, `wallet:${r.refund_key}`])
     await client.query('COMMIT')
   } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e } finally { client.release() }
@@ -115,7 +116,11 @@ async function sendToGateway(row) {
     let have = null
     try {
       have = ((await gw().payments.fetchMultipleRefund(p.razorpay_payment_id))?.items || []).find((x) => x.notes?.key === row.refund_key) || null
-    } catch (e) { logger.warn({ err: e?.error || e?.message }, 'could not list existing refunds — trying to refund') }
+    } catch (e) {
+      // After an earlier attempt we must know what was already sent before sending again.
+      if (Number(row.attempts) > 0 || row.retried) throw e
+      logger.warn({ err: e?.error || e?.message }, 'could not list existing refunds — trying to refund')
+    }
     let take
     if (have) {
       take = round2(Number(have.amount) / 100)
@@ -128,7 +133,7 @@ async function sendToGateway(row) {
       take = Math.min(round2(Number(p.amount) - Number(p.refunded)), left)
       if (!(take > 0)) continue
       const r = await gw().payments.refund(p.razorpay_payment_id, {
-        amount: paise(take), speed: 'normal', notes: { key: row.refund_key, kind: 'ORDER_CANCEL', reason: String(row.reason || '').slice(0, 100) },
+        amount: paise(take), speed: 'normal', notes: { key: row.refund_key, kind: row.refund_request_id ? 'RETURN' : 'ORDER_CANCEL', reason: String(row.reason || '').slice(0, 100) },
       })
       lastRefundId = r.id
       const total = round2(Number(p.refunded) + take)
@@ -143,17 +148,26 @@ async function sendToGateway(row) {
   await query(`UPDATE order_cancel_refunds SET status='DONE', reference=$2, done_at=NOW(), updated_at=NOW(), attempts=attempts+1 WHERE id=$1`, [row.id, lastRefundId])
 }
 
-async function processRow(row) {
+async function processRow({ id }) {
+  // One sender at a time: a request and the retry worker must never both call the gateway for the same row.
+  const { rows: [row] } = await query(
+    `UPDATE order_cancel_refunds x SET locked_at = NOW() FROM (SELECT id, locked_at FROM order_cancel_refunds WHERE id = $1 FOR UPDATE) old
+      WHERE x.id = old.id AND x.status = 'PENDING' AND (old.locked_at IS NULL OR old.locked_at < NOW() - interval '5 minutes')
+      RETURNING x.*, old.locked_at IS NOT NULL AS retried`, [id])
+  if (!row) return false
   try {
     if (row.kind === 'WALLET') await creditWallet(row)
     else await sendToGateway(row)
-    await notifyCustomer(row).catch(() => {})
+    if (row.refund_request_id) {
+      const { finishRefund } = await import('../refund-requests/return-refund.service.js')
+      await finishRefund(row.refund_request_id).catch((e) => logger.error({ err: e.message, id: row.refund_request_id }, 'closing a refunded return failed'))
+    } else await notifyCustomer(row).catch(() => {})
     return true
   } catch (e) {
     const msg = String(e?.error?.description || e?.message || e).slice(0, 400)
     logger.error({ id: row.id, orderId: row.order_id, err: msg }, 'Cancelled-order refund failed — will retry')
     await query(
-      `UPDATE order_cancel_refunds SET attempts = attempts + 1, last_error = $2, updated_at = NOW(),
+      `UPDATE order_cancel_refunds SET attempts = attempts + 1, last_error = $2, updated_at = NOW(), locked_at = NULL,
               status = CASE WHEN attempts + 1 >= $3 THEN 'FAILED' ELSE 'PENDING' END WHERE id = $1`,
       [row.id, msg, MAX_ATTEMPTS])
     return false
@@ -172,7 +186,7 @@ async function notifyCustomer(row) {
 /** After the cancel committed: pay out whatever is pending for this order. Never throws. */
 export async function processCancelRefunds(orderId) {
   try {
-    const { rows } = await query(`SELECT * FROM order_cancel_refunds WHERE order_id = $1 AND status = 'PENDING' ORDER BY created_at`, [orderId])
+    const { rows } = await query(`SELECT * FROM order_cancel_refunds WHERE order_id = $1 AND status = 'PENDING' AND kind <> 'UPI' ORDER BY created_at`, [orderId])
     for (const row of rows) await processRow(row)
   } catch (e) { logger.error({ err: e?.message, orderId }, 'processCancelRefunds failed') }
 }
@@ -180,6 +194,6 @@ export async function processCancelRefunds(orderId) {
 /** Worker sweep: anything still PENDING after a failure (gateway down, network) is retried. */
 export async function retryPendingCancelRefunds() {
   const { rows } = await query(
-    `SELECT * FROM order_cancel_refunds WHERE status = 'PENDING' AND updated_at < NOW() - interval '1 minute' ORDER BY created_at LIMIT 25`)
+    `SELECT * FROM order_cancel_refunds WHERE status = 'PENDING' AND kind <> 'UPI' AND updated_at < NOW() - interval '1 minute' ORDER BY created_at LIMIT 25`)
   for (const row of rows) await processRow(row)
 }

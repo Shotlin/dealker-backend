@@ -4,6 +4,8 @@ vi.mock('../../../src/config/database.js', () => ({ query: vi.fn(async () => ({ 
 vi.mock('../../../src/config/logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }))
+const approveReturn = vi.hoisted(() => vi.fn(async () => ({ refunded: false })))
+vi.mock('../../../src/modules/refund-requests/return-refund.service.js', () => ({ approveReturn, returnRejected: vi.fn(async () => {}) }))
 vi.mock('../../../src/utils/activityLogger.js', () => ({ logAdminActivity: vi.fn() }))
 vi.mock('../../../src/plugins/socketio.plugin.js', () => ({ getSocketIo: vi.fn(() => null) }))
 vi.mock('../../../src/plugins/socket-emitter.js', () => ({ getSocketEmitter: vi.fn(() => ({ to: vi.fn() })) }))
@@ -35,11 +37,6 @@ function makeRepo(over = {}) {
       status: 'PENDING', scope: 'FULL_ORDER', computed_amount: '415.00', refund_destination: 'WALLET',
       reason: 'spoiled',
     })),
-    claimForProcessing: vi.fn(async () => ({
-      id: 'rr1', order_id: 'o1', customer_id: CUSTOMER, shop_id: SHOP, scope: 'FULL_ORDER',
-      computed_amount: '415.00', refund_destination: 'WALLET', reason: 'spoiled',
-    })),
-    releaseClaim: vi.fn(async () => {}),
     finalize: vi.fn(async () => ({ id: 'rr1', status: 'APPROVED' })),
     cancelByCustomer: vi.fn(async () => ({ id: 'rr1', status: 'CANCELLED' })),
     ...over,
@@ -145,81 +142,27 @@ describe('RefundRequestsService.create (customer)', () => {
   })
 })
 
+// Approving is only the RETURN; the money rules are tested on a real database in return-then-refund.integration.test.js.
 describe('RefundRequestsService.approve', () => {
+  beforeEach(() => approveReturn.mockClear())
+
   it('cross-shop approval is refused before anything happens', async () => {
-    const { service, repo, creditWallet } = makeService()
+    const { service } = makeService()
     await expect(service.approve('rr1', asAdmin({ shopId: 'other-shop' }))).rejects.toMatchObject({ statusCode: 403 })
-    expect(repo.claimForProcessing).not.toHaveBeenCalled()
-    expect(creditWallet).not.toHaveBeenCalled()
+    expect(approveReturn).not.toHaveBeenCalled()
   })
 
-  it('a lost claim race moves NO money', async () => {
-    const { service, creditWallet, paymentsRefund } = makeService({ claimForProcessing: vi.fn(async () => null) })
-    await expect(service.approve('rr1', asAdmin())).rejects.toMatchObject({ statusCode: 409 })
-    expect(creditWallet).not.toHaveBeenCalled()
-    expect(paymentsRefund).not.toHaveBeenCalled()
-  })
-
-  it('an unpaid order is refused BEFORE the claim (state untouched)', async () => {
-    const { service, repo } = makeService({
-      findOrderForRefund: vi.fn(async () => ({ id: 'o1', order_number: 'FC-1', customer_id: CUSTOMER, shop_id: SHOP, status: 'DELIVERED', payment_status: 'PENDING', total_payable: '415' })),
-    })
-    await expect(service.approve('rr1', asAdmin())).rejects.toMatchObject({ code: 'ORDER_NOT_PAID' })
-    expect(repo.claimForProcessing).not.toHaveBeenCalled()
-  })
-
-  it('Razorpay destination without an online payment is refused pre-claim', async () => {
+  it('approves the return with the chosen refund way and moves no money itself', async () => {
     const { service, repo } = makeService()
-    await expect(service.approve('rr1', asAdmin({ refundTo: 'RAZORPAY' }))).rejects.toMatchObject({ code: 'NO_GATEWAY_PAYMENT' })
-    expect(repo.claimForProcessing).not.toHaveBeenCalled()
-  })
-
-  it('full-order wallet refund: credits once, finalizes, flips the order to REFUNDED, notifies', async () => {
-    const { service, creditWallet, repo, updateStatus, notifier, io } = makeService()
-    await service.approve('rr1', asAdmin({ adminNotes: 'ok' }))
-    expect(creditWallet).toHaveBeenCalledTimes(1)
-    expect(creditWallet.mock.calls[0][1]).toBe(415)
-    expect(repo.finalize).toHaveBeenCalledWith('rr1', expect.objectContaining({ status: 'APPROVED', resolvedAmount: 415 }))
-    expect(updateStatus).toHaveBeenCalledWith('o1', 'REFUNDED', 'admin-1', expect.any(String))
-    expect(notifier.sendNotification).toHaveBeenCalledTimes(1)
-    // order:status (REFUNDED) + refund:status both published
-    const events = io.to.mock.results.map((r) => r.value.emit)
-    expect(events.length).toBeGreaterThanOrEqual(2)
-  })
-
-  it('item-level refund leaves the order DELIVERED', async () => {
-    const { service, updateStatus } = makeService({
-      claimForProcessing: vi.fn(async () => ({ id: 'rr1', order_id: 'o1', customer_id: CUSTOMER, shop_id: SHOP, scope: 'ITEMS', computed_amount: '90.00', refund_destination: 'WALLET', reason: 'x' })),
-    })
-    await service.approve('rr1', asAdmin())
-    expect(updateStatus).not.toHaveBeenCalled()
-  })
-
-  it('a gateway failure releases the claim back to PENDING and finalizes nothing', async () => {
-    const { service, repo } = makeService(
-      { findPaymentForOrder: vi.fn(async () => ({ id: 'pay1', status: 'PAID', razorpay_payment_id: 'pay_x' })),
-        claimForProcessing: vi.fn(async () => ({ id: 'rr1', order_id: 'o1', customer_id: CUSTOMER, shop_id: SHOP, scope: 'FULL_ORDER', computed_amount: '415.00', refund_destination: 'RAZORPAY', reason: 'x' })) },
-      { paymentsService: { refund: vi.fn(async () => ({ success: false, message: 'Razorpay down' })) } }
-    )
-    await expect(service.approve('rr1', asAdmin({ refundTo: 'RAZORPAY' }))).rejects.toMatchObject({ code: 'GATEWAY_REFUND_FAILED' })
-    expect(repo.releaseClaim).toHaveBeenCalledWith('rr1', 'Razorpay down')
+    await service.approve('rr1', asAdmin({ adminNotes: 'ok', refundTo: 'RAZORPAY' }))
+    expect(approveReturn).toHaveBeenCalledWith('rr1', expect.objectContaining({ destination: 'RAZORPAY', note: 'ok', actorId: 'admin-1' }))
     expect(repo.finalize).not.toHaveBeenCalled()
-  })
-
-  it('partial Razorpay refunds do not flip the order inside PaymentsService', async () => {
-    const paymentsRefund = vi.fn(async () => ({ success: true, refundId: 'rfnd_9' }))
-    const { service } = makeService(
-      { findPaymentForOrder: vi.fn(async () => ({ id: 'pay1', status: 'PAID', razorpay_payment_id: 'pay_x' })),
-        claimForProcessing: vi.fn(async () => ({ id: 'rr1', order_id: 'o1', customer_id: CUSTOMER, shop_id: SHOP, scope: 'ITEMS', computed_amount: '90.00', refund_destination: 'RAZORPAY', reason: 'x' })) },
-      { paymentsService: { refund: paymentsRefund } }
-    )
-    await service.approve('rr1', asAdmin({ refundTo: 'RAZORPAY' }))
-    expect(paymentsRefund).toHaveBeenCalledWith('pay1', expect.objectContaining({ amount: 90, markOrderRefunded: false }))
   })
 
   it('only PENDING requests can be approved', async () => {
     const { service } = makeService({ findById: vi.fn(async () => ({ id: 'rr1', shop_id: SHOP, status: 'APPROVED' })) })
     await expect(service.approve('rr1', asAdmin())).rejects.toMatchObject({ code: 'REFUND_NOT_PENDING' })
+    expect(approveReturn).not.toHaveBeenCalled()
   })
 })
 
@@ -259,7 +202,7 @@ describe('toCustomerView — the exact shape the mobile app parses', () => {
     expect(toCustomerView({ ...row, status: 'APPROVED', refund_destination: 'RAZORPAY' }).refund_to).toBe('original')
   })
   it('adds the return number, reason, evidence and a journey built from real timestamps', () => {
-    const pending = toCustomerView({ ...row, id: 'a1b2c3d4-0000-0000-0000-000000000000', reason_code: 'SCREEN_DISPLAY', evidence: [{ url: 'https://x/y.jpg', kind: 'IMAGE' }], shop_name: 'TechZone' })
+    const pending = toCustomerView({ ...row, status: 'PENDING', id: 'a1b2c3d4-0000-0000-0000-000000000000', reason_code: 'SCREEN_DISPLAY', evidence: [{ url: 'https://x/y.jpg', kind: 'IMAGE' }], shop_name: 'TechZone' })
     expect(pending).toMatchObject({ return_number: 'RTNA1B2C3D4', reason_code: 'SCREEN_DISPLAY', seller_name: 'TechZone' })
     expect(pending.evidence).toHaveLength(1)
     expect(pending.timeline.map((t) => t.key)).toEqual(['REQUESTED', 'UNDER_REVIEW'])

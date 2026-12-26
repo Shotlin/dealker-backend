@@ -382,7 +382,9 @@ export async function overdue(vendorId, client = null) {
 // ── lists ───────────────────────────────────────────────────────────────
 
 export const chargeView = (c) => ({
-  id: c.id, section: c.section, sectionLabel: SECTION_LABEL[c.section], dealId: c.deal_id, dealCode: c.deal_code, title: c.title,
+  id: c.id, section: c.section, sectionLabel: SECTION_LABEL[c.section], dealId: c.deal_id, dealCode: c.deal_code, title: c.product || c.title,
+  // a product order: the seller took the cash, so the commission could not be kept back from a payout
+  why: c.section === 'PRODUCT' ? 'You collected the cash for this order, so Dealkr’s commission is paid separately.' : null,
   dealAmount: num(c.accepted_amount), leadFee: num(c.lead_fee), leadStatus: c.lead_status, leadPaidAt: iso(c.lead_paid_at),
   locked: Boolean(c.section_on) && c.lead_status === 'DUE' && !c.cancelled_at,
   commissionBase: num(c.commission_base), commission: num(c.commission_amount), commissionStatus: c.commission_status,
@@ -392,7 +394,9 @@ export const chargeView = (c) => ({
   ...(c.vendor_name !== undefined ? { vendorId: c.vendor_id, vendorName: c.vendor_name, paidInApp: num(c.paid_in_app) } : {}),
 })
 
-const SELECT = `SELECT c.*, s.enabled AS section_on FROM deal_charges c JOIN deal_fee_settings s ON s.section = c.section`
+const SELECT = `SELECT c.*, s.enabled AS section_on,
+  CASE WHEN c.section = 'PRODUCT' THEN (SELECT i.product_name FROM order_items i WHERE i.seller_order_id = c.deal_id ORDER BY i.created_at LIMIT 1) END AS product
+  FROM deal_charges c JOIN deal_fee_settings s ON s.section = c.section`
 
 /** The vendor's "Dealkr fees" page. */
 export async function vendorDues(vendorId) {

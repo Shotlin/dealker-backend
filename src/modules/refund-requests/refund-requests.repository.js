@@ -66,7 +66,7 @@ export class RefundRequestsRepository {
   async findOrderForRefund(orderId) {
     const { rows: [order] } = await query(
       `SELECT id, order_number, customer_id, shop_id, status, payment_status,
-              payment_method, total_payable, delivered_at
+              payment_method, total_payable, wallet_amount, wallet_debited, delivered_at
          FROM orders WHERE id = $1`,
       [orderId]
     )
@@ -108,29 +108,6 @@ export class RefundRequestsRepository {
     return row
   }
 
-  /** Atomic claim — only one concurrent approve can win. */
-  async claimForProcessing(id, destination) {
-    const { rows: [row] } = await query(
-      `UPDATE refund_requests
-          SET status = 'PROCESSING',
-              refund_destination = COALESCE($2, refund_destination),
-              last_error = NULL, updated_at = NOW()
-        WHERE id = $1 AND status = 'PENDING'
-        RETURNING *`,
-      [id, destination || null]
-    )
-    return row || null
-  }
-
-  async releaseClaim(id, error) {
-    await query(
-      `UPDATE refund_requests
-          SET status = 'PENDING', last_error = $2, updated_at = NOW()
-        WHERE id = $1 AND status = 'PROCESSING'`,
-      [id, String(error || '').slice(0, 500)]
-    )
-  }
-
   async finalize(id, { status, resolvedAmount, resolvedBy, adminNotes, refundReference }) {
     const { rows: [row] } = await query(
       `UPDATE refund_requests
@@ -139,7 +116,7 @@ export class RefundRequestsRepository {
               refund_reference = COALESCE($6, refund_reference),
               refunded_at = CASE WHEN $2::varchar = 'APPROVED' THEN NOW() ELSE refunded_at END,
               last_error = NULL, updated_at = NOW()
-        WHERE id = $1 AND status IN ('PENDING','PROCESSING')
+        WHERE id = $1 AND status = 'PENDING'
         RETURNING *`,
       [id, status, resolvedAmount, resolvedBy, adminNotes ?? null, refundReference ?? null]
     )
@@ -151,6 +128,7 @@ export class RefundRequestsRepository {
       `UPDATE refund_requests
           SET status = 'CANCELLED', resolved_at = NOW(), updated_at = NOW()
         WHERE id = $1 AND customer_id = $2 AND status = 'PENDING'
+          AND NOT EXISTS (SELECT 1 FROM refund_pickups p WHERE p.refund_request_id = $1 AND p.status IN ('PICKED_UP','IN_TRANSIT','RECEIVED'))
         RETURNING *`,
       [id, customerId]
     )

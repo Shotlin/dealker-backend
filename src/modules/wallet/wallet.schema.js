@@ -25,6 +25,12 @@ const transactionResponseSchema = {
     balanceAfter: { type: ['number', 'null'] },
     status: { type: 'string', enum: ['PENDING', 'COMPLETED', 'FAILED'] },
     createdAt: { type: 'string' },
+    // what it was for, in words (wallet-explain.js); absent where a route does not explain
+    subType: { type: ['string', 'null'] },
+    title: { type: ['string', 'null'] },
+    detail: { type: ['string', 'null'] },
+    link: { type: ['object', 'null'], properties: { kind: { type: 'string' }, id: { type: 'string' } } },
+    lines: { type: 'array', items: { type: 'object', properties: { label: { type: 'string' }, amount: { type: 'number' } } } },
   },
 }
 

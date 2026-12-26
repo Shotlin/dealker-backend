@@ -50,8 +50,8 @@ export const serializeQc = (q) => (q ? {
 } : null)
 
 /**
- * Pickup + QC + policy around a refund request. Money is never moved here — `RefundRequestsService.approve`
- * still does that, using the accepted QC price when there is one.
+ * Pickup + QC + policy around a refund request. Money is never moved here: when the item is received,
+ * return-refund.service.js sends the refund, using the accepted QC price when there is one.
  */
 export class ReturnJourneyService {
   constructor({ notifier = null, shipping = null, support = null } = {}) {
@@ -84,7 +84,8 @@ export class ReturnJourneyService {
 
   async #open(id, shopId) {
     const r = await this.#request(id, shopId)
-    if (!['PENDING', 'PROCESSING'].includes(r.status)) throw fail(`This return is already ${r.status.toLowerCase()}.`, 'RETURN_CLOSED', 409)
+    if (r.status === 'PROCESSING') throw fail('The refund is already being sent.', 'RETURN_CLOSED', 409)
+    if (r.status !== 'PENDING') throw fail(`This return is already ${r.status.toLowerCase()}.`, 'RETURN_CLOSED', 409)
     return r
   }
 
@@ -124,7 +125,9 @@ export class ReturnJourneyService {
   /** Throws when a customer tries to start a return after the window closed. */
   async assertInsideWindow(order) {
     if (!order?.delivered_at) return
-    const { window_days: days } = await this.getSettings()
+    const { returnWindowDays } = await import('./return-window.js')
+    const days = (await returnWindowDays({ orderId: order.id })) ?? (await this.getSettings()).window_days
+    if (days === 0) throw fail('This item cannot be returned. Contact support if something is wrong with it.', 'NOT_RETURNABLE', 409)
     const last = new Date(new Date(order.delivered_at).getTime() + days * 86400000)
     if (Date.now() > last.getTime()) {
       throw fail(`The ${days}-day return window for this order closed on ${last.toISOString().slice(0, 10)}.`, 'RETURN_WINDOW_CLOSED', 409)
@@ -161,7 +164,14 @@ export class ReturnJourneyService {
          tracking_url = EXCLUDED.tracking_url, scheduled_at = EXCLUDED.scheduled_at, note = EXCLUDED.note, updated_at = NOW()
        RETURNING *`,
       [id, input.provider, input.awb || null, input.courierName || null, input.trackingUrl || null, input.scheduledAt || null, input.note || null, actor.userId])
-    await query(`UPDATE refund_requests SET return_approved_at = COALESCE(return_approved_at, NOW()), updated_at = NOW() WHERE id = $1`, [id])
+    // Arranged by the Dealkr team = the team approved the return; a seller or courier booking alone is not.
+    await query(
+      `UPDATE refund_requests SET return_approved_at = COALESCE(return_approved_at, NOW()), updated_at = NOW(),
+              team_approved_at = CASE WHEN $2 THEN COALESCE(team_approved_at, NOW()) ELSE team_approved_at END,
+              team_approved_by = CASE WHEN $2 THEN COALESCE(team_approved_by, $3) ELSE team_approved_by END WHERE id = $1`,
+      [id, actor.role === 'ADMIN', actor.userId || null])
+    // A new booking after a failed or cancelled pickup starts again from the beginning.
+    if (prev && ['FAILED', 'CANCELLED'].includes(prev.status)) await query(`UPDATE refund_pickups SET status = 'PICKUP_SCHEDULED', picked_up_at = NULL WHERE id = $1`, [p.id])
     await this.#event(p.id, prev ? 'UPDATED' : 'PICKUP_SCHEDULED', null, prev ? 'Pickup details updated' : 'Pickup arranged')
     logAdminActivity(actor.userId, 'SAVE_RETURN_PICKUP', 'refund_request', id, prev || null, p, actor.ip)
     if (!prev) await this.#notify(r, 'Return approved', `Pickup for return of order ${r.order_number} is being arranged.`)
@@ -174,6 +184,7 @@ export class ReturnJourneyService {
     const { rows: [p] } = await query(`SELECT * FROM refund_pickups WHERE refund_request_id = $1`, [id])
     if (!p) throw fail('Arrange the pickup first', 'NO_PICKUP', 409)
     if (p.status === status) return this.journey(id)
+    if (p.status === 'RECEIVED') throw fail('This item is already received.', 'ALREADY_RECEIVED', 409)
     await query(
       `UPDATE refund_pickups SET status = $2, provider_status = COALESCE($3, provider_status),
               picked_up_at = CASE WHEN $2 IN ('PICKED_UP','IN_TRANSIT','RECEIVED') THEN COALESCE(picked_up_at, NOW()) ELSE picked_up_at END,
@@ -182,8 +193,12 @@ export class ReturnJourneyService {
       [p.id, status, providerStatus])
     await this.#event(p.id, status, providerStatus, note || null)
     if (!system) logAdminActivity(actor.userId, 'SET_RETURN_PICKUP_STATUS', 'refund_request', id, { status: p.status }, { status }, actor.ip)
-    const msg = { PICKED_UP: 'Your item has been picked up.', IN_TRANSIT: 'Your item is on its way to us.', RECEIVED: 'We received your item and will inspect it shortly.', FAILED: 'The pickup could not be completed. We will contact you.' }[status]
+    const msg = { PICKED_UP: 'Your item has been picked up.', IN_TRANSIT: 'Your item is on its way to us.', RECEIVED: 'Your item is back. Your refund is next.', FAILED: 'The pickup could not be completed. We will contact you.' }[status]
     if (msg) await this.#notify(r, 'Return update', `${msg} (Order ${r.order_number})`)
+    if (status === 'RECEIVED') {
+      const { itemReceived } = await import('./return-refund.service.js')
+      await itemReceived(id, { byCourier: system, actorId: actor?.userId || null })
+    }
     return this.journey(id)
   }
 
@@ -258,6 +273,13 @@ export class ReturnJourneyService {
     if (!q || !['PROPOSED', 'CLARIFICATION'].includes(q.price_status)) throw fail('There is no new price waiting for your answer.', 'NO_PRICE_PENDING', 409)
     if (!['PENDING', 'PROCESSING'].includes(r.status)) throw fail('This return is already closed.', 'RETURN_CLOSED', 409)
     await query(`UPDATE refund_qc SET price_status = 'ACCEPTED', responded_at = NOW(), updated_at = NOW() WHERE refund_request_id = $1`, [id])
+    // The item is already back and both sides agree on the price: nothing is left to wait for.
+    const { rows: [p] } = await query(`SELECT status FROM refund_pickups WHERE refund_request_id = $1`, [id])
+    if (p?.status === 'RECEIVED') {
+      await query(`UPDATE refund_requests SET receive_problem = NULL, last_error = NULL WHERE id = $1`, [id])
+      const { itemReceived } = await import('./return-refund.service.js')
+      await itemReceived(id)
+    }
     return true
   }
 

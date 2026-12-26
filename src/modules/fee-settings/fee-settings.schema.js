@@ -113,4 +113,5 @@ export const feePreviewSchema = z.object({
   subtotal: z.number().min(0).max(100000000),
   distanceKm: z.number().min(0).max(10000).optional(),
   shopId: z.string().uuid().optional(),
+  courierPrice: z.number().positive().max(100000).optional(),   // Delhivery's price instead of the distance formula
 })

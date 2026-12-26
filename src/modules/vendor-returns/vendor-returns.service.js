@@ -8,7 +8,8 @@
  *   - arrange the return pickup (courier, tracking no., date) and update its status
  *   - open a chat with Dealkr Support about a return (a support ticket owned by the vendor user)
  *
- * What a vendor can NOT do: refund. Only the Dealkr team's approve in /admin/refund-requests moves money.
+ * What a vendor can NOT do: refund. When the vendor confirms the item is back, Dealkr sends the refund of a return
+ * the TEAM approved; a return only the vendor approved waits for the team.
  * The customer's contact details are never returned.
  *
  * @module modules/vendor-returns/vendor-returns.service
@@ -20,6 +21,8 @@ import { logger } from '../../config/logger.js'
 import { redactContacts } from '../../utils/contact-redact.js'
 import { toCustomerView } from '../refund-requests/refund-requests.service.js'
 import { ReturnJourneyService } from '../refund-requests/return-journey.service.js'
+import { returnStep } from '../refund-requests/return-steps.js'
+import { CHECK_HOURS, coveredVendors, itemReceived, reportProblem } from '../refund-requests/return-refund.service.js'
 import { supportService } from '../support/support.service.js'
 
 export class VendorReturnError extends Error {
@@ -94,10 +97,10 @@ async function myLines(vendorId, rr) {
 const SELECT = `
   SELECT rr.id, rr.order_id, rr.customer_id, rr.status, rr.scope, rr.items, rr.reason, rr.reason_code, rr.evidence,
          rr.computed_amount, rr.resolved_amount, rr.admin_notes, rr.created_at, rr.updated_at, rr.resolved_at,
-         rr.return_approved_at, rr.refunded_at, rr.refund_destination, rr.refund_reference, rr.shop_id,
+         rr.return_approved_at, rr.team_approved_at, rr.receive_problem, rr.last_error, rr.resolved_amount, rr.refund_upi_id, rr.refunded_at, rr.refund_destination, rr.refund_reference, rr.shop_id,
          o.order_number, o.delivered_at, o.delivery_address,
          u.name AS customer_name,
-         s.name AS shop_name,
+         s.name AS shop_name, rp.status AS pickup_status, rp.received_at,
          vr.stance AS my_stance, vr.updated_at AS my_responded_at,
          (SELECT t.customer_unread FROM support_tickets t
            WHERE t.refund_request_id = rr.id AND t.user_id = $2 AND t.channel = 'VENDOR_APP'
@@ -106,6 +109,7 @@ const SELECT = `
     JOIN orders o ON o.id = rr.order_id
     JOIN users u ON u.id = rr.customer_id
     LEFT JOIN shops s ON s.id = rr.shop_id
+    LEFT JOIN refund_pickups rp ON rp.refund_request_id = rr.id
     LEFT JOIN refund_vendor_responses vr ON vr.refund_request_id = rr.id AND vr.vendor_id = $1`
 
 /** Where in the vendor's day the return sits. */
@@ -113,12 +117,24 @@ function vendorStage(row) {
   if (row.status === 'APPROVED') return 'REFUNDED'
   if (row.status === 'REJECTED') return 'REJECTED'
   if (row.status === 'CANCELLED') return 'CANCELLED'
-  return row.my_stance ? 'WITH_TEAM' : 'NEEDS_RESPONSE'
+  switch (returnStep(row)) {
+    case 'REFUNDING': return 'REFUNDING'
+    case 'PROBLEM': return 'WITH_TEAM'
+    // brought by a courier: the vendor checks it; already confirmed (the team must finish something): nothing left to do
+    case 'RECEIVED': return row.last_error ? 'WITH_TEAM' : 'CHECK_ITEM'
+    case 'PICKUP': return 'ON_THE_WAY'
+    case 'APPROVED': return 'ARRANGE_PICKUP'
+    default: return row.my_stance ? 'WITH_TEAM' : 'NEEDS_RESPONSE'
+  }
 }
 
 const STAGE_LABEL = {
   NEEDS_RESPONSE: 'Needs your answer',
   WITH_TEAM: 'With Dealkr team',
+  ARRANGE_PICKUP: 'Arrange the pickup',
+  ON_THE_WAY: 'Item on its way to you',
+  CHECK_ITEM: 'Check the item',
+  REFUNDING: 'Refund being sent',
   REFUNDED: 'Refunded to customer',
   REJECTED: 'Return rejected',
   CANCELLED: 'Cancelled by customer',
@@ -256,10 +272,18 @@ export async function detail(vendorId, userId, id) {
     qc: view.qc ? { checks: view.qc.checks, summary: view.qc.summary, inspected_at: view.qc.inspected_at } : null,
     team_note: rr.status === 'REJECTED' ? (rr.admin_notes || null) : null,
     response: resp ? { stance: resp.stance, note: resp.note, evidence: resp.evidence, at: resp.updated_at } : null,
-    can_respond: OPEN.includes(rr.status) && !decision,
+    can_respond: rr.status === 'PENDING' && !decision && !rr.return_approved_at,
     decision,
-    can_decide: OPEN.includes(rr.status) && !rr.return_approved_at && !decision,
-    can_arrange_pickup: OPEN.includes(rr.status) && !!rr.return_approved_at,
+    can_decide: rr.status === 'PENDING' && !rr.return_approved_at && !decision,
+    can_arrange_pickup: rr.status === 'PENDING' && !!rr.return_approved_at && rr.pickup_status !== 'RECEIVED',
+    // One pickup serves the whole return, so with items of several sellers only the team can confirm it.
+    can_confirm_received: rr.status === 'PENDING' && !rr.receive_problem && (await coveredVendors(id)).length === 1
+      && (row.stage === 'ON_THE_WAY' || row.stage === 'CHECK_ITEM'),
+    // true = Dealkr approved this return, so confirming the item sends the refund at once
+    refund_on_receive: !!rr.team_approved_at,
+    check_until: row.stage === 'CHECK_ITEM' && rr.received_at ? new Date(new Date(rr.received_at).getTime() + CHECK_HOURS * 3600000).toISOString() : null,
+    receive_problem: rr.receive_problem || null,
+    money: await moneyOf(vendorId, rr, lines),
     chat: await chatFor(userId, id),
   }
 }
@@ -393,8 +417,47 @@ export async function savePickup(vendorId, userId, id, input, ip = null) {
 export async function setPickupStatus(vendorId, userId, id, { status, note }, ip = null) {
   const rr = await loadMine(vendorId, userId, id)
   if (!OPEN.includes(rr.status)) throw new VendorReturnError(409, 'RETURN_CLOSED', `This return is already ${rr.status.toLowerCase()}.`)
+  if (status === 'RECEIVED') await assertOnlySeller(id)
   await journey.setPickupStatus(id, status, note, { userId, shopId: null, ip })
   return detail(vendorId, userId, id)
+}
+
+async function assertOnlySeller(id) {
+  if ((await coveredVendors(id)).length > 1) throw new VendorReturnError(409, 'MANY_SELLERS', 'This return has items of more than one seller, so Dealkr confirms it. Tell us in the chat when your item is back.')
+}
+
+/** "The item is back": all good → the refund starts; something wrong → it waits for the Dealkr team. */
+export async function received(vendorId, userId, id, { ok, note = '', evidence = [] }, ip = null) {
+  const rr = await loadMine(vendorId, userId, id)
+  if (rr.status !== 'PENDING') throw new VendorReturnError(409, 'RETURN_CLOSED', 'This return is already finished.')
+  if (!rr.return_approved_at) throw new VendorReturnError(409, 'NOT_APPROVED', 'This return is not approved yet.')
+  if (rr.receive_problem) throw new VendorReturnError(409, 'PROBLEM_REPORTED', 'You already reported a problem. Dealkr is looking at it.')
+  await assertOnlySeller(id)
+  if (!rr.pickup_status) throw new VendorReturnError(409, 'NO_PICKUP', 'Arrange the pickup first.')
+  if (ok) {
+    if (rr.pickup_status === 'RECEIVED') {
+      await query(`UPDATE refund_requests SET last_error = NULL WHERE id = $1`, [id])
+      await itemReceived(id, { actorId: userId })
+    } else await journey.setPickupStatus(id, 'RECEIVED', note || 'Seller has the item back', { userId, shopId: null, ip })
+  } else {
+    // the problem first, so receiving can never start the refund in between
+    await reportProblem(id, { note, evidence, actorId: userId })
+    if (rr.pickup_status !== 'RECEIVED') await journey.setPickupStatus(id, 'RECEIVED', 'Received with a problem', { userId, shopId: null, ip })
+  }
+  return detail(vendorId, userId, id)
+}
+
+/** What this return does to the vendor's money: held now, and the commission that is cancelled when it is finished. */
+async function moneyOf(vendorId, rr, lines) {
+  const ids = [...new Set(lines.map((l) => l.seller_order_id))]
+  if (!ids.length) return null
+  const { rows } = await query('SELECT id, item_subtotal, commission_amount, payable_to_seller FROM seller_orders WHERE id = ANY($1::uuid[]) AND vendor_id = $2', [ids, vendorId])
+  let commission = 0
+  for (const so of rows) {
+    const mine = lines.filter((l) => l.seller_order_id === so.id).reduce((a, l) => a + l.line_total, 0)
+    commission += Number(so.item_subtotal) > 0 ? Number(so.commission_amount || 0) * Math.min(1, mine / Number(so.item_subtotal)) : 0
+  }
+  return { on_hold: OPEN.includes(rr.status) ? money(rows.reduce((a, s) => a + Number(s.payable_to_seller || 0), 0)) : 0, commission_cancelled: money(commission) }
 }
 
 /** Get-or-create the vendor's chat with Dealkr Support about this return. */

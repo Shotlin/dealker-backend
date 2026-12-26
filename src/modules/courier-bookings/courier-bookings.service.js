@@ -16,6 +16,7 @@
 import crypto from 'node:crypto'
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
+import { cacheGet, cacheSet } from '../../utils/cache.js'
 import { ShippingService } from '../shipping/shipping.service.js'
 import { lockedCharge, lockMessage } from '../deal-fees/deal-fees.service.js'
 import { assertPackingProof } from '../packing-proofs/packing-proofs.service.js'
@@ -164,9 +165,20 @@ const LOADERS = {
       `SELECT rr.*, o.delivery_address, o.order_number, o.shop_id AS order_shop_id, u.name AS cu_name, u.phone AS cu_phone FROM refund_requests rr JOIN orders o ON o.id = rr.order_id LEFT JOIN users u ON u.id = rr.customer_id WHERE rr.id = $1`, [id])
     if (!r) throw fail(404, 'NOT_FOUND', 'Return not found')
     if (gate && !['PENDING', 'PROCESSING'].includes(r.status)) throw fail(409, 'NOT_READY', `This return is already ${String(r.status).toLowerCase()}`)
-    const { rows: [shop] } = await query('SELECT * FROM shops WHERE id = $1', [r.shop_id || r.order_shop_id])
+    if (gate && !r.return_approved_at) throw fail(409, 'NOT_READY', 'Approve the return before booking the pickup')
+    // Marketplace orders have no shop of their own: the item goes back to the seller it came from (one seller per return).
+    const { rows: from } = await query(
+      `SELECT DISTINCT so.vendor_id, so.shop_id FROM seller_orders so
+        WHERE so.order_id = $1 AND so.vendor_id IS NOT NULL AND so.status <> 'CANCELLED' AND ($2 = 'FULL_ORDER' OR EXISTS (
+          SELECT 1 FROM order_items oi WHERE oi.seller_order_id = so.id AND EXISTS (
+            SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof($3::jsonb) = 'array' THEN $3::jsonb ELSE '[]'::jsonb END) e
+             WHERE e->>'orderItemId' = oi.id::text OR e->>'productId' = oi.product_id::text)))`, [r.order_id, r.scope, JSON.stringify(r.items ?? null)])
+    if (gate && from.length > 1) throw fail(409, 'MANY_SELLERS', 'This return has items of more than one seller. Arrange each pickup by hand.')
+    const seller = from.length === 1 ? from[0] : null
+    const { rows: [shop] } = await query('SELECT * FROM shops WHERE id = $1', [seller?.shop_id || r.shop_id || r.order_shop_id])
+    if (gate && !shop) throw fail(409, 'NO_SHOP', 'The seller has no shop address to send the item to')
     return {
-      vendorId: null, shopId: shop?.id || null, ownerKey: `shop:${shop?.id}`, shop: shopParty(shop), direction: 'REVERSE', orderRef: `${r.order_number}-RTN`,
+      vendorId: seller?.vendor_id || null, shopId: shop?.id || null, ownerKey: `shop:${shop?.id}`, shop: shopParty(shop), direction: 'REVERSE', orderRef: `${r.order_number}-RTN`,
       customer: addressParty(r.delivery_address, { name: r.cu_name, phone: r.cu_phone }),
       cod: 0, total: money(r.computed_amount), weightGrams: 500, quantity: 1, description: 'Customer return',
     }
@@ -246,30 +258,63 @@ async function setShipmentStatus(orderId, status, note) {
 // ── price of a parcel ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 const RATE_WAIT_MS = 6000
-const rates = new Map()      // Delhivery allows 40 price calls a minute, and the same parcel is asked for again and again
+const RATE_FRESH_MS = 6 * 3600_000        // Delhivery allows 40 price calls a minute, and the same parcel is asked for again and again
+const RATE_KEEP_SEC = 30 * 86400          // the last known price still serves when Delhivery does not answer
+const RATE_RETRY_MS = 60_000
+const rateFailed = new Map()              // key → { until, reason }
+const rateAsking = new Map()              // key → the call already on its way
+let rateSpace = 'courier:rate:v1'
 
-/** Delhivery's price (rupees, GST included) for a parcel between a shop and a customer, or null when it cannot be known now. */
-export async function deliveryRate({ leg, shopPin, customerPin, weightGrams }) {
+/**
+ * Delhivery's price for a parcel between a shop and a customer: { price, reason }. Rupees, GST included; null when it cannot be known.
+ * The price is shared by all API processes and kept, so the cart and the order that follows it see the same number.
+ */
+export async function lookupRate({ leg, shopPin, customerPin, weightGrams, cod = 0, waitMs = RATE_WAIT_MS }) {
   const pins = [digits(shopPin), digits(customerPin)]
-  if (pins.some((p) => p.length !== 6) || !(weightGrams > 0)) return null
-  const key = [leg, ...pins, Math.ceil(weightGrams / 50) * 50].join('|')
-  const hit = rates.get(key)
-  if (hit && hit.until > Date.now()) return hit.price
-  let price = null, timer
-  try {
-    const { adapter } = await adapterFactory()
-    if (typeof adapter.rate === 'function') {
-      price = await Promise.race([
-        adapter.rate({ shopPin: pins[0], customerPin: pins[1], weightGrams, reverse: leg === 'REVERSE' }),
-        new Promise((_, no) => { timer = setTimeout(() => no(new Error('Delhivery took too long')), RATE_WAIT_MS) }),
-      ])
-    }
-  } catch (err) { logger.warn({ err: err.message }, 'Delhivery price lookup failed') } finally { clearTimeout(timer) }
-  if (rates.size > 500) rates.clear()
-  rates.set(key, { price, until: Date.now() + (price ? 10 * 60_000 : 60_000) })
-  return price
+  if (pins.some((p) => p.length !== 6)) return { price: null, reason: 'A 6 digit pincode is missing' }
+  if (!(weightGrams > 0)) return { price: null, reason: 'The parcel weight is missing' }
+  let adapter, settings
+  try { ({ adapter, settings } = await adapterFactory()) } catch (err) { return { price: null, reason: err.message } }
+  if (typeof adapter.rate !== 'function') return { price: null, reason: 'Delhivery is not connected' }
+  const grams = Math.ceil(weightGrams / 50) * 50, cash = Math.round(Number(cod) || 0)
+  const key = [rateSpace, settings?.mode === 'PRODUCTION' ? 'P' : 'T', leg, ...pins, grams, cash].join(':')
+  const saved = await cacheGet(key)
+  if (saved?.price > 0 && saved.at + RATE_FRESH_MS > Date.now()) return { price: saved.price, reason: null }
+  const known = saved?.price > 0 ? saved.price : null
+  const bad = rateFailed.get(key)
+  if (bad && bad.until > Date.now()) return { price: known, reason: bad.reason }
+  let ask = rateAsking.get(key)
+  if (!ask) {
+    // The answer is stored even when this caller stops waiting, so the next one has it.
+    ask = (async () => {
+      let price = null, reason = 'Delhivery gave no price for these pincodes'
+      try { price = await adapter.rate({ shopPin: pins[0], customerPin: pins[1], weightGrams: grams, reverse: leg === 'REVERSE', cod: cash }) } catch (err) {
+        reason = err.message
+        logger.warn({ err: err.message }, 'Delhivery price lookup failed')
+      }
+      if (price > 0) { rateFailed.delete(key); await cacheSet(key, { price, at: Date.now() }, RATE_KEEP_SEC); return { price, reason: null } }
+      if (rateFailed.size > 500) rateFailed.clear()
+      rateFailed.set(key, { until: Date.now() + RATE_RETRY_MS, reason })
+      return { price: null, reason }
+    })().finally(() => rateAsking.delete(key))
+    rateAsking.set(key, ask)
+  }
+  let timer
+  const got = await Promise.race([ask, new Promise((ok) => { timer = setTimeout(() => ok({ price: null, reason: 'Delhivery took too long to answer' }), waitMs) })])
+  clearTimeout(timer)
+  return got.price ? got : { price: known, reason: got.reason }
 }
-export const __clearRates = () => rates.clear()
+/** Just the price, or null. */
+export const deliveryRate = async (parcel) => (await lookupRate(parcel)).price
+/** Test seam: forget every price. */
+export const __clearRates = () => { rateFailed.clear(); rateAsking.clear(); rateSpace = `courier:rate:t${Date.now()}${Math.random()}` }
+
+/** Admin: Delhivery's price for this order's parcel at this weight, before it is booked. */
+export async function parcelCost(kind, orderId, { leg = null, weightGrams = null } = {}) {
+  const lg = legOf(kind, leg)
+  const ctx = await loadContext(kind, orderId, lg)
+  return lookupRate({ leg: ctx.direction, shopPin: ctx.shop.pin, customerPin: ctx.customer.pin, weightGrams: weightGrams || ctx.weightGrams, cod: ctx.cod })
+}
 
 /** Repairs only: who pays this parcel and how much the shop would pay (null for every other kind of order). */
 export async function bookingCharge(kind, orderId, { vendorId = null, leg = null, weightGrams = null } = {}) {
@@ -288,19 +333,21 @@ const liveRow = async (kind, id, leg) => (await query(
 /** The live Delhivery booking row of an order/leg (no access check: callers have already authorised the order). */
 export const liveBooking = (kind, orderId, leg = null) => liveRow(kind, orderId, legOf(kind, leg))
 
-export function publicBooking(b) {
+/** What a vendor may see. `admin` adds Delhivery's price, which Dealkr pays. */
+export function publicBooking(b, admin = false) {
   if (!b) return null
   return {
     id: b.id, kind: b.order_kind, orderId: b.order_id, leg: b.leg, provider: 'DELHIVERY', courier: BRAND.name, awb: b.awb, status: b.status, providerStatus: b.provider_status,
     trackingUrl: b.tracking_url, labelDownloaded: Boolean(b.label_downloaded_at), pickupRequested: Boolean(b.pickup_request_id || b.pickup_at), pickupAt: b.pickup_at,
     needsPickupRequest: b.leg === 'FORWARD', testMode: b.mode === 'TEST', lastError: b.last_error, createdAt: b.created_at,
+    ...(admin ? { courierCost: b.courier_cost == null ? null : Number(b.courier_cost) } : {}),
   }
 }
 
 /** The booking of one order/leg, or null. */
 export async function getBooking(kind, orderId, { vendorId = null, leg = null } = {}) {
   await loadContext(kind, orderId, legOf(kind, leg), vendorId)
-  return publicBooking(await liveRow(kind, orderId, legOf(kind, leg)))
+  return publicBooking(await liveRow(kind, orderId, legOf(kind, leg)), !vendorId)
 }
 
 /** The weight saved on the order's products, to prefill the box the vendor confirms (null when unknown). */
@@ -311,7 +358,7 @@ export const suggestedWeight = async (kind, orderId, { vendorId = null, leg = nu
 export async function book(kind, orderId, { vendorId = null, leg = null, actorId = null, weightGrams = null } = {}) {
   const lg = legOf(kind, leg)
   const existing = await liveRow(kind, orderId, lg)
-  if (existing) { await loadContext(kind, orderId, lg, vendorId); return publicBooking(existing) }
+  if (existing) { await loadContext(kind, orderId, lg, vendorId); return publicBooking(existing, !vendorId) }
   const ctx = await loadContext(kind, orderId, lg, vendorId, true)
   const { adapter, settings } = await adapterFactory()
   const mode = settings.mode === 'PRODUCTION' ? 'PRODUCTION' : 'TEST'
@@ -349,13 +396,16 @@ export async function book(kind, orderId, { vendorId = null, leg = null, actorId
     if (kind === 'seller') await upsertShipmentRow(orderId, row, ctx)
     // tracking goes on the order at once, so the customer sees it without anyone pressing Done
     else await recordTracking(row, { actor: { userId: actorId } }).catch((e) => logger.warn({ err: e.message, kind, orderId }, 'Delhivery: tracking link not saved on the order'))
+    // what this parcel costs Dealkr; best effort, it never blocks the booking
+    row.courier_cost = await deliveryRate({ leg: ctx.direction, shopPin: ctx.shop.pin, customerPin: c.pin, weightGrams: ctx.weightGrams, cod: ctx.cod, waitMs: 3000 })
+    if (row.courier_cost) await query('UPDATE courier_bookings SET courier_cost = $2 WHERE id = $1', [row.id, row.courier_cost]).catch((e) => logger.warn({ err: e.message }, 'courier cost not saved'))
     if (kind === 'repair') {
       const { onBooked } = await import('../repairs/repairs.courier.js')
       await onBooked(row, { shopPin: ctx.shop.pin, customerPin: c.pin }).catch((e) => logger.error({ err: e.message, orderId }, 'repair courier charge not recorded'))
     }
-    return publicBooking(row)
+    return publicBooking(row, !vendorId)
   } catch (err) {
-    if (err.code === '23505') return publicBooking(await liveRow(kind, orderId, lg))   // a parallel tap won
+    if (err.code === '23505') return publicBooking(await liveRow(kind, orderId, lg), !vendorId)   // a parallel tap won
     throw err
   }
 }
@@ -382,7 +432,7 @@ export async function requestPickup(kind, orderId, { vendorId = null, leg = null
   const b = await liveRow(kind, orderId, lg)
   if (!b?.awb) throw fail(409, 'NOT_BOOKED', 'Create the Delhivery shipment first')
   if (lg !== 'FORWARD') throw fail(409, 'NO_PICKUP_NEEDED', 'Delhivery collects this parcel from the customer by itself')
-  if (b.pickup_request_id) return publicBooking(b)
+  if (b.pickup_request_id) return publicBooking(b, !vendorId)
   if (!b.label_downloaded_at) throw fail(409, 'LABEL_REQUIRED', 'Download the Delhivery label and stick it on the parcel before asking for the pickup')
   const today = istDate(new Date())
   const day = /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) && String(date) >= today ? String(date) : istDate(new Date(Date.now() + 86400000))
@@ -404,7 +454,7 @@ export async function requestPickup(kind, orderId, { vendorId = null, leg = null
     [b.id, r.pickupToken || 'REQUESTED', `${day}T${String(time).slice(0, 5)}:00+05:30`])
   await query(`INSERT INTO courier_booking_events (booking_id, status, note) VALUES ($1,'PICKUP_REQUESTED',$2)`, [b.id, `Pickup requested for ${day}`])
   if (kind === 'seller') await setShipmentStatus(orderId, 'PICKUP_SCHEDULED', `Pickup requested for ${day}`)
-  return publicBooking(row)
+  return publicBooking(row, !vendorId)
 }
 
 export async function cancel(kind, orderId, { vendorId = null, leg = null } = {}) {
@@ -422,7 +472,7 @@ export async function cancel(kind, orderId, { vendorId = null, leg = null } = {}
     const { onBookingCancelled } = await import('../repairs/repairs.courier.js')
     await onBookingCancelled(b)
   }
-  return publicBooking(row)
+  return publicBooking(row, !vendorId)
 }
 
 const BOOKING_STATUS = { ASSIGNED: 'BOOKED', CREATED: 'BOOKED', PICKUP_SCHEDULED: 'PICKUP_REQUESTED', PICKED_UP: 'PICKED_UP', IN_TRANSIT: 'IN_TRANSIT', OUT_FOR_DELIVERY: 'OUT_FOR_DELIVERY', DELIVERED: 'DELIVERED', CANCELLED: 'CANCELLED', RTO: 'RTO', FAILED: 'FAILED' }
@@ -467,7 +517,7 @@ export async function track(kind, orderId, { vendorId = null, leg = null } = {})
   await loadContext(kind, orderId, lg, vendorId)
   const t = await refreshBooking(kind, orderId, lg)
   if (!t) return null
-  return { booking: publicBooking(await liveRow(kind, orderId, lg)), events: t.events }
+  return { booking: publicBooking(await liveRow(kind, orderId, lg), !vendorId), events: t.events }
 }
 
 /** Admin: every booking, newest first. */
@@ -478,7 +528,7 @@ export async function listBookings({ page = 1, limit = 25, status = '' } = {}) {
   const offset = (Math.max(1, page) - 1) * limit
   const { rows } = await query(`SELECT * FROM courier_bookings ${where} ORDER BY created_at DESC LIMIT ${Number(limit)} OFFSET ${offset}`, params)
   const { rows: [c] } = await query(`SELECT COUNT(*)::int AS total FROM courier_bookings ${where}`, params)
-  return { data: rows.map(publicBooking), pagination: { page: Number(page), limit: Number(limit), total: c.total } }
+  return { data: rows.map((b) => publicBooking(b, true)), pagination: { page: Number(page), limit: Number(limit), total: c.total } }
 }
 
 /** Whether Delhivery is ready, for the apps (switches the button between "Create Delhivery shipment" and the manual fallback). */

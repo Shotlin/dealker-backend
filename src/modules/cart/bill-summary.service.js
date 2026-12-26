@@ -1,7 +1,7 @@
 import { CartRepository } from './cart.repository.js'
 import { CartService } from './cart.service.js'
 import { FeeSettingsService } from '../fee-settings/fee-settings.service.js'
-import { TotalsEngine } from './totals-engine.service.js'
+import { TotalsEngine, courierText } from './totals-engine.service.js'
 import { PaymentSettingsService } from '../payment-settings/payment-settings.service.js'
 import { CartMilestonesService } from '../cart-milestones/cart-milestones.service.js'
 import { haversineKm } from '../../utils/distance.js'
@@ -38,7 +38,9 @@ export class BillSummaryService {
     paymentSettingsService = null,
     cartMilestonesService = null,
     couponsService = null,
+    courierPrices = null,
   } = {}) {
+    this._courierPrices = courierPrices
     this._couponsService = couponsService
     this.cartRepository = cartRepository ?? new CartRepository()
     this.cartService = cartService ?? new CartService(this.cartRepository)
@@ -145,6 +147,9 @@ export class BillSummaryService {
     const discountTotal = this._round(firstTimeOfferDiscount + couponDiscountAmt)
     const perShop = []
 
+    // Delhivery's price per shop when this kind of order uses it; null = Dealkr's own price.
+    const courier = await this._getCourierPrices({ userId, addressId, priceMode, shopGroups })
+
     for (const group of shopGroups) {
       const meta = shopMeta.get(group.shopId) || {}
       const distanceKm =
@@ -159,6 +164,7 @@ export class BillSummaryService {
         distanceKm,
         storeName: meta.name || group.shopName || null,
         forceFreeDelivery,
+        courier: courier?.get(group.shopId) || null,
       })
       perShop.push({
         shopId: group.shopId,
@@ -277,6 +283,7 @@ export class BillSummaryService {
       distanceKm: primaryDistanceKm,
       storeName: primaryStoreName,
       amountToUnlock,
+      courier: courier ? [...courier.values()] : null,
     })
 
     const { normalEtaMinutes, quickEtaMinutes, deliveryEstimateMinutes } =
@@ -524,11 +531,14 @@ export class BillSummaryService {
     distanceKm,
     storeName,
     amountToUnlock,
+    courier = null,
   }) {
     const fees = []
     if (config.delivery_fee_enabled) {
       const desc = deliveryWaived
         ? 'Free delivery unlocked'
+        : courier?.length
+        ? courierText(courier[0])
         : distanceKm !== null && distanceKm !== undefined
           ? `Calculated for ${Number(distanceKm).toFixed(1)} km${storeName ? ` from ${storeName}` : ''}`
           : 'Standard delivery charge'
@@ -539,7 +549,11 @@ export class BillSummaryService {
         originalAmount: deliveryFeeOriginal,
         waived: deliveryWaived,
         description: desc,
-        metadata: { distanceKm: distanceKm ?? null, storeName: storeName || null },
+        metadata: {
+          distanceKm: distanceKm ?? null,
+          storeName: storeName || null,
+          ...(courier?.length ? { priceSource: courier.every((c) => c.source === 'DELHIVERY') ? 'DELHIVERY' : 'BACKUP' } : {}),
+        },
       })
     }
     if (handlingFee > 0) {
@@ -663,6 +677,17 @@ export class BillSummaryService {
       previousAmount = checkpoint.minAmount
       return { ...checkpoint, achieved, segmentProgress: this._round(segmentProgress) }
     })
+  }
+
+  /** Courier price per shop, or null for Dealkr's own price. A failed lookup of the setting must never break the cart. */
+  async _getCourierPrices(input) {
+    try {
+      const prices = this._courierPrices || (await import('../courier-bookings/delivery-pricing.service.js')).courierPrices
+      return await prices(input)
+    } catch (err) {
+      logger.error({ err: err.message, action: 'bill_summary_courier_price' }, 'Courier pricing failed, own delivery price used')
+      return null
+    }
   }
 
   /** Resolve the delivery address (selected or default) with coordinates. */

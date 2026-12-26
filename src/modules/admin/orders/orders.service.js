@@ -683,6 +683,9 @@ export class AdminOrdersService {
     if (!order) throw { statusCode: 404, message: 'Order not found' }
     this._assertShopAccess(order, requestShopId)
 
+    const { rows: [sending] } = await dbQuery(`SELECT 1 FROM refund_requests WHERE order_id = $1 AND status = 'PROCESSING' LIMIT 1`, [orderId])
+    if (sending) throw { statusCode: 409, message: 'A return refund for this order is already being sent' }
+
     // Only delivered or cancelled orders can be refunded
     if (!['DELIVERED', 'CANCELLED'].includes(order.status)) {
       throw { statusCode: 400, message: `Cannot refund an order with status ${order.status}` }

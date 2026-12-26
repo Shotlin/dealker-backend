@@ -69,19 +69,36 @@ suite('Bulk demand: add phones from inside the offer', () => {
     const body = (nos) => ({ listingId, quantity: nos.length, unitNos: nos, devicePrices: nos.map((n) => ({ unitNo: n, unitPrice: 50000 + n * 100 })), condition: 'USED_GOOD' })
     const early = await call(seller, 'POST', `/vendor/b2b/requirements/${requirement}/quote`, body([1, 2, 3]))
     expect(early.statusCode).toBe(400); expect(early.json().code).toBe('QC_INCOMPLETE')
+    // Phone 2 gets the sell-request phone check the vendor app now sends; the others the older short QC, which must keep working.
+    const { SECTIONS } = await import('../../src/modules/sell-requests/qc-checklist.js')
+    const answers = Object.fromEntries(SECTIONS.flatMap((x) => x.checks).map((c) => [c.key, c.options.find((o) => o.ok === true).value]))
+    const fullCheck = { checklist: { answers: { ...answers, wifi: 'FAIL' } }, batteryHealth: 88, notes: 'wifi weak' }
+    const locked = await call(seller, 'PUT', `/vendor/listings/${listingId}/units/2`, { ...fullCheck, checklist: { answers: { ...answers, icloud_lock: 'FAIL' } } })
+    expect(locked.statusCode, locked.body).toBe(422); expect(locked.json().code).toBe('DEVICE_LOCKED')
     for (const n of [1, 2, 3]) {
       expect((await call(seller, 'PUT', `/vendor/listings/${listingId}/units/${n}/imei`, { imei: imeis[n - 1] })).statusCode).toBe(200)
-      expect((await call(seller, 'PUT', `/vendor/listings/${listingId}/units/${n}`, { qc })).statusCode).toBe(200)
+      expect((await call(seller, 'PUT', `/vendor/listings/${listingId}/units/${n}`, n === 2 ? fullCheck : { qc })).statusCode).toBe(200)
       expect((await call(seller, 'PUT', `/vendor/listings/${listingId}/units/${n}/photos`, { photos })).statusCode).toBe(200)
     }
+    // An older app re-checking phone 2 with the short QC replaces the full check; the full check can then be done again.
+    const reportOf2 = async () => (await call(seller, 'GET', `/vendor/listings/${listingId}/units`)).json().data.find((d) => d.unit_no === 2).checklist_report
+    expect((await reportOf2()).failed).toBe(1)
+    expect((await call(seller, 'PUT', `/vendor/listings/${listingId}/units/2`, { qc })).statusCode).toBe(200)
+    expect(await reportOf2()).toBeNull()
+    expect((await call(seller, 'PUT', `/vendor/listings/${listingId}/units/2`, fullCheck)).statusCode).toBe(200)
     const sent = await call(seller, 'POST', `/vendor/b2b/requirements/${requirement}/quote`, body([1, 2, 3]))
     expect(sent.statusCode, sent.body).toBe(200)
     const offered = (await call(buyer, 'GET', `/vendor/b2b/requirements/${requirement}`)).json().data.quotes[0]
     expect(offered.devices).toHaveLength(3)
     expect(offered.devices.map((d) => d.unit_price)).toEqual([50100, 50200, 50300])
     expect(offered.devices.every((d) => d.inspected && d.qc_photos.length === 2)).toBe(true)
+    expect(offered.devices.map((d) => d.checklist_report?.failed ?? null)).toEqual([null, 1, null])
     const award = await call(buyer, 'POST', `/vendor/b2b/requirements/${requirement}/award`, { selections: [{ quoteId: offered.id, quantity: 3 }] })
     expect(award.statusCode, award.body).toBe(200)
     expect((await q(`SELECT status FROM listing_units WHERE shop_product_id=$1 AND unit_no<=3`, [listingId])).rows.every((r) => r.status === 'RESERVED')).toBe(true)
+    // the order page shows the same full check
+    const orderId = (await q(`SELECT id FROM b2b_orders WHERE requirement_id=$1`, [requirement])).rows[0].id
+    const { orderUnits } = await import('../../src/modules/listing-units/units.service.js')
+    expect((await orderUnits(orderId)).map((d) => d.checklist_report?.failed ?? null)).toEqual([null, 1, null])
   })
 })

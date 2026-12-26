@@ -1,8 +1,7 @@
 import { logAdminActivity } from '../../utils/activityLogger.js'
-import { balanceTotal, refundBalance } from '../orders/balance-refund.js'
 import { logger } from '../../config/logger.js'
 import { RefundRequestsRepository } from './refund-requests.repository.js'
-import { publishOrderStatus, publishRefundStatus } from '../orders/order-events.js'
+import { publishRefundStatus } from '../orders/order-events.js'
 import { ReturnJourneyService } from './return-journey.service.js'
 
 const RETURN_ELIGIBLE_ORDER_STATUSES = ['DELIVERED']
@@ -35,7 +34,7 @@ export function toCustomerView(row, extras = {}) {
     status,
     admin_note: row.admin_notes || null,
     refund_amount: money(approved ? (row.resolved_amount ?? row.computed_amount) : row.computed_amount),
-    refund_to: approved ? (row.refund_destination === 'WALLET' ? 'wallet' : 'original') : null,
+    refund_to: approved ? ({ WALLET: 'wallet', UPI: 'upi' }[row.refund_destination] ?? 'original') : null,
     items: row.items || null,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -67,7 +66,13 @@ function customerTimeline(row, status, { pickup = null, qc = null } = {}) {
   }
   if (status === 'PENDING') {
     const waiting = qc && ['PROPOSED', 'CLARIFICATION'].includes(qc.price_status)
-    steps.push({ key: waiting ? 'PRICE_CONFIRMATION' : 'UNDER_REVIEW', title: waiting ? 'Confirm New Price' : 'Under Review', at: null, current: true })
+    const moving = pickup && !['FAILED', 'CANCELLED'].includes(pickup.status)
+    const [key, title] = waiting ? ['PRICE_CONFIRMATION', 'Confirm New Price']
+      : row.status === 'PROCESSING' ? ['REFUND_SENDING', 'Refund Being Sent']
+        : pickup?.received_at ? ['UNDER_REVIEW', 'Checking the Item, Then Refund']
+          : !row.return_approved_at ? ['UNDER_REVIEW', 'Under Review']
+            : moving ? ['ITEM_RETURNING', 'Refund After the Item Is Received'] : ['PICKUP_ARRANGING', 'Pickup Being Arranged']
+    steps.push({ key, title, at: null, current: true })
   }
   if (status === 'APPROVED' && !row.return_approved_at) steps.push({ key: 'APPROVED', title: 'Return Approved', at: row.resolved_at })
   if (status === 'APPROVED') steps.push({ key: 'REFUNDED', title: 'Refund Processed', at: row.refunded_at || row.resolved_at })
@@ -80,49 +85,19 @@ function customerTimeline(row, status, { pickup = null, qc = null } = {}) {
  * Refund-request lifecycle shared by the customer app (`/refund-requests`)
  * and the dashboard (`/admin/returns`).
  *
- *   customer create → PENDING → admin approve → PROCESSING (claim) → APPROVED
+ *   customer create → PENDING → admin approves the return (still PENDING) → item received → PROCESSING → APPROVED (money sent)
  *                              → admin reject  → REJECTED
  *                              → customer/admin cancel → CANCELLED
  *
- * Money is only ever moved by `approve`, behind an atomic PENDING→PROCESSING
- * claim, and the amount is always server-computed from the real order.
+ * Money is only ever moved by return-refund.service.js after the item came back, and the amount is always
+ * server-computed from the real order.
  */
 export class RefundRequestsService {
-  constructor({ repository, fastify, notifier, paymentsService, adminOrdersRepo, customersRepo, journey } = {}) {
+  constructor({ repository, fastify, notifier, journey } = {}) {
     this.repo = repository || new RefundRequestsRepository()
     this.fastify = fastify || null
     this.notifier = notifier || null
-    this._paymentsService = paymentsService || null
-    this._adminOrdersRepo = adminOrdersRepo || null
-    this._customersRepo = customersRepo || null
     this.journey = journey || new ReturnJourneyService({ notifier: this.notifier })
-  }
-
-  async #payments() {
-    if (!this._paymentsService) {
-      const [{ PaymentsService }, { PaymentsRepository }] = await Promise.all([
-        import('../payments/payments.service.js'),
-        import('../payments/payments.repository.js'),
-      ])
-      this._paymentsService = new PaymentsService(new PaymentsRepository())
-    }
-    return this._paymentsService
-  }
-
-  async #adminOrders() {
-    if (!this._adminOrdersRepo) {
-      const { AdminOrdersRepository } = await import('../admin/orders/orders.repository.js')
-      this._adminOrdersRepo = new AdminOrdersRepository()
-    }
-    return this._adminOrdersRepo
-  }
-
-  async #customers() {
-    if (!this._customersRepo) {
-      const { AdminCustomersRepository } = await import('../admin/customers/customers.repository.js')
-      this._customersRepo = new AdminCustomersRepository()
-    }
-    return this._customersRepo
   }
 
   /** A shop-scoped caller may only touch their own shop's requests. */
@@ -170,7 +145,8 @@ export class RefundRequestsService {
    * products, never amounts.
    */
   async #resolveLines(order, items, { itemScope, productIds, itemIndexes }) {
-    const total = money(order.total_payable)
+    // total_payable is what was left AFTER wallet money; a full return gives the wallet part back too.
+    const total = money(Number(order.total_payable) + (order.wallet_debited ? Number(order.wallet_amount || 0) : 0))
     if (itemScope === 'ALL') {
       return { scope: 'FULL_ORDER', lines: null, amount: total }
     }
@@ -291,6 +267,7 @@ export class RefundRequestsService {
       if (!row) {
         const current = await this.repo.findById(id)
         if (!current || current.customer_id !== actor.userId) throw fail('Refund request not found', 'NOT_FOUND', 404)
+        if (current.status === 'PENDING') throw fail('The item is already picked up, so this return can no longer be cancelled.', 'REFUND_NOT_CANCELLABLE', 409)
         throw fail(`Only a pending request can be cancelled (this one is ${current.status.toLowerCase()}).`, 'REFUND_NOT_CANCELLABLE', 409)
       }
     } else {
@@ -321,135 +298,28 @@ export class RefundRequestsService {
     })
     if (!row) throw fail('This request is already being processed', 'REFUND_NOT_PENDING', 409)
     logAdminActivity(actor.userId, 'REJECT_RETURN_REQUEST', 'refund_request', id, current, row, actor.ip)
+    import('./return-refund.service.js').then((m) => m.returnRejected(id, { note: actor.adminNotes, actorId: actor.userId })).catch(() => {})
 
     const full = await this.repo.findById(id)
     publishRefundStatus(full, { io: this.fastify?.io, event: 'REFUND_REJECTED' })
     await this.#notifyCustomer(full, {
-      title: 'Refund request update',
-      body: `Your refund request for order ${full.order_number} was not approved.${full.admin_notes ? ` ${full.admin_notes}` : ''}`,
+      title: 'Return request update',
+      body: `Your return request for order ${full.order_number} was not approved.${full.admin_notes ? ` ${full.admin_notes}` : ''}`,
     })
     return full
   }
 
-  /**
-   * Approve = actually refund. `refundTo` ('WALLET'|'RAZORPAY') lets the
-   * reviewer override the default destination chosen at request time.
-   */
+  /** Approve the RETURN (no money moves until the item is received) — see return-refund.service.js. */
   async approve(id, actor) {
     const current = await this.getDetail(id, actor.shopId)
     if (!current) throw fail('Return request not found', 'NOT_FOUND', 404)
     if (current.status !== 'PENDING') {
       throw fail(`Only PENDING requests can be approved (this one is ${current.status})`, 'REFUND_NOT_PENDING', 409)
     }
-    const destination = actor.refundTo || current.refund_destination
-
-    // Everything that can be rejected for a business reason is checked
-    // BEFORE the claim, so a plain validation failure never flips state.
-    const order = await this.repo.findOrderForRefund(current.order_id)
-    if (!order || !RETURN_ELIGIBLE_ORDER_STATUSES.includes(order.status)) {
-      throw fail('The order is no longer in a refundable state', 'ORDER_NOT_REFUNDABLE')
-    }
-    if (order.payment_status !== 'PAID') {
-      throw fail(
-        'This order was never marked paid — record the payment settlement first, or reject the request.',
-        'ORDER_NOT_PAID'
-      )
-    }
-    const payment = await this.repo.findPaymentForOrder(order.id)
-    if (destination === 'RAZORPAY' && !(payment && payment.status === 'PAID' && payment.razorpay_payment_id)) {
-      throw fail('No online payment on this order to refund to the original method — refund to Wallet instead.', 'NO_GATEWAY_PAYMENT')
-    }
-
-    // A quality check may have changed the price: refund exactly what the customer accepted.
-    const qcAmount = await this.journey.approvalAmount(id)
-    if (qcAmount != null && qcAmount > money(current.computed_amount)) {
-      throw fail('The revised price is higher than the original amount.', 'INVALID_REVISED_PRICE')
-    }
-
-    const claimed = await this.repo.claimForProcessing(id, destination)
-    if (!claimed) throw fail('This request is already being processed', 'REFUND_NOT_PENDING', 409)
-
-    const amount = qcAmount != null ? qcAmount : money(claimed.computed_amount)
-    const isFull = claimed.scope === 'FULL_ORDER'
-    let reference = null
-    try {
-      if (destination === 'RAZORPAY') {
-        const reason = `Refund request ${claimed.id}: ${claimed.reason}`.slice(0, 250)
-        const balance = await balanceTotal(order.id)
-        // The customer also paid a balance in the app: refund the checkout payment first, then the balance payment(s).
-        const mainPart = balance > 0 ? Math.min(amount, Math.max(0, money(Number(payment.amount) - Number(payment.refund_amount || 0)))) : amount
-        let result = { success: true, refundId: null }
-        if (mainPart > 0) {
-          result = await (await this.#payments()).refund(payment.id, {
-            amount: mainPart,
-            reason,
-            markOrderRefunded: false, // order status is set below, with audit history
-          })
-          if (!result.success) throw fail(result.message || 'Razorpay refund failed', 'GATEWAY_REFUND_FAILED')
-        }
-        reference = result.refundId || null
-        if (balance > 0 && money(amount - mainPart) > 0) {
-          const payments = await this.#payments(); const customers = await this.#customers()
-          try {
-            await refundBalance(order.id, money(amount - mainPart), {
-              refundGateway: (id, a) => payments.refund(id, { amount: a, reason, markOrderRefunded: false }),
-              creditWallet: (a) => customers.creditWallet(claimed.customer_id, a, `Refund for order ${order.order_number} (request ${claimed.id})`),
-            })
-          } catch (e) { throw fail(e.message || 'Razorpay refund failed', 'GATEWAY_REFUND_FAILED') }
-          reference = reference || `balance:${claimed.id}`
-        }
-      } else {
-        await (await this.#customers()).creditWallet(
-          claimed.customer_id,
-          amount,
-          `Refund for order ${order.order_number} (request ${claimed.id})`
-        )
-        reference = `wallet:${claimed.id}`
-      }
-    } catch (err) {
-      await this.repo.releaseClaim(id, err.message)
-      throw err.statusCode ? err : fail(err.message || 'Refund failed', 'REFUND_FAILED')
-    }
-
-    // Money has moved — record it IMMEDIATELY; a failure past this point
-    // must never put the request back to PENDING (it would be refunded twice).
-    const finalizeArgs = {
-      status: 'APPROVED', resolvedAmount: amount, resolvedBy: actor.userId,
-      adminNotes: actor.adminNotes, refundReference: reference,
-    }
-    let resolved = null
-    for (let attempt = 1; attempt <= 3 && !resolved; attempt++) {
-      try {
-        resolved = await this.repo.finalize(id, finalizeArgs)
-        break
-      } catch (err) {
-        logger.error({ err: err?.message, id, reference, attempt }, 'Refund money moved but finalize failed — retrying')
-      }
-    }
-    if (!resolved) {
-      logger.error({ id, reference }, 'Refund money moved but request could not be finalized — reconcile manually')
-    }
-
-    if (isFull) {
-      try {
-        await (await this.#adminOrders()).updateStatus(order.id, 'REFUNDED', actor.userId, `Refund request ${id} approved`)
-        publishOrderStatus({ ...order, rider_id: null }, 'REFUNDED', {
-          message: 'Order refund processed', io: this.fastify?.io,
-        })
-      } catch (err) {
-        logger.error({ err: err?.message, orderId: order.id }, 'Refund paid but order status flip failed')
-      }
-    }
-
-    logAdminActivity(actor.userId, 'APPROVE_RETURN_REQUEST', 'refund_request', id, current, resolved, actor.ip)
+    const { approveReturn } = await import('./return-refund.service.js')
+    await approveReturn(id, { destination: actor.refundTo, upiId: actor.upiId, note: actor.adminNotes, actorId: actor.userId, ip: actor.ip })
     const full = await this.repo.findById(id)
-    publishRefundStatus(full, { io: this.fastify?.io, event: 'REFUND_APPROVED' })
-    await this.#notifyCustomer(full, {
-      title: '💰 Refund approved',
-      body: `₹${amount} ${destination === 'WALLET' ? 'was added to your Dealkr wallet' : 'is being refunded to your original payment method'} for order ${full.order_number}.`,
-      // Wallet balance changed too — mobile's wallet refresh keys off type.
-      type: 'ORDER_STATUS',
-    })
+    publishRefundStatus(full, { io: this.fastify?.io, event: full.status === 'APPROVED' ? 'REFUND_APPROVED' : 'RETURN_APPROVED' })
     return full
   }
 

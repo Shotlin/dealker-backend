@@ -89,13 +89,14 @@ export async function setUnitPhotos(shopProductId, unitNo, photos, videoUrl) {
 
 /**
  * Replace the QC of one device (vendor edits it). `rawQc` is the v2 body; `checklist` ({answers, batteryHealth, notes})
- * is the visual checklist — the v2 QC is then derived from it.
+ * is the visual checklist — the v2 QC is then derived from it. A v2 save clears an older checklist: the latest
+ * inspection wins, so a buyer never reads an outdated full check.
  */
 export async function updateUnit(shopProductId, unitNo, rawQc, actorId, { checklist = null } = {}) {
   const { qc, answers } = deriveQc({ qc: rawQc, checklist }, unitNo)
   const { rowCount } = await query(
     `UPDATE listing_units SET qc = $3, qc_score = $4, battery_health = $5, defects = $6, checked_by = $7, checked_at = NOW(), auto_filled = FALSE,
-            checklist = CASE WHEN $8::jsonb IS NULL THEN checklist ELSE $8::jsonb END
+            checklist = $8::jsonb
       WHERE shop_product_id = $1 AND unit_no = $2 AND status = 'AVAILABLE'`,
     [shopProductId, unitNo, JSON.stringify(qc), scoreOf(qc), qc.battery.health, defectsOf(qc), actorId, answers ? JSON.stringify(answers) : null])
   if (!rowCount) throw err(404, 'Device not found', 'NOT_FOUND')
@@ -341,12 +342,12 @@ export async function markPacked(orderId, sellerVendorId, unitNo, packed = true)
 /** Devices of an order (for the buyer and the seller): number, state, score and the product they belong to. */
 export async function orderUnits(orderId) {
   const { rows } = await query(
-    `SELECT u.unit_no, u.status, u.qc_score, u.defects, u.battery_health, u.packed_at, u.qc, u.qc_photos, u.qc_video_url, u.imei, u.auto_filled, p.name, p.id AS product_id
+    `SELECT u.unit_no, u.status, u.qc_score, u.defects, u.battery_health, u.packed_at, u.qc, u.qc_photos, u.qc_video_url, u.imei, u.auto_filled, u.checklist, p.name, p.id AS product_id
        FROM listing_units u JOIN shop_products sp ON sp.id = u.shop_product_id JOIN products p ON p.id = sp.product_id
       WHERE u.b2b_order_id = $1 ORDER BY u.unit_no`, [orderId])
   return rows.map((u) => ({
     unit_no: u.unit_no, status: u.status, score: u.qc_score, defects: u.defects, battery_health: u.battery_health, packed_at: u.packed_at, chips: chipsOf(u.qc), product_id: u.product_id, product_name: u.name,
-    report: fullReport(u), qc_photos: u.qc_photos, qc_video_url: u.qc_video_url, imei: u.imei,
+    report: fullReport(u), checklist_report: u.checklist ? checklistReportOf(u.checklist) : null, qc_photos: u.qc_photos, qc_video_url: u.qc_video_url, imei: u.imei,
   }))
 }
 

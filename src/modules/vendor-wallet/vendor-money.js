@@ -246,8 +246,46 @@ export async function walletSummary(vendorId, userId) {
     onHold: hold.whole || hold.amount > 0,
     holdReason: hold.holds[0]?.reason || null,
     pending, // sales earnings waiting for the return window; they reach the wallet on their own
+    // Below zero: money of returned cash orders the vendor still has. The next sales pay it back by themselves.
+    owed: Math.max(0, round2(pending - ledger)),
     earnings: Math.max(0, round2(ledger - pending)), // older earnings still on the settlement side (movable by hand)
   }
+}
+
+/**
+ * Sales that are delivered but not in the wallet yet: which order, what Dealkr takes, how much is coming and when.
+ * Same dates and amounts as the automatic release (payoutBlocks), so nothing here can promise something else.
+ */
+export async function moneyOnHold(vendorId) {
+  const from = await autoReleaseFrom()
+  if (!from) return { total: 0, items: [] }
+  const { rows } = await query(
+    `SELECT so.*, o.order_number, o.payment_method, o.payment_plan,
+            (SELECT json_agg(i.product_name ORDER BY i.created_at) FROM order_items i WHERE i.seller_order_id = so.id) AS products
+       FROM seller_orders so JOIN orders o ON o.id = so.order_id
+      WHERE so.vendor_id = $1 AND so.status IN ('DELIVERED', 'CLOSED') AND so.delivered_at >= $2
+        AND EXISTS (SELECT 1 FROM settlement_ledger l WHERE l.seller_order_id = so.id)
+        AND NOT EXISTS (SELECT 1 FROM seller_order_payouts lp JOIN settlement_payouts p ON p.id = lp.payout_id
+                         WHERE lp.seller_order_id = so.id AND p.status IN ('PENDING', 'PROCESSING', 'PAID'))
+      ORDER BY so.delivered_at LIMIT 200`, [vendorId, from])
+  if (!rows.length) return { total: 0, items: [] }
+  const { payoutBlocks } = await import('../order-overview/order-payout.service.js')
+  const { ledgerLines } = await import('../wallet/wallet-explain.js')
+  const blocks = await payoutBlocks(rows)
+  const items = rows.map((so) => {
+    const b = blocks[so.id]
+    const names = so.products || []
+    return {
+      sellerOrderId: so.id, orderNumber: so.order_number, product: names[0] ? `${names[0]}${names.length > 1 ? ` +${names.length - 1} more` : ''}` : null,
+      amount: round2(b.ledger.filter((l) => l.type !== 'PAYOUT').reduce((s, l) => s + l.amount, 0)),
+      lines: ledgerLines(b.ledger.filter((l) => l.type !== 'PAYOUT').map((l) => ({ entry_type: l.type, amount: l.amount, reason: l.reason })), so.item_subtotal, Number(so.commission_rate) * 100),
+      state: b.state, // RETURN_WINDOW | RETURN_OPEN | ON_HOLD | READY
+      releaseOn: b.eligible_on, returnDays: b.window_days, holdReason: b.hold?.reason || null, returnId: b.open_return?.id || null,
+    }
+  })
+  // A cash order the seller already holds the money of brings nothing: its commission is in "Lead fees and commission".
+  const coming = items.filter((i) => i.amount > 0 || i.returnId)
+  return { total: round2(coming.reduce((s, i) => s + Math.max(0, i.amount), 0)), items: coming }
 }
 
 // ── Admin: hold / release ─────────────────────────────────────────────────────────────────────────────────────────

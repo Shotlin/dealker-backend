@@ -1,3 +1,4 @@
+import { explainTransactions } from './wallet-explain.js'
 import { hasPaidOnline } from '../../utils/payment-state.js'
 import crypto from 'node:crypto'
 import { getClient } from '../../config/database.js'
@@ -51,7 +52,7 @@ export class WalletService {
     })
 
     return {
-      transactions,
+      transactions: await explainTransactions(transactions),
       pagination: buildPagination({ page, limit, total }),
     }
   }

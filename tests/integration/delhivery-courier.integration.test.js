@@ -60,6 +60,19 @@ d('Delhivery courier bookings (real database)', () => {
     expect(await courier.suggestedWeight('seller', so, { vendorId: U.a.v })).toBeNull()
     await courier.book('seller', so, { vendorId: U.a.v, weightGrams: 310 })
     expect(fake.createShipment.mock.calls.at(-1)[0].weightGrams).toBe(310)
+    // what the parcel costs is saved, but only the admin sees it
+    fake.rate = vi.fn(async () => 61.5); courier.__clearRates()
+    await q(`UPDATE courier_bookings SET status = 'CANCELLED' WHERE order_id = $1`, [so])
+    expect(await courier.parcelCost('seller', so, { weightGrams: 310 })).toEqual({ price: 61.5, reason: null })
+    expect(await courier.book('seller', so, { vendorId: U.a.v, weightGrams: 310 })).not.toHaveProperty('courierCost')
+    expect((await courier.getBooking('seller', so)).courierCost).toBe(61.5)
+    expect((await courier.track('seller', so)).booking.courierCost).toBe(61.5)
+    expect((await courier.track('seller', so, { vendorId: U.a.v })).booking).not.toHaveProperty('courierCost')
+    await courier.label('seller', so)
+    expect((await courier.requestPickup('seller', so, { date: '2099-01-01' })).courierCost).toBe(61.5)
+    expect(await courier.requestPickup('seller', so, { vendorId: U.a.v, date: '2099-01-01' })).not.toHaveProperty('courierCost')
+    expect((await courier.listBookings()).data.every((b) => 'courierCost' in b)).toBe(true)
+    delete fake.rate; courier.__clearRates()
   })
 
   it('another vendor cannot book or read it', async () => {

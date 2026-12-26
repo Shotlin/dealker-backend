@@ -151,8 +151,8 @@ class DelhiveryAdapter {
    * Delhivery documents only Delivered / RTO / DTO for `ss`; a customer pickup is priced as DTO (it ends at the shop). That mapping
    * is not confirmed by Delhivery, so callers must keep a backup price.
    */
-  async rate({ shopPin, customerPin, weightGrams, reverse = false }) {
-    return this.#getClient().charges({ originPin: shopPin, destinationPin: customerPin, weightGrams, status: reverse ? 'DTO' : 'Delivered' })
+  async rate({ shopPin, customerPin, weightGrams, reverse = false, cod = 0 }) {
+    return this.#getClient().charges({ originPin: shopPin, destinationPin: customerPin, weightGrams, status: reverse ? 'DTO' : 'Delivered', cod: reverse ? 0 : cod })
   }
 
   async label(awb, opts) { return this.#getClient().label(awb, opts) }

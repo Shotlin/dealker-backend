@@ -30,6 +30,7 @@
  * (e.g. a client-side signature-mismatch false alarm) gets corrected
  * automatically instead of staying wrong forever.
  */
+import { sweepReceivedReturns } from '../modules/refund-requests/return-refund.service.js'
 import { getClient, query } from '../config/database.js'
 import { logger } from '../config/logger.js'
 import { razorpay } from '../config/razorpay.js'
@@ -53,6 +54,7 @@ export function startPaymentExpiryWorker() {
       await _processExpiredPayments()
       await _recoverRecentlyFailedPayments()
       await retryPendingCancelRefunds()
+      await sweepReceivedReturns()
     } catch (err) {
       logger.error({ err: err.message }, 'Payment expiry worker poll error')
     }

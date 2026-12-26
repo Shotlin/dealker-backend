@@ -33,6 +33,9 @@ export const FEE_CODES = Object.freeze({
   QUICK_DELIVERY: 'QUICK_DELIVERY_SURCHARGE',
 })
 
+/** What the customer reads under the delivery fee when it is the courier's price. */
+export const courierText = (c) => (c.pincode ? `Courier charge to ${c.pincode}` : 'Courier charge')
+
 export class TotalsEngine {
   /**
    * @param {object} deps
@@ -58,10 +61,12 @@ export class TotalsEngine {
    * @param {object} config        resolved fee_settings row
    * @param {number|null} distanceKm  null when coordinates unavailable
    * @param {number} eligibleSubtotal item subtotal (post item-discount, pre fees)
+   * @param {boolean} [forceWaive]      a coupon makes delivery free
+   * @param {number|null} [courierPrice] Delhivery's price: replaces the distance formula, the free-delivery rules still apply
    * @returns {{ amount:number, original:number, waived:boolean, reason:string|null,
    *             applicable:boolean, distanceKnown:boolean, outOfRange:boolean }}
    */
-  computeDeliveryFee(config, distanceKm, eligibleSubtotal, forceWaive = false) {
+  computeDeliveryFee(config, distanceKm, eligibleSubtotal, forceWaive = false, courierPrice = null) {
     if (!config.delivery_fee_enabled) {
       return {
         amount: 0,
@@ -84,7 +89,9 @@ export class TotalsEngine {
     // rather than crashing or guessing a distance.
     let before
     let outOfRange = false
-    if (!distanceKnown) {
+    if (courierPrice > 0) {
+      before = this._num(courierPrice)
+    } else if (!distanceKnown) {
       before = minFee
     } else {
       // Clamp the chargeable distance to the configured maximum (when set) so
@@ -166,6 +173,7 @@ export class TotalsEngine {
    * @param {number} [args.tax=0]
    * @param {number} [args.tipAmount=0]
    * @param {string|null} [args.storeName]
+   * @param {{amount:number, source:string, pincode?:string}|null} [args.courier] courier price that replaces the distance formula
    * @returns {object} canonical totals object
    */
   computeBreakdown({
@@ -179,17 +187,20 @@ export class TotalsEngine {
     storeName = null,
     forceFreeDelivery = false,
     quickDeliverySelected = false,
+    courier = null,
   }) {
     const subtotal = this._round(itemsSubtotal)
     const eligibleSubtotal = subtotal // post item-discount, pre fees, pre coupon
     const fees = []
 
     // ── Delivery fee ──────────────────────────────────────────
-    const delivery = this.computeDeliveryFee(config, distanceKm, eligibleSubtotal, forceFreeDelivery)
+    const delivery = this.computeDeliveryFee(config, distanceKm, eligibleSubtotal, forceFreeDelivery, courier?.amount)
     const distanceLabel = formatDistanceKm(distanceKm)
     if (delivery.applicable) {
       const desc = delivery.waived
         ? delivery.reason
+        : courier
+        ? courierText(courier)
         : delivery.distanceKnown
           ? `Calculated for ${distanceLabel}${storeName ? ` from ${storeName}` : ''}`
           : 'Standard delivery charge'
@@ -204,6 +215,7 @@ export class TotalsEngine {
           distanceKm: delivery.distanceKnown ? this._round(distanceKm) : null,
           storeName: storeName || null,
           outOfRange: delivery.outOfRange,
+          ...(courier ? { priceSource: courier.source } : {}),
         },
       })
     }
@@ -407,12 +419,13 @@ export class TotalsEngine {
    * Admin preview — resolve config for an optional shop and compute a
    * breakdown for the given subtotal + distance.
    */
-  async preview({ subtotal, distanceKm, shopId }) {
+  async preview({ subtotal, distanceKm, shopId, courierPrice }) {
     const { config, source } = await this.feeSettings.resolveForShop(shopId || null)
     const breakdown = this.computeBreakdown({
       config,
       itemsSubtotal: subtotal,
       distanceKm: distanceKm === undefined ? null : distanceKm,
+      courier: courierPrice > 0 ? { amount: courierPrice, source: 'DELHIVERY' } : null,
     })
     return { ...breakdown, configSource: source }
   }

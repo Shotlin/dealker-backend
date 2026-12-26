@@ -5,7 +5,7 @@
  */
 
 import { requireVendorScope } from '../../middlewares/vendor-scope.js'
-import { ownerUserId, walletSummary } from '../vendor-wallet/vendor-money.js'
+import { ownerUserId, walletSummary, moneyOnHold } from '../vendor-wallet/vendor-money.js'
 import { query } from '../../config/database.js'
 import { VendorSettlementsService } from './vendor-settlements.service.js'
 
@@ -101,6 +101,12 @@ export const vendorSettlementsRoutes = async function settlementsVendorRoutes(fa
       const owner = await ownerUserId({ query }, request.vendorId)
       return { success: true, data: await walletSummary(request.vendorId, owner || request.user.id) }
     },
+  })
+
+  // Every delivered order whose money is still on hold: product, sale, commission, amount and the day it comes.
+  fastify.get('/on-hold', {
+    preHandler: [fastify.authenticate, requireVendorScope({ requireVendor: true })],
+    handler: async (request) => ({ success: true, data: await moneyOnHold(request.vendorId) }),
   })
 
   fastify.get('/statement', {

@@ -66,8 +66,8 @@ export class FeeSettingsController {
     if (!this.totalsEngine) {
       return reply.code(503).send(error('Preview engine unavailable', 'FEATURE_DISABLED'))
     }
-    const { subtotal, distanceKm, shopId } = parsed.data
-    const breakdown = await this.totalsEngine.preview({ subtotal, distanceKm, shopId })
+    const { subtotal, distanceKm, shopId, courierPrice } = parsed.data
+    const breakdown = await this.totalsEngine.preview({ subtotal, distanceKm, shopId, courierPrice })
     return reply.code(200).send(success(breakdown, 'Fee preview computed'))
   }
 }

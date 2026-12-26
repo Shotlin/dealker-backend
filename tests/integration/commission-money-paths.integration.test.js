@@ -153,15 +153,16 @@ d('commission & vendor wallet money paths (real database)', () => {
   it('a full refund takes back exactly what the parcel earned (not gross × (1 − rate))', async () => {
     const so = T.shopParcel
     const lBefore = await ledger(T.v.vendorId)
+    await q(`UPDATE orders SET payment_status = 'PAID' WHERE id = $1`, [so.order_id])
     const rr = (await q(`INSERT INTO refund_requests (order_id, customer_id, scope, reason, refund_destination, computed_amount, status)
       VALUES ($1,$2,'FULL_ORDER','Damaged','WALLET',900,'PENDING') RETURNING id`, [so.order_id, T.cust])).rows[0].id
-    const r = await call('POST', `/admin/refund-requests/${rr}/approve`, T.admin.token, { refundTo: 'wallet' })
+    const r = await call('POST', `/admin/refund-requests/${rr}/refund`, T.admin.token, { refundTo: 'wallet', withoutReturn: 'Test: nothing to send back' })
     expect(r.status, JSON.stringify(r.body)).toBe(200)
     // old formula: 1000 × 0.98 = 980 (₹98 more than the vendor was ever credited)
     expect(await ledger(T.v.vendorId)).toBe(Number((lBefore - 882).toFixed(2)))
     // KNOWN GAP (reported, not changed): the ₹882 already sits in the wallet; the claw-back leaves the ledger negative and
     // is netted from the vendor's next earnings rather than taken from the wallet.
-    const again = await call('POST', `/admin/refund-requests/${rr}/approve`, T.admin.token, { refundTo: 'wallet' })
+    const again = await call('POST', `/admin/refund-requests/${rr}/refund`, T.admin.token, { refundTo: 'wallet', withoutReturn: 'Test: nothing to send back' })
     expect(again.status).toBe(409)
     expect(await ledger(T.v.vendorId)).toBe(Number((lBefore - 882).toFixed(2)))
   })
@@ -183,7 +184,7 @@ d('commission & vendor wallet money paths (real database)', () => {
     await settlements.postSellerOrderEntries(so.id)
     const rr = (await q(`INSERT INTO refund_requests (order_id, customer_id, scope, items, reason, refund_destination, computed_amount, status)
       VALUES ($1,$2,'ITEMS',$3,'Wrong colour','WALLET',400,'PENDING') RETURNING id`, [o.id, T.cust, JSON.stringify([{ orderItemId: items[1], total: 400 }])])).rows[0].id
-    expect((await call('POST', `/admin/refund-requests/${rr}/approve`, T.admin.token, { refundTo: 'wallet' })).status).toBe(200)
+    expect((await call('POST', `/admin/refund-requests/${rr}/refund`, T.admin.token, { refundTo: 'wallet', withoutReturn: 'Test: nothing to send back' })).status).toBe(200)
     const row = (await q(`SELECT payable_to_seller FROM seller_orders WHERE id = $1`, [so.id])).rows[0]
     expect(Number(row.payable_to_seller)).toBe(588) // 980 × 0.6
     await q(`UPDATE seller_orders SET delivered_at = NOW() - INTERVAL '8 days' WHERE id = $1`, [so.id])
@@ -211,7 +212,7 @@ d('commission & vendor wallet money paths (real database)', () => {
     expect(Number(due[0].commission_amount)).toBe(20)
     const rr = (await q(`INSERT INTO refund_requests (order_id, customer_id, scope, reason, refund_destination, computed_amount, status)
       VALUES ($1,$2,'FULL_ORDER','Not working','WALLET',1000,'PENDING') RETURNING id`, [o.id, T.cust])).rows[0].id
-    expect((await call('POST', `/admin/refund-requests/${rr}/approve`, T.admin.token, { refundTo: 'wallet' })).status).toBe(200)
+    expect((await call('POST', `/admin/refund-requests/${rr}/refund`, T.admin.token, { refundTo: 'wallet', withoutReturn: 'Test: nothing to send back' })).status).toBe(200)
     expect(await ledger(V.vendorId)).toBe(Number((l0 - 1000).toFixed(2))) // the seller hands back the ₹1,000 cash
     expect((await q(`SELECT commission_status FROM deal_charges WHERE section = 'PRODUCT' AND deal_id = $1`, [so.id])).rows[0].commission_status).toBe('WAIVED')
   })
@@ -234,7 +235,7 @@ d('commission & vendor wallet money paths (real database)', () => {
       // a refund takes back exactly what was earned
       const rr = (await q(`INSERT INTO refund_requests (order_id, customer_id, scope, reason, refund_destination, computed_amount, status)
         VALUES ($1,$2,'FULL_ORDER','Damaged','WALLET',1000,'PENDING') RETURNING id`, [o.id, T.cust])).rows[0].id
-      expect((await call('POST', `/admin/refund-requests/${rr}/approve`, T.admin.token, { refundTo: 'wallet' })).status).toBe(200)
+      expect((await call('POST', `/admin/refund-requests/${rr}/refund`, T.admin.token, { refundTo: 'wallet', withoutReturn: 'Test: nothing to send back' })).status).toBe(200)
       expect(await ledger(V.vendorId), provider).toBe(earned - 980)
     }
   })

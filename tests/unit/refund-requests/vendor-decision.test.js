@@ -6,6 +6,7 @@ vi.mock('../../../src/config/logger.js', () => ({ logger: { warn: vi.fn() } }))
 vi.mock('../../../src/utils/activityLogger.js', () => ({ logAdminActivity: vi.fn() }))
 vi.mock('../../../src/modules/refund-requests/refund-requests.service.js', () => ({ toCustomerView: () => ({ timeline: [] }) }))
 vi.mock('../../../src/modules/refund-requests/return-journey.service.js', () => ({ ReturnJourneyService: class { async journey() { return {} } } }))
+vi.mock('../../../src/modules/refund-requests/return-refund.service.js', () => ({ CHECK_HOURS: 24, coveredVendors: async () => ['v'], itemReceived: vi.fn(), reportProblem: vi.fn() }))
 vi.mock('../../../src/modules/support/support.service.js', () => ({ supportService: {} }))
 
 const { decide } = await import('../../../src/modules/vendor-returns/vendor-returns.service.js')

@@ -141,6 +141,22 @@ export default async function vendorReturnsRoutes(fastify) {
     },
   }, wrap(async (r) => ok(await svc.setPickupStatus(r.vendorId, uid(r), r.params.id, r.body, r.ip))))
 
+  fastify.post('/:id/received', {
+    preHandler: pre,
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+    schema: {
+      tags: ['Vendor Returns'],
+      params: idParams,
+      body: {
+        type: 'object', required: ['ok'], additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' }, note: { type: 'string', maxLength: 1000 },
+          evidence: { type: 'array', maxItems: 6, items: { type: 'object', required: ['url', 'kind'], additionalProperties: false, properties: { url: { type: 'string', format: 'uri', maxLength: 1000 }, kind: { type: 'string', enum: ['IMAGE', 'VIDEO'] } } } },
+        },
+      },
+    },
+  }, wrap(async (r) => ok(await svc.received(r.vendorId, uid(r), r.params.id, r.body, r.ip))))
+
   /** Get-or-create the vendor's chat with Dealkr Support for this return; messages then flow through /support/tickets/:ticketId. */
   fastify.post('/:id/chat', {
     preHandler: pre,

@@ -4,6 +4,7 @@
  * Adds to each transaction of GET /wallet/transactions:
  *   title  what it is ("Repair payment", "Commission paid to Dealkr")
  *   detail which deal ("Repair RPR-12 · iPhone 14")
+ *   link   the record to open ({ kind: 'order' | 'repair' | 'sell', id }), when it is about exactly one
  *   lines  how the amount was made up ([{ label, amount }], signed), only when the lines add up to the amount exactly
  *
  * Read only: everything is looked up from the records the money code already keeps, so old transactions are explained
@@ -39,6 +40,13 @@ const byKind = (a, b) => (ORDER.indexOf(a.entry_type) + 1 || 99) - (ORDER.indexO
 const commissionLabel = (amount, base, percent) => (Number(percent) > 0 && Math.abs(paise(amount)) === paise((Number(base) * Number(percent)) / 100)
   ? `${ENTRY.COMMISSION} (${Number(Number(percent).toFixed(2))}%)` : ENTRY.COMMISSION)
 
+/** Signed, labelled ledger entries of one parcel — the same words in the wallet and in the money still on hold. */
+export const ledgerLines = (entries, base, percent) => [...(entries || [])].sort(byKind).map((e) => ({
+  label: e.entry_type === 'COMMISSION' ? commissionLabel(e.amount, base, percent)
+    : ENTRY[e.entry_type] && e.entry_type !== 'REFUND' ? ENTRY[e.entry_type] : e.reason || ENTRY[e.entry_type] || 'Correction',
+  amount: round2(e.amount),
+}))
+
 const SECTION = { SELL: 'Phone bought from a customer', REPAIR: 'Repair', BULK_REPAIR: 'Bulk repair', DEMAND: 'Demand order', PRODUCT: 'Order' }
 
 const of = (txns, ...subTypes) => txns.filter((t) => subTypes.includes(t.subType)).map((t) => t.id)
@@ -66,13 +74,10 @@ async function payouts(txns) {
   return rows.map((r) => {
     if (!r.so_id) return [r.tx, { title: 'Payout from Dealkr', detail: join(r.payout_number, r.notes) }]
     const items = r.items || []
-    const lines = (r.entries || []).sort(byKind).map((e) => ({
-      label: e.entry_type === 'COMMISSION' ? commissionLabel(e.amount, r.item_subtotal, Number(r.commission_rate) * 100)
-        : ENTRY[e.entry_type] && e.entry_type !== 'REFUND' ? ENTRY[e.entry_type] : e.reason || ENTRY[e.entry_type] || 'Correction',
-      amount: e.amount,
-    }))
+    const lines = ledgerLines(r.entries, r.item_subtotal, Number(r.commission_rate) * 100)
     return [r.tx, {
       title: 'Sale payout',
+      link: count[r.tx] > 1 ? null : { kind: 'order', id: r.so_id },
       detail: count[r.tx] > 1 ? r.payout_number : join(`Order ${r.order_number}`, items[0] && `${items[0]}${items.length > 1 ? ` +${items.length - 1} more` : ''}`),
       lines: count[r.tx] > 1 ? [] : lines,
     }]
@@ -83,7 +88,7 @@ async function payouts(txns) {
 async function saleCredits(txns) {
   const ids = of(txns, 'SALE_CREDIT')
   const rows = await rowsFor(ids, `
-    SELECT t.id AS tx, t.amount, t.description,
+    SELECT t.id AS tx, t.amount, t.description, t.source_id,
            r.code AS repair, (SELECT CONCAT_WS(' ', i.brand, i.model) || CASE WHEN COUNT(*) OVER () > 1 THEN ' +' || (COUNT(*) OVER () - 1) || ' more' ELSE '' END
                                 FROM repair_items i WHERE i.request_id = r.id ORDER BY i.line_no LIMIT 1) AS device,
            b.order_number AS b2b, b.direct, b.quantity, b.commission_percent, q.product_name,
@@ -110,7 +115,7 @@ async function saleCredits(txns) {
     // The wallet gets less than the deal's own sum only when the shop still owed Dealkr something from before.
     const missing = sum(lines) - paise(r.amount)
     if (lines.length && missing > 0) lines.push({ label: 'Earlier amount you owed Dealkr', amount: -missing / 100 })
-    if (r.repair) return [r.tx, { title: 'Repair payment', detail: join(`Repair ${r.repair}`, r.device), lines }]
+    if (r.repair) return [r.tx, { title: 'Repair payment', detail: join(`Repair ${r.repair}`, r.device), lines, link: { kind: 'repair', id: r.source_id } }]
     if (r.b2b) return [r.tx, { title: r.direct ? 'Demand order sold' : 'Wholesale order sold', detail: join(`Order ${r.b2b}`, `${r.quantity} × ${r.product_name}`), lines }]
     if (r.auction_number) return [r.tx, { title: 'Auction entry-fee share', detail: join(`Auction ${r.auction_number}`, r.auction_title) }]
     if (/\(credit from Dealkr\)$/.test(r.description || '')) return [r.tx, { title: 'Credit from Dealkr', detail: r.description.replace(/ \(credit from Dealkr\)$/, '') }]
@@ -118,10 +123,21 @@ async function saleCredits(txns) {
   })
 }
 
+/** Many entries: one line per order (what it earned after commission) instead of every booking. */
+function perOrder(all) {
+  const sums = new Map()
+  for (const l of all) {
+    const key = l.order || l.label
+    sums.set(key, (sums.get(key) || 0) + paise(l.amount))
+  }
+  return [...sums].map(([label, amount]) => ({ label, amount: amount / 100 }))
+}
+
 /** Earnings that were moved to the wallet as one amount: list what they were made of. */
 async function transfers(txns) {
   const rows = await rowsFor(of(txns, 'VENDOR_TRANSFER'), `
-    SELECT t.id AS tx, l.entry_type, l.amount, l.reason, o.order_number
+    SELECT t.id AS tx, l.entry_type, l.amount, l.reason, o.order_number,
+           (SELECT i.product_name FROM order_items i WHERE i.seller_order_id = so.id ORDER BY i.created_at LIMIT 1) AS product
       FROM wallet_transactions t
       JOIN LATERAL (
         SELECT MAX(z.created_at) AS at FROM settlement_ledger z
@@ -135,23 +151,31 @@ async function transfers(txns) {
     lines[r.tx] ||= []
     if (r.amount == null) continue
     const label = r.entry_type === 'ADJUSTMENT' || r.entry_type === 'REFUND' ? r.reason || ENTRY[r.entry_type] || 'Correction' : ENTRY[r.entry_type] || r.reason || 'Correction'
-    lines[r.tx].push({ label: join(label, r.order_number && `Order ${r.order_number}`), amount: r.amount })
+    lines[r.tx].push({ label: join(label, r.order_number && `Order ${r.order_number}`), amount: r.amount, order: r.order_number && join(`Order ${r.order_number}`, r.product) })
   }
   return Object.entries(lines).map(([tx, all]) => [tx, {
-    title: 'Earnings added', detail: 'Your earnings and refunds held by Dealkr, moved to this wallet', lines: all.length > 12 ? [] : all }])
+    title: 'Earnings added', detail: 'Your earnings and refunds held by Dealkr, moved to this wallet', lines: all.length > 12 ? perOrder(all) : all }])
 }
+
+/** A product order's charge says which product it was for (its saved title only says "Commission on a cash order"). */
+const DEAL_TITLE = `CASE WHEN c.section = 'PRODUCT' THEN COALESCE(
+  (SELECT i.product_name FROM order_items i WHERE i.seller_order_id = c.deal_id ORDER BY i.created_at LIMIT 1), c.title) ELSE c.title END`
+const LINK = { PRODUCT: 'order', REPAIR: 'repair', BULK_REPAIR: 'repair', SELL: 'sell' }
+const linkOf = (c) => (LINK[c.section] ? { kind: LINK[c.section], id: c.deal_id } : null)
 
 /** Lead fee / commission the shop paid (one payment can cover several deals), and a lead fee that came back. */
 async function dealFees(txns) {
   const rows = await rowsFor(of(txns, 'DEAL_FEE'), `
-    SELECT t.id AS tx, t.amount AS paid, c.section, c.deal_code, c.title, c.commission_base, e.action, e.amount
+    SELECT t.id AS tx, t.amount AS paid, c.section, c.deal_id, c.deal_code, ${DEAL_TITLE} AS title, c.commission_base, e.action, e.amount
       FROM wallet_transactions t
       JOIN wallets w ON w.id = t.wallet_id
       JOIN deal_charge_events e ON e.created_at = t.created_at AND e.actor_id = w.user_id AND e.action IN ('LEAD_PAID', 'COMMISSION_PAID')
       JOIN deal_charges c ON c.id = e.charge_id
      WHERE t.id = ANY($1::uuid[]) ORDER BY e.id`)
   const back = await rowsFor(of(txns, 'REFUND'), `
-    SELECT t.id AS tx, c.section, c.deal_code, c.title FROM wallet_transactions t JOIN deal_charges c ON c.id = t.source_id WHERE t.id = ANY($1::uuid[])`)
+    SELECT t.id AS tx, c.section, c.deal_id, c.deal_code, ${DEAL_TITLE} AS title FROM wallet_transactions t JOIN deal_charges c ON c.id = t.source_id WHERE t.id = ANY($1::uuid[])`)
+  // "5% " when it is a round share, else nothing
+  const rate = (part, base) => { const p = Math.round((Number(part) / Number(base)) * 10000) / 100; return paise((Number(base) * p) / 100) === paise(part) && p * 4 === Math.round(p * 4) ? `${p}% ` : '' }
   const deal = (c) => join(`${SECTION[c.section] || 'Deal'} ${c.deal_code}`, c.title)
   const groups = {}
   for (const r of rows) (groups[r.tx] ||= []).push(r)
@@ -161,11 +185,12 @@ async function dealFees(txns) {
       const one = list.length === 1 ? list[0] : null
       return [tx, {
         title: lead ? 'Lead fee paid to Dealkr' : 'Commission paid to Dealkr',
-        detail: one ? join(deal(one), !lead && Number(one.commission_base) > 0 && `on ${inr(one.commission_base)}`) : `For ${list.length} deals`,
+        detail: one ? join(deal(one), !lead && Number(one.commission_base) > 0 && `${rate(one.amount, one.commission_base)}of ${inr(one.commission_base)}`) : `For ${list.length} deals`,
+        link: one ? linkOf(one) : null,
         lines: one ? [] : list.map((c) => ({ label: deal(c), amount: -c.amount })),
       }]
     }),
-    ...back.map((c) => [c.tx, { title: 'Lead fee returned to you', detail: join(deal(c), 'the deal was cancelled') }]),
+    ...back.map((c) => [c.tx, { title: 'Lead fee returned to you', detail: join(deal(c), 'the deal was cancelled'), link: linkOf(c) }]),
   ]
 }
 
@@ -200,13 +225,13 @@ async function pulls(txns) {
 /** A repair the shop (or customer) paid for itself: advance or balance. */
 async function repairPayments(txns) {
   const rows = await rowsFor(of(txns, 'REPAIR'), `
-    SELECT t.id AS tx, t.type, r.code, p.kind, (SELECT CONCAT_WS(' ', i.brand, i.model) FROM repair_items i WHERE i.request_id = r.id ORDER BY i.line_no LIMIT 1) AS device
+    SELECT t.id AS tx, t.type, t.source_id, r.code, p.kind, (SELECT CONCAT_WS(' ', i.brand, i.model) FROM repair_items i WHERE i.request_id = r.id ORDER BY i.line_no LIMIT 1) AS device
       FROM wallet_transactions t
       JOIN repair_requests r ON r.id = t.source_id
       LEFT JOIN repair_payments p ON p.request_id = r.id AND p.created_at = t.created_at
      WHERE t.id = ANY($1::uuid[])`)
   const KIND = { ADVANCE: 'Repair advance paid', BALANCE: 'Repair balance paid', FINAL: 'Repair balance paid' }
-  return rows.map((r) => [r.tx, { title: r.type === 'CREDIT' ? 'Repair refund' : KIND[r.kind] || 'Repair payment', detail: join(`Repair ${r.code}`, r.device) }])
+  return rows.map((r) => [r.tx, { title: r.type === 'CREDIT' ? 'Repair refund' : KIND[r.kind] || 'Repair payment', detail: join(`Repair ${r.code}`, r.device), link: { kind: 'repair', id: r.source_id } }])
 }
 
 const BANK = { REQUESTED: 'bank transfer in progress', PAID: 'sent to your bank', REJECTED: 'rejected, money returned', CANCELLED: 'cancelled, money returned' }
@@ -258,6 +283,6 @@ export async function explainTransactions(txns) {
     const lines = (info.lines || []).map((l) => ({ label: l.label, amount: round2(l.amount) }))
     const signed = t.type === 'CREDIT' ? paise(t.amount) : -paise(t.amount)
     // one line says nothing new; lines that do not add up are never shown
-    return { ...t, title: info.title, detail: info.detail || null, lines: lines.length > 1 && sum(lines) === signed ? lines : [] }
+    return { ...t, title: info.title, detail: info.detail || null, link: info.link || null, lines: lines.length > 1 && sum(lines) === signed ? lines : [] }
   })
 }

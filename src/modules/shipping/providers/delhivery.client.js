@@ -151,10 +151,10 @@ export class DelhiveryClient {
 
   /**
    * Delhivery's price for one parcel in rupees with GST, or null. `status` is Delhivery's own word for how the parcel ends:
-   * 'Delivered' (shop → customer) or 'DTO' (brought back to the shop).
+   * 'Delivered' (shop → customer) or 'DTO' (brought back to the shop). `cod` = cash to collect, which Delhivery charges extra for.
    */
-  async charges({ originPin, destinationPin, weightGrams, status = 'Delivered' }) {
-    const p = new URLSearchParams({ md: 'E', ss: status, pt: 'Pre-paid', o_pin: String(originPin), d_pin: String(destinationPin), cgm: String(Math.round(weightGrams)) })
+  async charges({ originPin, destinationPin, weightGrams, status = 'Delivered', cod = 0 }) {
+    const p = new URLSearchParams({ md: 'E', ss: status, pt: cod > 0 ? 'COD' : 'Pre-paid', ...(cod > 0 ? { cod: String(Math.round(cod)) } : {}), o_pin: String(originPin), d_pin: String(destinationPin), cgm: String(Math.round(weightGrams)) })
     const data = await this.#call(`/api/kinko/v1/invoice/charges/.json?${p}`)
     const row = [data?.data ?? data].flat()[0]
     const total = Number(row?.total_amount)
