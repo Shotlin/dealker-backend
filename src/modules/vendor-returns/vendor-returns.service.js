@@ -112,6 +112,12 @@ const SELECT = `
     LEFT JOIN refund_pickups rp ON rp.refund_request_id = rr.id
     LEFT JOIN refund_vendor_responses vr ON vr.refund_request_id = rr.id AND vr.vendor_id = $1`
 
+/** The same as stage NEEDS_RESPONSE / ARRANGE_PICKUP / CHECK_ITEM (vendorStage), for counting and sorting. */
+const YOUR_TURN = `(rr.status = 'PENDING' AND CASE
+  WHEN rp.status = 'RECEIVED' THEN rr.receive_problem IS NULL AND rr.last_error IS NULL
+  WHEN rr.return_approved_at IS NULL THEN vr.id IS NULL
+  ELSE COALESCE(rp.status, 'FAILED') IN ('FAILED', 'CANCELLED') END)`
+
 /** Where in the vendor's day the return sits. */
 function vendorStage(row) {
   if (row.status === 'APPROVED') return 'REFUNDED'
@@ -168,8 +174,9 @@ function toRow(row, lines) {
 
 export async function summary(vendorId, userId) {
   const { rows } = await query(
-    `SELECT rr.status, (vr.id IS NOT NULL) AS answered
+    `SELECT rr.status, ${YOUR_TURN} AS my_turn
        FROM refund_requests rr
+       LEFT JOIN refund_pickups rp ON rp.refund_request_id = rr.id
        LEFT JOIN refund_vendor_responses vr ON vr.refund_request_id = rr.id AND vr.vendor_id = $1
       WHERE ${MINE}`, [vendorId])
   const open = rows.filter((r) => OPEN.includes(r.status))
@@ -179,8 +186,8 @@ export async function summary(vendorId, userId) {
   return {
     total: rows.length,
     open: open.length,
-    needs_response: open.filter((r) => !r.answered).length,
-    with_team: open.filter((r) => r.answered).length,
+    needs_response: open.filter((r) => r.my_turn).length,
+    with_team: open.filter((r) => !r.my_turn).length,
     closed: rows.length - open.length,
     unread_chat: u.unread,
   }
@@ -191,7 +198,7 @@ export async function list(vendorId, userId, { state = '', search = '', sellerOr
   const params = [vendorId, userId]
   const where = [MINE]
   if (state === 'open') where.push(`rr.status IN ('PENDING','PROCESSING')`)
-  else if (state === 'needs_response') where.push(`rr.status IN ('PENDING','PROCESSING') AND vr.id IS NULL`)
+  else if (state === 'needs_response') where.push(YOUR_TURN)
   else if (state === 'closed') where.push(`rr.status NOT IN ('PENDING','PROCESSING')`)
   const s = String(search || '').trim()
   if (s) { params.push(`%${s}%`); where.push(`(o.order_number ILIKE $${params.length} OR rr.id::text ILIKE $${params.length})`) }
@@ -203,10 +210,11 @@ export async function list(vendorId, userId, { state = '', search = '', sellerOr
   const pg = Math.max(1, Number(page) || 1)
   const { rows } = await query(
     `${SELECT} WHERE ${where.join(' AND ')}
-      ORDER BY (rr.status IN ('PENDING','PROCESSING') AND vr.id IS NULL) DESC, rr.created_at DESC
+      ORDER BY ${YOUR_TURN} DESC, rr.created_at DESC
       LIMIT ${lim} OFFSET ${(pg - 1) * lim}`, params)
   const { rows: [c] } = await query(
     `SELECT COUNT(*)::int AS n FROM refund_requests rr JOIN orders o ON o.id = rr.order_id
+       LEFT JOIN refund_pickups rp ON rp.refund_request_id = rr.id
        LEFT JOIN refund_vendor_responses vr ON vr.refund_request_id = rr.id AND vr.vendor_id = $1
       WHERE $2::uuid IS NOT NULL AND ${where.join(' AND ')}`, params)
   const data = []
