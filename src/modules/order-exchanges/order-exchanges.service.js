@@ -19,7 +19,7 @@
 
 import { query } from '../../config/database.js'
 import { creditInfo } from '../sell-requests/exchange-programs.service.js'
-import { assertExchangeNearby, resolveCoords } from '../sell-requests/exchange-radius.js'
+import { assertExchangeNearby, coordsForAddress } from '../sell-requests/exchange-radius.js'
 import { SellError, tx, addEvent as addRequestEvent } from '../sell-requests/sell-requests.service.js'
 import { serializeMedia } from '../sell-requests/evidence.service.js'
 import { getQc } from '../sell-requests/request-qc.service.js'
@@ -41,12 +41,28 @@ const ORDER = EXCHANGE_STEPS.map((s) => s.key)
 // ── the shared resolver ───────────────────────────────────────────────
 
 /** The credit one saved exchange gives on one product. Never trusts anything the client or the request stored about price. */
-async function evaluate(request, productId, unitPrice) {
-  // Exchange on a vendor's product only holds while that vendor is within the radius of the customer (re-checked at checkout).
-  await assertExchangeNearby(productId, await resolveCoords({ user: { id: request.user_id } }))
+async function evaluate(request, productId, unitPrice, coords, shopId = null) {
+  // Switches and programme first, so "the seller turned exchange off" is never reported as an address problem.
   const info = await creditInfo(productId, request.category)
+  // Exchange on a vendor's product only holds while that vendor is within the radius of the customer (re-checked at checkout).
+  await assertExchangeNearby(productId, coords, { shopId })
   const credit = Math.max(0, Math.floor(Math.min(num(request.quote), info.limit, unitPrice)))
   return { credit, programId: info.programId, programName: info.programName, limit: info.limit }
+}
+
+/** What the cart and checkout tell the customer when an exchange they added cannot be used. */
+function blockedInfo(err, { hasAddress }) {
+  const { reason = 'NOT_OFFERED', nearestKm = null, radiusKm = null } = err?.reach || {}
+  const addressTitle = 'Exchange not available for this address'
+  const text = {
+    TOO_FAR: [addressTitle, `The seller is ${nearestKm} km from this address. Exchange works within ${radiusKm} km of the seller.`],
+    NO_LOCATION: hasAddress
+      ? [addressTitle, 'This address has no map pin. Set the pin on the map, or choose another address.']
+      : ['Choose an address to use your exchange', `Exchange works within ${radiusKm} km of the seller, so we need your delivery address.`],
+    NO_LIVE_SELLER: ['Exchange not available now', 'The seller cannot take an exchange on this product right now.'],
+    NOT_OFFERED: ['Exchange not available now', 'Exchange is no longer offered on this product.'],
+  }[reason]
+  return { reason, title: text[0], message: text[1], nearestKm, radiusKm, addressIssue: reason === 'TOO_FAR' || reason === 'NO_LOCATION' }
 }
 
 const REQUEST_SELECT = `SELECT r.*, m.image_url AS model_image FROM sell_requests r LEFT JOIN sell_device_models m ON m.id = r.model_id`
@@ -54,14 +70,16 @@ const REQUEST_SELECT = `SELECT r.*, m.image_url AS model_image FROM sell_request
 /**
  * Exchanges applied to products that are in this cart, with the credit each really gives.
  * Anything that is no longer valid (request cancelled/used/not the customer's, product gone from the cart,
- * wholesale cart) is silently left out — never an error, so the cart always loads.
+ * wholesale cart) is left out — never an error, so the cart always loads. An exchange that is fine itself but cannot be
+ * used for THIS delivery address (or is switched off now) is returned in `blocked` with the reason. It stays saved, so it
+ * comes back by itself when the customer picks an address inside the radius.
  *
  * @param {string} userId
  * @param {Array<{productId:string, effectivePrice:number, quantity:number, name?:string}>} cartLines
- * @param {{priceMode?:string}} [opts]
+ * @param {{priceMode?:string, addressId?:string|null}} [opts] addressId = the address the order goes to (default address when empty)
  */
-export async function resolveForCart(userId, cartLines, { priceMode = 'retail', client = null } = {}) {
-  if (priceMode === 'wholesale' || !cartLines?.length) return { entries: [], total: 0 }
+export async function resolveForCart(userId, cartLines, { priceMode = 'retail', client = null, addressId = null } = {}) {
+  if (priceMode === 'wholesale' || !cartLines?.length) return { entries: [], total: 0, blocked: [] }
   const run = client ? client.query.bind(client) : query
   const res = await run(
     `SELECT ce.product_id, r.* FROM cart_exchanges ce JOIN sell_requests r ON r.id = ce.sell_request_id
@@ -70,12 +88,21 @@ export async function resolveForCart(userId, cartLines, { priceMode = 'retail', 
   )
   const rows = res?.rows ?? []
   const entries = []
+  const blocked = []
+  const coords = rows.length ? await coordsForAddress(userId, addressId) : null
   for (const r of rows) {
     if (r.user_id !== userId || r.type !== 'EXCHANGE' || !OPEN_REQUEST.includes(r.status) || r.exchange_order_id) continue
     const line = cartLines.find((l) => l.productId === r.product_id)
     if (!line) continue
     let ev
-    try { ev = await evaluate(r, r.product_id, Number(line.effectivePrice)) } catch { continue }
+    try { ev = await evaluate(r, r.product_id, Number(line.effectivePrice), coords, line.shopId || null) } catch (err) {
+      if (!(err instanceof SellError)) throw err
+      blocked.push({
+        requestId: r.id, productId: r.product_id, productName: line.name || r.exchange?.newProduct || null,
+        deviceName: [r.model_name, r.variant].filter(Boolean).join(' '), ...blockedInfo(err, { hasAddress: !!addressId }),
+      })
+      continue
+    }
     if (ev.credit <= 0) continue
     entries.push({
       requestId: r.id, requestCode: r.code, productId: r.product_id, productName: line.name || r.exchange?.newProduct || null,
@@ -83,7 +110,7 @@ export async function resolveForCart(userId, cartLines, { priceMode = 'retail', 
       programName: ev.programName, imageUrl: r.model_image || null,
     })
   }
-  return { entries, total: money(entries.reduce((s, e) => s + e.credit, 0)) }
+  return { entries, total: money(entries.reduce((s, e) => s + e.credit, 0)), blocked }
 }
 
 /** Bill-summary / checkout shape (same numbers placeOrder will deduct). */
@@ -94,7 +121,8 @@ export const billBlock = (resolved) => (resolved.entries.length ? {
 
 // ── cart apply / remove ───────────────────────────────────────────────
 
-export async function applyToCart(userId, { productId, requestId }) {
+/** `coords` = where the customer is (default address, or the device for someone with no address yet). */
+export async function applyToCart(userId, { productId, requestId }, coords) {
   const { rows } = await query(`${REQUEST_SELECT} WHERE r.id = $1`, [requestId])
   const r = rows[0]
   if (!r || r.user_id !== userId || r.type !== 'EXCHANGE') throw new SellError('NOT_FOUND', 'Exchange not found', 404)
@@ -103,22 +131,22 @@ export async function applyToCart(userId, { productId, requestId }) {
   if (r.exchange?.productId && r.exchange.productId !== productId) throw new SellError('WRONG_PRODUCT', 'This exchange was saved for a different product', 409)
   const { rows: p } = await query('SELECT COALESCE(sale_price, price) AS price FROM products WHERE id = $1', [productId])
   if (!p[0]) throw new SellError('NOT_FOUND', 'Product not found', 404)
-  const ev = await evaluate(r, productId, Number(p[0].price))
+  const ev = await evaluate(r, productId, Number(p[0].price), coords)
   if (ev.credit <= 0) throw new SellError('NOT_ELIGIBLE', 'This old device gives no exchange value on this product', 422)
   await tx(async (client) => {
     await client.query('DELETE FROM cart_exchanges WHERE user_id = $1 AND (product_id = $2 OR sell_request_id = $3)', [userId, productId, requestId])
     await client.query('INSERT INTO cart_exchanges (user_id, product_id, sell_request_id) VALUES ($1,$2,$3)', [userId, productId, requestId])
   })
-  return listApplied(userId)
+  return listApplied(userId, null, coords)
 }
 
-export async function removeFromCart(userId, productId) {
+export async function removeFromCart(userId, productId, coords) {
   await query('DELETE FROM cart_exchanges WHERE user_id = $1 AND product_id = $2', [userId, productId])
-  return listApplied(userId)
+  return listApplied(userId, null, coords)
 }
 
 /** What is applied right now (any product, in the cart or not) — drives the product page "Exchange applied" state. */
-export async function listApplied(userId, productId = null) {
+export async function listApplied(userId, productId, coords) {
   const { rows } = await query(
     `SELECT ce.product_id, ce.created_at, r.*, m.image_url AS model_image, COALESCE(p.sale_price, p.price) AS product_price, p.name AS product_name
        FROM cart_exchanges ce JOIN sell_requests r ON r.id = ce.sell_request_id
@@ -131,7 +159,7 @@ export async function listApplied(userId, productId = null) {
   for (const r of rows) {
     if (r.user_id !== userId || !OPEN_REQUEST.includes(r.status) || r.exchange_order_id) continue
     let ev
-    try { ev = await evaluate(r, r.product_id, Number(r.product_price)) } catch { continue }
+    try { ev = await evaluate(r, r.product_id, Number(r.product_price), coords) } catch { continue }
     if (ev.credit <= 0) continue
     items.push({
       requestId: r.id, requestCode: r.code, productId: r.product_id, productName: r.product_name, deviceName: [r.model_name, r.variant].filter(Boolean).join(' '),

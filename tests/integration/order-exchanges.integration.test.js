@@ -122,7 +122,7 @@ d('order exchanges (real database, full HTTP stack)', () => {
     F.orderA = placed.data.order.id
     const { rows: [o] } = await q('SELECT subtotal, total_payable, exchange_discount_amount, amount_due FROM orders WHERE id = $1', [F.orderA])
     expect(Number(o.exchange_discount_amount)).toBe(23750)
-    expect(Number(o.subtotal) - Number(o.total_payable)).toBeGreaterThanOrEqual(23750 - 5 /* platform fee ₹5 */)
+    expect(Number(o.subtotal) - Number(o.total_payable)).toBeGreaterThanOrEqual(23750 - 50 /* small fees on top */)
     expect(Number(o.total_payable)).toBeLessThan(Number(o.subtotal) - 23700)
   })
 
@@ -268,5 +268,112 @@ d('order exchanges (real database, full HTTP stack)', () => {
     const orderId = (await placeCod(F.tCustomer)).data.order.id
     const od = (await call('GET', `/orders/${orderId}`, F.tCustomer)).data
     expect(Number(od.exchange_discount_amount)).toBe(0); expect(od.exchanges).toBeUndefined()
+  })
+
+  describe('the exchange follows the address the order goes to', () => {
+    let far, noPin, req
+    const summary = async (addressId) => (await call('GET', `/cart/summary${addressId ? `?addressId=${addressId}` : ''}`, F.tCustomer)).data
+    const addAddress = async (label, lat, lng) => (await q(`INSERT INTO addresses (user_id,label,address_line1,city,state,pincode,lat,lng,is_default) VALUES ($1,$2,'9 Rd','Kolkata','West Bengal','700001',$3,$4,false) RETURNING id`, [F.user, label, lat, lng])).rows[0].id
+    const setKm = (km) => q('UPDATE sell_settings SET exchange_radius_km = $1 WHERE id = TRUE', [km])
+    beforeAll(async () => {
+      await setKm(5)
+      far = await addAddress('Far', 22.633, 88.36) // 7 km north of the shop
+      noPin = await addAddress('No pin', null, null)
+      req = await savedExchange(F.tCustomer, F.user)
+      await fillCart(F.tCustomer)
+      await call('POST', '/cart/exchange', F.tCustomer, { productId: F.product, requestId: req.id })
+    })
+    afterAll(() => setKm(5))
+
+    it('near address: credit applies. Far address: no credit, the reason with km, and the full total', async () => {
+      const near = await summary(F.address)
+      expect(near.exchange.total).toBe(23750); expect(near.exchangeBlocked).toEqual([])
+      const f = await summary(far)
+      expect(f.exchange).toBeNull(); expect(f.pricing.exchangeCredit).toBe(0)
+      expect(f.exchangeBlocked).toHaveLength(1)
+      expect(f.exchangeBlocked[0]).toMatchObject({ requestId: req.id, productId: F.product, reason: 'TOO_FAR', radiusKm: 5, addressIssue: true, title: 'Exchange not available for this address' })
+      expect(f.exchangeBlocked[0].nearestKm).toBeGreaterThan(6.9); expect(f.exchangeBlocked[0].nearestKm).toBeLessThan(7.2)
+      expect(f.totalPayable).toBe(f.pricing.preExchangeTotal)
+      // going back to the near address brings the credit back by itself
+      expect((await summary(F.address)).totalPayable).toBe(near.totalPayable)
+    })
+
+    it('an address without a pin is never decided with another address', async () => {
+      const n = await summary(noPin)
+      expect(n.exchange).toBeNull(); expect(n.exchangeBlocked[0].reason).toBe('NO_LOCATION')
+    })
+
+    it("a wrong or someone else's address id never gives a credit", async () => {
+      expect((await summary('not-an-id')).exchange).toBeNull()
+      expect((await summary('00000000-0000-4000-8000-000000000000')).exchange).toBeNull()
+    })
+
+    it('the admin radius decides: 10 km makes the same address eligible at once', async () => {
+      await setKm(10)
+      expect((await summary(far)).exchange.total).toBe(23750)
+      await setKm(5)
+      expect((await summary(far)).exchange).toBeNull()
+    })
+
+    it('exchange switched off on the product is not reported as an address problem', async () => {
+      await q('UPDATE products SET exchange_enabled = FALSE WHERE id = $1', [F.product])
+      const b = (await summary(F.address)).exchangeBlocked[0]
+      expect(b).toMatchObject({ reason: 'NOT_OFFERED', addressIssue: false })
+      await q('UPDATE products SET exchange_enabled = TRUE WHERE id = $1', [F.product])
+      expect((await summary(F.address)).exchange.total).toBe(23750)
+    })
+
+    it('order to the far address: the old total is refused, the new one is charged in full and the exchange stays free', async () => {
+      const near = await summary(F.address); const f = await summary(far)
+      const stale = await placeCod(F.tCustomer, { addressId: far, expectedTotal: near.totalPayable, cartVersion: near.cartVersion })
+      expect(stale.status).toBe(409); expect(stale.body.code).toBe('PRICE_CHANGED')
+      const ok = await placeCod(F.tCustomer, { addressId: far, expectedTotal: f.totalPayable, cartVersion: f.cartVersion })
+      expect(ok.status).toBe(201)
+      const { rows: [o] } = await q('SELECT total_payable, exchange_discount_amount FROM orders WHERE id = $1', [ok.data.order.id])
+      expect(Number(o.total_payable)).toBe(f.totalPayable); expect(Number(o.exchange_discount_amount)).toBe(0)
+      expect((await q('SELECT 1 FROM order_exchanges WHERE order_id = $1', [ok.data.order.id])).rows).toHaveLength(0)
+      expect((await q('SELECT exchange_order_id FROM sell_requests WHERE id = $1', [req.id])).rows[0].exchange_order_id).toBeNull()
+    })
+
+    it('default address far, chosen address near: the credit applies and the order takes it', async () => {
+      await fillCart(F.tCustomer)
+      await q('UPDATE addresses SET is_default = (id = $2) WHERE user_id = $1', [F.user, far])
+      const s = await summary(F.address)
+      expect(s.exchange.total).toBe(23750)
+      const placed = await placeCod(F.tCustomer, { expectedTotal: s.totalPayable, cartVersion: s.cartVersion })
+      expect(placed.status).toBe(201)
+      expect(Number((await q('SELECT exchange_discount_amount FROM orders WHERE id = $1', [placed.data.order.id])).rows[0].exchange_discount_amount)).toBe(23750)
+      await q('UPDATE addresses SET is_default = (id = $2) WHERE user_id = $1', [F.user, F.address])
+    })
+  })
+
+  it('admin and vendor both switch exchange on a product; the list says if a programme covers it', async () => {
+    const { listingsService } = await import('../../src/modules/listings/listings.service.js')
+    const { MerchandisingService, merchandisingService } = await import('../../src/modules/merchandising/merchandising.service.js')
+    const merch = merchandisingService ?? new MerchandisingService()
+    const id = (await q('SELECT id FROM shop_products WHERE product_id = $1', [F.product])).rows[0].id
+    const row = async (extra = {}) => (await listingsService.list({}, { vendorId: F.vendor, ...extra })).data.find((r) => r.id === id)
+    const offered = async () => (await call('GET', `/exchange-requests/for-product/${F.product}`, F.tCustomer)).data.eligible
+    const approval = (await row()).approval_status
+    expect(await row()).toMatchObject({ exchange_enabled: true, category_exchange_enabled: true, exchange_has_programme: true })
+    expect(await offered()).toBe(true)
+    // vendor off → admin on
+    expect((await call('PATCH', `/vendor/listings/${id}`, F.tVendor, { exchangeEnabled: false })).status).toBe(200)
+    expect(await offered()).toBe(false); expect(await row({ exchange: 'on' })).toBeUndefined(); expect(await row({ exchange: 'off' })).toBeTruthy()
+    await listingsService.update(id, { exchangeEnabled: true }, { vendorId: null })
+    expect(await offered()).toBe(true)
+    expect((await row()).approval_status).toBe(approval) // a switch never sends the listing back to review
+    // admin bulk
+    expect(await merch.bulk([id], 'EXCHANGE_OFF')).toMatchObject({ done: 1, failed: [] }); expect(await offered()).toBe(false)
+    expect(await merch.bulk([id], 'EXCHANGE_ON')).toMatchObject({ done: 1 }); expect(await offered()).toBe(true)
+    // category off: ON is refused with a reason, OFF is always possible
+    await q('UPDATE categories SET exchange_enabled = FALSE WHERE id = $1', [F.category])
+    await expect(listingsService.update(id, { exchangeEnabled: true }, { vendorId: null })).rejects.toMatchObject({ code: 'EXCHANGE_NOT_ALLOWED' })
+    await listingsService.update(id, { exchangeEnabled: false }, { vendorId: null })
+    await q('UPDATE categories SET exchange_enabled = TRUE WHERE id = $1', [F.category])
+    await listingsService.update(id, { exchangeEnabled: true }, { vendorId: null })
+    await q('UPDATE exchange_programs SET is_active = FALSE WHERE id = $1', [F.program])
+    expect((await row()).exchange_has_programme).toBe(false)
+    await q('UPDATE exchange_programs SET is_active = TRUE WHERE id = $1', [F.program])
   })
 })

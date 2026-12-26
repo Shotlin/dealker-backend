@@ -22,7 +22,7 @@ export const SECTIONS = {
   FLASH_SALE: 'Flash Sale',
 }
 const MAX_IDS = 200
-const BULK_ACTIONS = ['APPROVE', 'PAUSE', 'RESUME', 'DELETE']
+const BULK_ACTIONS = ['APPROVE', 'PAUSE', 'RESUME', 'DELETE', 'EXCHANGE_ON', 'EXCHANGE_OFF']
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const httpError = (statusCode, message, code = 'MERCH_ERROR') => Object.assign(new Error(message), { statusCode, code })
 
@@ -137,6 +137,7 @@ export class MerchandisingService {
         if (action === 'APPROVE') await listingsService.approve(id, null)
         else if (action === 'PAUSE') await listingsService.setStatus(id, 'PAUSED', { vendorId: null })
         else if (action === 'RESUME') await listingsService.setStatus(id, 'ACTIVE', { vendorId: null })
+        else if (action === 'EXCHANGE_ON' || action === 'EXCHANGE_OFF') await listingsService.update(id, { exchangeEnabled: action === 'EXCHANGE_ON' }, { vendorId: null })
         else await listingsService.remove(id, { vendorId: null })
         done += 1
       } catch (e) {

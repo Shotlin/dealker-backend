@@ -243,9 +243,9 @@ export class BillSummaryService {
     aggregate.tax = gstAmount
 
     // Exchange (trade-in) credit — the SAME resolver OrdersService.placeOrder uses, deducted last (after fees and GST).
-    let exchangeResolved = { entries: [], total: 0 }
+    let exchangeResolved = { entries: [], total: 0, blocked: [] }
     try {
-      exchangeResolved = await orderExchanges.resolveForCart(userId, cart.items, { priceMode })
+      exchangeResolved = await orderExchanges.resolveForCart(userId, cart.items, { priceMode, addressId })
     } catch (err) {
       logger.warn({ userId, err: err.message }, 'Exchange resolver failed for cart summary — no exchange applied')
     }
@@ -426,6 +426,8 @@ export class BillSummaryService {
       },
       // Trade-in credit deducted from totalPayable (null when none). Items say which old device on which product.
       exchange: orderExchanges.billBlock(exchangeResolved),
+      // Exchanges the customer added that cannot be used for this delivery address (or were switched off): no credit is in the total.
+      exchangeBlocked: exchangeResolved.blocked ?? [],
       paymentMethods: this._buildPaymentMethods(paymentConfig, toPayFinal, codBlockedItems),
       partialPayment,
       cartMilestone,

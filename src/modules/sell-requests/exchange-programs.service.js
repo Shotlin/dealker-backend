@@ -142,6 +142,19 @@ async function programsFor(productId) {
   return rows
 }
 
+/** Which of these products an active programme covers — the dashboard warns when exchange is ON but no programme makes it show. */
+export async function productsWithProgramme(productIds) {
+  if (!productIds?.length) return new Set()
+  const { rows } = await query(
+    `WITH RECURSIVE chain AS (
+        SELECT p.id AS pid, p.category_id AS cid FROM products p WHERE p.id = ANY($1::uuid[])
+        UNION
+        SELECT chain.pid, c.parent_id FROM chain JOIN categories c ON c.id = chain.cid WHERE c.parent_id IS NOT NULL)
+     SELECT DISTINCT chain.pid FROM chain JOIN exchange_programs pr
+         ON pr.is_active = TRUE AND (chain.pid = ANY(pr.product_ids) OR chain.cid = ANY(pr.category_ids))`, [productIds])
+  return new Set(rows.map((r) => r.pid))
+}
+
 async function productPrice(productId) {
   const { rows } = await query('SELECT p.name, COALESCE(p.sale_price, p.price) AS price FROM products p JOIN categories c ON c.id = p.category_id WHERE p.id = $1 AND p.is_active = TRUE AND p.deleted_at IS NULL AND p.exchange_enabled = TRUE AND c.exchange_enabled = TRUE AND c.deleted_at IS NULL', [productId])
   return rows[0] ? { name: rows[0].name, price: num(rows[0].price) } : null

@@ -254,7 +254,7 @@ export class OrdersService {
 
     // ── Exchange (trade-in) credit — the bill already deducted it (same resolver); here we only need the entries
     // to freeze against the order. Platform-funded: vendor price/commission/payout untouched.
-    const exchangeResolved = await orderExchanges.resolveForCart(customerId, allCartItems, { priceMode })
+    const exchangeResolved = await orderExchanges.resolveForCart(customerId, allCartItems, { priceMode, addressId: payload.addressId })
     const exchangeCredit = Number(pricing.exchangeCredit || 0)
     if (Math.abs(Math.min(exchangeResolved.total, Math.max(0, combinedPayableBeforeWallet)) - exchangeCredit) > 0.001) {
       throw await this._priceChanged(customerId, payload, priceMode, { reason: 'EXCHANGE_CHANGED', couponResult, expectedTotal })

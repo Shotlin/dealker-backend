@@ -40,6 +40,16 @@ export async function resolveCoords(request, extra = {}) {
   return validCoords(extra.lat ?? q.lat ?? b.lat, extra.lng ?? q.lng ?? b.lng)
 }
 
+/**
+ * The pin of ONE chosen delivery address (cart / checkout). Never falls back to another address or to the device:
+ * an exchange must be decided for exactly the address the order goes to. No address id = the default rule above.
+ */
+export async function coordsForAddress(userId, addressId) {
+  if (!addressId) return resolveCoords({ user: { id: userId } })
+  const { rows } = await query('SELECT lat, lng FROM addresses WHERE id::text = $1 AND user_id = $2 AND deleted_at IS NULL', [String(addressId), userId])
+  return rows[0] && rows[0].lat != null && rows[0].lng != null ? validCoords(rows[0].lat, rows[0].lng) : null
+}
+
 const HAV = `(6371 * acos(LEAST(1, GREATEST(-1,
    cos(radians($1)) * cos(radians(s.lat)) * cos(radians(s.lng) - radians($2)) + sin(radians($1)) * sin(radians(s.lat)))))) `
 
@@ -68,15 +78,17 @@ export async function vendorExchangeNearby(coords, { productId = null } = {}) {
 /**
  * Distance (km, straight line) from these coordinates to the nearest live seller of this product that offers
  * exchange, or null when no seller of it can offer exchange at all (paused, out of stock, B2B-only, no shop pin).
+ * With `shopId` only that shop counts (a cart line is fulfilled by one shop, and that shop collects the old device).
  */
-export async function nearestSellerKm(coords, productId) {
+export async function nearestSellerKm(coords, productId, shopId = null) {
   if (!coords) return null
   const { rows } = await query(
     `SELECT MIN(${HAV}) AS km FROM shop_products sp
        JOIN products p ON p.id = sp.product_id
        JOIN categories c ON c.id = p.category_id
        JOIN shops s ON s.id = sp.shop_id
-      WHERE ${LIVE_VENDOR_EXCHANGE} AND p.id = $3`, [coords.lat, coords.lng, productId])
+      WHERE ${LIVE_VENDOR_EXCHANGE} AND p.id = $3 ${shopId ? 'AND s.id = $4' : ''}`,
+    shopId ? [coords.lat, coords.lng, productId, shopId] : [coords.lat, coords.lng, productId])
   const v = rows[0]?.km
   return v == null ? null : Number(v)
 }
@@ -85,24 +97,26 @@ export async function nearestSellerKm(coords, productId) {
  * Why exchange is (not) shown for a vendor product at these coordinates. One distance query.
  * @returns {Promise<{ok:boolean, reason?:'NO_LOCATION'|'NO_LIVE_SELLER'|'TOO_FAR', nearestKm?:number, radiusKm:number}>}
  */
-export async function exchangeReach(productId, coords) {
+export async function exchangeReach(productId, coords, { shopId = null } = {}) {
   const km = await radiusKm()
   if (!coords) return { ok: false, reason: 'NO_LOCATION', radiusKm: km }
-  const nearest = await nearestSellerKm(coords, productId)
+  const nearest = await nearestSellerKm(coords, productId, shopId)
   if (nearest == null) return { ok: false, reason: 'NO_LIVE_SELLER', radiusKm: km }
-  const nearestKm = Math.round(nearest * 10) / 10
-  return nearest <= km ? { ok: true, nearestKm, radiusKm: km } : { ok: false, reason: 'TOO_FAR', nearestKm, radiusKm: km }
+  if (nearest <= km) return { ok: true, nearestKm: Math.round(nearest * 10) / 10, radiusKm: km }
+  // rounded up, so 5.02 km never reads as "5 km away, limit 5 km"
+  return { ok: false, reason: 'TOO_FAR', nearestKm: Math.ceil(nearest * 10) / 10, radiusKm: km }
 }
 
 /**
  * Throws NOT_ELIGIBLE when the product is vendor-owned and no seller of it is within the radius.
  * Dealkr-owned products pass (the radius is a vendor-offer rule).
  */
-export async function assertExchangeNearby(productId, coords) {
+export async function assertExchangeNearby(productId, coords, opts = {}) {
   const { rows } = await query('SELECT owner_type FROM products WHERE id = $1', [productId])
   if (rows[0]?.owner_type !== 'VENDOR') return
-  if (!(await exchangeReach(productId, coords)).ok) {
-    throw new SellError('NOT_ELIGIBLE', 'Exchange is only available within a few km of the seller', 404)
+  const reach = await exchangeReach(productId, coords, opts)
+  if (!reach.ok) {
+    throw Object.assign(new SellError('NOT_ELIGIBLE', `Exchange is only available within ${reach.radiusKm} km of the seller`, 404), { reach })
   }
 }
 

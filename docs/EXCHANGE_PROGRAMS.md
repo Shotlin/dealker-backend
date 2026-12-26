@@ -62,3 +62,11 @@ Source: support video `docs/support/video-2026-11-30-exchange-transcript.md` (ex
 **Tests.** `tests/integration/order-exchanges.integration.test.js` (11 tests, real DB + Redis, whole HTTP stack; `SELL_TEST_DB=1`).
 
 **Known gaps.** No dashboard screen for the pickup actions yet (API only; vendor app has buttons). An unpaid ONLINE order that is abandoned (not cancelled) keeps the exchange linked until cancelled. Prepaid difference is not auto-collected. Checkout totals in `placeOrder` still use the flat ₹25/₹5 fees (pre-existing), so the final order total can differ by a few rupees from `GET /cart/summary`; the exchange deduction itself is identical in both.
+
+## The address the order goes to decides (2026-12-26, no migration)
+
+- `GET /cart/summary?addressId=` and `POST /orders` now check the exchange radius (`sell_settings.exchange_radius_km`, dashboard → Settings → Request radius) for the CHOSEN address. Before, the default address was always used, so another delivery address could wrongly keep or lose the credit.
+- The distance is measured to the shop that sends that cart line (it collects the old device). An address without a map pin is never decided with another address.
+- An exchange that cannot be used gives no credit and comes back in `exchangeBlocked[]` (`reason` TOO_FAR | NO_LOCATION | NO_LIVE_SELLER | NOT_OFFERED, `title`, `message`, `nearestKm`, `radiusKm`, `addressIssue`). `exchange` stays null. The saved exchange is kept, so an address inside the radius brings it back.
+- One switch per product (`products.exchange_enabled`): vendor app and dashboard (Products → Exchange column, product sheet, bulk, filter) change the same value; the last change counts. The category switch and an active programme are still needed; the dashboard says which one is missing, and can add one product to a programme.
+- Dealkr-owned products have no radius (unchanged).

@@ -7,6 +7,7 @@ import { query, getClient } from '../../config/database.js'
 import { QcService } from '../qc/qc.service.js'
 import { SubscriptionsService } from '../subscriptions/subscriptions.service.js'
 import { VendorsRepository } from '../vendors/vendors.repository.js'
+import { productsWithProgramme } from '../sell-requests/exchange-programs.service.js'
 
 const vendorsRepo = new VendorsRepository()
 const qc = new QcService()
@@ -68,7 +69,8 @@ const CARD = `
          p.thumbnail_url, COALESCE(jsonb_array_length(p.images), 0) AS image_count,
          COALESCE(sp.sale_price, sp.price) AS price, sp.mrp, sp.stock_quantity AS stock,
          sp.approval_status, sp.listing_status, sp.rejection_reason, sp.sold_count, sp.created_at, p.sku,
-         sp.qc_status, sp.qc_score, sp.merch_section, sp.sell_b2c, sp.sell_b2b, sp.wholesale_price, sp.min_order_qty, sp.b2b_discount_pct`
+         sp.qc_status, sp.qc_score, sp.merch_section, sp.sell_b2c, sp.sell_b2b, sp.wholesale_price, sp.min_order_qty, sp.b2b_discount_pct,
+         p.exchange_enabled, c.exchange_enabled AS category_exchange_enabled`
 
 function toCard(r) {
   return {
@@ -84,7 +86,7 @@ export const listingsService = {
   CONDITIONS,
 
   async list(scope, q = {}) {
-    const { owner, vendorId, condition, categoryId, approval, qc: qcFilter, section, channel, stock, status, search, sort = 'newest', page = 1, limit = 25 } = q
+    const { owner, vendorId, condition, categoryId, approval, qc: qcFilter, section, channel, stock, status, exchange, search, sort = 'newest', page = 1, limit = 25 } = q
     const where = ['sp.demand_requirement_id IS NULL']; const params = [] // demand-only listings (devices added inside a bulk-demand offer) are not catalogue items
     const p = (v) => { params.push(v); return `$${params.length}` }
     if (scope.vendorId) where.push(`p.owner_vendor_id = ${p(scope.vendorId)}`)
@@ -99,6 +101,8 @@ export const listingsService = {
     if (section) where.push(section === 'NONE' ? 'sp.merch_section IS NULL' : `sp.merch_section = ${p(section)}`)
     if (channel === 'B2C') where.push('sp.sell_b2c = TRUE')
     if (channel === 'B2B') where.push('sp.sell_b2b = TRUE')
+    if (exchange === 'on') where.push('p.exchange_enabled = TRUE AND c.exchange_enabled = TRUE')
+    if (exchange === 'off') where.push('NOT (p.exchange_enabled = TRUE AND COALESCE(c.exchange_enabled, FALSE) = TRUE)')
     if (status) where.push(`sp.listing_status = ${p(status)}`)
     if (stock === 'out') where.push('sp.stock_quantity = 0')
     if (stock === 'in') where.push('sp.stock_quantity > 0')
@@ -111,7 +115,8 @@ export const listingsService = {
     const off = (Math.max(1, Number(page)) - 1) * lim
     const cnt = await query(`SELECT COUNT(*)::int n ${BASE}${w}`, params)
     const { rows } = await query(`${CARD} ${BASE}${w} ORDER BY (sp.approval_status = 'PENDING') DESC, ${order} LIMIT ${lim} OFFSET ${off}`, params)
-    return { data: rows.map(toCard), pagination: { page: Number(page), limit: lim, total: cnt.rows[0].n } }
+    const covered = await productsWithProgramme(rows.map((r) => r.product_id))
+    return { data: rows.map((r) => ({ ...toCard(r), exchange_has_programme: covered.has(r.product_id) })), pagination: { page: Number(page), limit: lim, total: cnt.rows[0].n } }
   },
 
   async stats(scope) {
@@ -154,7 +159,8 @@ export const listingsService = {
          ${BASE} AND sp.id = $1 ${scope.vendorId ? 'AND p.owner_vendor_id = $2' : ''}`, scope.vendorId ? [id, scope.vendorId] : [id])
     if (!rows[0]) throw err(404, 'Listing not found', 'NOT_FOUND')
     const r = rows[0]
-    return { ...r, selling_price: Number(r.selling_price), mrp: r.mrp != null ? Number(r.mrp) : null,
+    const exchange_has_programme = (await productsWithProgramme([r.product_id])).has(r.product_id)
+    return { ...r, exchange_has_programme, selling_price: Number(r.selling_price), mrp: r.mrp != null ? Number(r.mrp) : null,
       wholesale_price: r.wholesale_price != null ? Number(r.wholesale_price) : null, min_order_qty: Number(r.min_order_qty || 1),
       b2b_discount_pct: r.b2b_discount_pct != null ? Number(r.b2b_discount_pct) : null,
       invoice_url: urlOrNull(r.invoice_id),
@@ -328,7 +334,7 @@ export const listingsService = {
       await client.query('BEGIN')
       if (input.exchangeEnabled !== undefined) {
         const category = await client.query('SELECT exchange_enabled FROM categories WHERE id = $1 AND deleted_at IS NULL FOR SHARE', [input.categoryId ?? cur.category_id])
-        if (!category.rows[0]?.exchange_enabled) throw err(422, 'Exchange is not allowed for this category', 'EXCHANGE_NOT_ALLOWED')
+        if (input.exchangeEnabled && !category.rows[0]?.exchange_enabled) throw err(422, 'Exchange is not allowed for this category', 'EXCHANGE_NOT_ALLOWED')
       }
       const sets = []; const vals = [cur.product_id]
       const set = (col, v) => { vals.push(v); sets.push(`${col} = $${vals.length}`) }
