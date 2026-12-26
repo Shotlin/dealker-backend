@@ -129,7 +129,8 @@ const LOADERS = {
       if (pk) throw fail(409, 'NOT_READY', 'The device is already picked up')
     }
     const shop = await shopOfVendor(r.assigned_vendor_id)
-    const a = splitAddress(r.pickup_address, r.customer_pincode, r.customer_city)
+    // the address chosen when booking may be another one than the request was made from: its own pincode wins
+    const a = splitAddress(r.pickup_address, /(\d{6})\s*$/.exec(r.pickup_address || '')?.[1] || r.customer_pincode, r.customer_city)
     const { rows: items } = await query('SELECT brand, model FROM repair_items WHERE request_id = $1', [id])
     return {
       vendorId: r.assigned_vendor_id, ownerKey: `shop:${shop?.id}`, shop: shopParty(shop, { name: shop?.vendor_name, phone: shop?.vendor_phone }),
@@ -242,6 +243,43 @@ async function setShipmentStatus(orderId, status, note) {
   if (sh) await query(`INSERT INTO shipment_events (shipment_id, status, note) VALUES ($1,$2,$3)`, [sh.id, status, note])
 }
 
+// ── price of a parcel ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+const RATE_WAIT_MS = 6000
+const rates = new Map()      // Delhivery allows 40 price calls a minute, and the same parcel is asked for again and again
+
+/** Delhivery's price (rupees, GST included) for a parcel between a shop and a customer, or null when it cannot be known now. */
+export async function deliveryRate({ leg, shopPin, customerPin, weightGrams }) {
+  const pins = [digits(shopPin), digits(customerPin)]
+  if (pins.some((p) => p.length !== 6) || !(weightGrams > 0)) return null
+  const key = [leg, ...pins, Math.ceil(weightGrams / 50) * 50].join('|')
+  const hit = rates.get(key)
+  if (hit && hit.until > Date.now()) return hit.price
+  let price = null, timer
+  try {
+    const { adapter } = await adapterFactory()
+    if (typeof adapter.rate === 'function') {
+      price = await Promise.race([
+        adapter.rate({ shopPin: pins[0], customerPin: pins[1], weightGrams, reverse: leg === 'REVERSE' }),
+        new Promise((_, no) => { timer = setTimeout(() => no(new Error('Delhivery took too long')), RATE_WAIT_MS) }),
+      ])
+    }
+  } catch (err) { logger.warn({ err: err.message }, 'Delhivery price lookup failed') } finally { clearTimeout(timer) }
+  if (rates.size > 500) rates.clear()
+  rates.set(key, { price, until: Date.now() + (price ? 10 * 60_000 : 60_000) })
+  return price
+}
+export const __clearRates = () => rates.clear()
+
+/** Repairs only: who pays this parcel and how much the shop would pay (null for every other kind of order). */
+export async function bookingCharge(kind, orderId, { vendorId = null, leg = null, weightGrams = null } = {}) {
+  const lg = legOf(kind, leg)
+  const ctx = await loadContext(kind, orderId, lg, vendorId)
+  if (kind !== 'repair') return null
+  const { chargeForBooking } = await import('../repairs/repairs.courier.js')
+  return chargeForBooking(orderId, lg, { shopPin: ctx.shop.pin, customerPin: ctx.customer.pin, weightGrams })
+}
+
 // ── bookings ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 const liveRow = async (kind, id, leg) => (await query(
@@ -311,6 +349,10 @@ export async function book(kind, orderId, { vendorId = null, leg = null, actorId
     if (kind === 'seller') await upsertShipmentRow(orderId, row, ctx)
     // tracking goes on the order at once, so the customer sees it without anyone pressing Done
     else await recordTracking(row, { actor: { userId: actorId } }).catch((e) => logger.warn({ err: e.message, kind, orderId }, 'Delhivery: tracking link not saved on the order'))
+    if (kind === 'repair') {
+      const { onBooked } = await import('../repairs/repairs.courier.js')
+      await onBooked(row, { shopPin: ctx.shop.pin, customerPin: c.pin }).catch((e) => logger.error({ err: e.message, orderId }, 'repair courier charge not recorded'))
+    }
     return publicBooking(row)
   } catch (err) {
     if (err.code === '23505') return publicBooking(await liveRow(kind, orderId, lg))   // a parallel tap won
@@ -376,6 +418,10 @@ export async function cancel(kind, orderId, { vendorId = null, leg = null } = {}
   const { rows: [row] } = await query(`UPDATE courier_bookings SET status = 'CANCELLED', updated_at = NOW() WHERE id = $1 RETURNING *`, [b.id])
   await query(`INSERT INTO courier_booking_events (booking_id, status, note) VALUES ($1,'CANCELLED','Cancelled')`, [b.id])
   if (kind === 'seller') await setShipmentStatus(orderId, 'CANCELLED', 'Cancelled')
+  if (kind === 'repair') {
+    const { onBookingCancelled } = await import('../repairs/repairs.courier.js')
+    await onBookingCancelled(b)
+  }
   return publicBooking(row)
 }
 
@@ -395,6 +441,11 @@ export async function applyScan({ awb, status, providerStatus = null, note = nul
   const { rows: [row] } = await query(`UPDATE courier_bookings SET provider_status = $2, status = $3, updated_at = CASE WHEN status <> $3 OR status NOT IN ('DELIVERED','RTO','CANCELLED') THEN NOW() ELSE updated_at END WHERE id = $1 RETURNING *`,
     [b.id, providerStatus || b.provider_status, forward ? next : b.status])
   if (row.status !== 'CANCELLED') await syncDomain(row, { note, location })
+  // Delhivery cancelled the parcel itself: nobody owes a courier that never came
+  else if (forward && b.order_kind === 'repair') {
+    const { onBookingCancelled } = await import('../repairs/repairs.courier.js')
+    await onBookingCancelled(b).catch((e) => logger.error({ err: e.message, awb }, 'repair courier charge not cleared'))
+  }
   return true
 }
 

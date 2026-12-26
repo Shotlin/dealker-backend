@@ -136,7 +136,11 @@ export async function syncOpenBookings({ limit = 100 } = {}) {
 }
 
 export function startCourierPoller(everyMs = 5 * 60 * 1000) {
-  const run = () => syncOpenBookings().catch((err) => logger.warn({ err: err.message }, 'Delhivery poller failed'))
+  const run = async () => {
+    await syncOpenBookings().catch((err) => logger.warn({ err: err.message }, 'Delhivery poller failed'))
+    // repair courier charges a shop could not pay yet (its wallet was too low)
+    await import('../repairs/repairs.courier.js').then((m) => m.collectFromShops()).catch((err) => logger.warn({ err: err.message }, 'repair courier charge retry failed'))
+  }
   setTimeout(run, 45_000).unref?.()
   setInterval(run, everyMs).unref?.()
 }

@@ -1,3 +1,4 @@
+import { pingVendors } from '../../utils/vendor-live.js'
 import { query, getClient } from '../../config/database.js'
 import { QcError, chipsOf, defectsOf, normalizeQc, qcFromChecklist, reportOf, scoreOf } from './units.qc.js'
 import { reportOf as checklistReportOf } from '../sell-requests/qc-checklist.js'
@@ -349,7 +350,8 @@ export async function orderUnits(orderId) {
   }))
 }
 
-/** Unpaid reservations older than 45 minutes are released and their order cancelled. */
+/** Unpaid reservations are released and their order cancelled: a wholesale order after 45 minutes, a demand deal 48 hours after the
+ *  buyer could pay (or was accepted). A demand deal whose seller already paid its lead fee is left for the seller to close. */
 let lastRelease = 0
 export async function releaseStale() {
   if (Date.now() - lastRelease < 60000) return
@@ -358,12 +360,15 @@ export async function releaseStale() {
   try {
     await client.query('BEGIN')
     const { rows } = await client.query(
-      `SELECT o.id, o.requirement_id, o.quote_id, o.quantity, q.unit_nos FROM b2b_orders o JOIN b2b_quotes q ON q.id=o.quote_id
-        WHERE o.status = 'PENDING_PAYMENT' AND EXISTS (SELECT 1 FROM listing_units u WHERE u.b2b_order_id=o.id AND u.status='RESERVED' AND u.reserved_at < NOW() - INTERVAL '45 minutes') FOR UPDATE OF o`)
+      `SELECT o.id, o.requirement_id, o.quote_id, o.quantity, o.direct, o.order_number, o.buyer_vendor_id, o.seller_vendor_id, q.unit_nos FROM b2b_orders o JOIN b2b_quotes q ON q.id=o.quote_id
+        WHERE o.status = 'PENDING_PAYMENT' AND CASE WHEN o.direct
+          THEN COALESCE(o.payable_at, o.created_at) < NOW() - INTERVAL '48 hours'
+               AND NOT EXISTS (SELECT 1 FROM deal_charges c WHERE c.deal_id = o.id AND c.section = 'DEMAND' AND c.lead_status = 'PAID')
+          ELSE EXISTS (SELECT 1 FROM listing_units u WHERE u.b2b_order_id=o.id AND u.status='RESERVED' AND u.reserved_at < NOW() - INTERVAL '45 minutes') END FOR UPDATE OF o`)
     for (const o of rows) {
       await releaseForOrder(client, o.id)
       await client.query(`UPDATE b2b_orders SET status = 'CANCELLED', cancel_reason = 'Payment not completed in time', updated_at = NOW() WHERE id = $1`, [o.id])
-      if (o.unit_nos) {
+      if (o.unit_nos || o.direct) {
         await client.query(`UPDATE b2b_quotes SET status='WITHDRAWN', quantity_awarded=GREATEST(0, quantity_awarded-$2), updated_at=NOW() WHERE id=$1`, [o.quote_id, o.quantity])
         await client.query(`UPDATE b2b_requirements SET quantity_awarded=GREATEST(0, quantity_awarded-$2), status='OPEN', response_deadline=GREATEST(response_deadline, NOW() + interval '48 hours'), updated_at=NOW() WHERE id=$1 AND status IN ('OPEN','AWARDED','IN_FULFILMENT')`, [o.requirement_id, o.quantity])
       } else {
@@ -371,6 +376,10 @@ export async function releaseStale() {
       }
     }
     await client.query('COMMIT')
+    for (const o of rows.filter((x) => x.direct)) {
+      pingVendors([o.buyer_vendor_id, o.seller_vendor_id], { kind: 'b2b', push: true, title: 'Order closed: not confirmed in time', body: `${o.order_number} was closed because it was not paid within 48 hours. The devices are free again.`,
+        data: { event: 'demand:expired', kind: 'B2B_CANCELLED', orderId: o.id, requirementId: o.requirement_id } })
+    }
   } catch { await client.query('ROLLBACK').catch(() => {}) } finally { client.release() }
 }
 

@@ -322,7 +322,8 @@ export async function issueForRepair(repairId, actor) {
       docType: docTypeFor(seller, calc), channel, seller, buyer, buyerUserId: r.user_id, source: { type: 'REPAIR', id: repairId }, issueDate: istDate(),
       dueDate: ymd(r.due_date), orderRef: r.code, poReference: r.po_reference, calc, roundOff,
       payments: pays.map((x) => ({ kind: x.kind, method: x.method, amount: Number(x.amount), reference: x.reference, at: x.created_at })), pos, assumed, supply,
-      notes: r.warranty_until ? `Repair warranty valid until ${new Date(r.warranty_until).toLocaleDateString('en-IN')}.` : null,
+      notes: [r.warranty_until ? `Repair warranty valid until ${new Date(r.warranty_until).toLocaleDateString('en-IN')}.` : '',
+        Number(r.courier_charge) > 0 ? `Payments shown include Rs ${Number(r.courier_charge)} pickup & delivery charge collected by Dealkr, which is not part of this invoice.` : ''].filter(Boolean).join(' ') || null,
     }, actor)
     return { ...doc, existing: false }
   })

@@ -636,6 +636,7 @@ export const buildApp = async () => {
   // Lead fees + commissions on vendor deals
   const { adminDealFeeRoutes, vendorDealFeeRoutes } = await import("./modules/deal-fees/deal-fees.routes.js");
   await app.register(vendorDealFeeRoutes, { prefix: "/api/v1/manage/deal-fees" });
+  await app.register((await import("./modules/pending-work/pending-work.routes.js")).default, { prefix: "/api/v1/manage/pending-work" });
   await app.register(adminDealFeeRoutes, { prefix: "/api/v1/admin/deal-fees" });
 
   // Product QC + seller invoices

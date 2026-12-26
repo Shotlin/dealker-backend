@@ -42,7 +42,7 @@ function drawBarcode(doc, text, x, y, width, height) {
   })
 }
 
-const KINDS = { RETAIL: 'RETAIL ORDER', WHOLESALE: 'WHOLESALE ORDER', AUCTION: 'AUCTION SALE', B2B: 'B2B ORDER', REPAIR: 'REPAIR RETURN' }
+const KINDS = { RETAIL: 'RETAIL ORDER', WHOLESALE: 'WHOLESALE ORDER', AUCTION: 'AUCTION SALE', B2B: 'B2B ORDER', REPAIR: 'REPAIR RETURN', REPAIR_PICKUP: 'REPAIR PICKUP' }
 const clean = (v) => String(v ?? '').replace(/₹/g, 'Rs ').trim()
 const upper = (v) => clean(v).toUpperCase()
 

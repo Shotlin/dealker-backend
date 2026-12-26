@@ -56,7 +56,7 @@ suite('B2B inspected device quotations', () => {
     devicePrices: entries.map(([unitNo, unitPrice]) => ({ unitNo, unitPrice })),
   })
   // Demand awards are direct deals now; these tests cover the older escrow path, so put the order back into its unpaid-escrow state.
-  const asEscrow = (requirementId) => q(`UPDATE b2b_orders SET direct=false, status='PENDING_PAYMENT', paid_at=NULL, commission_percent=10, commission_amount=ROUND(subtotal*0.10,2), seller_payable=subtotal-ROUND(subtotal*0.10,2) WHERE requirement_id=$1 AND status='PAID'`, [requirementId])
+  const asEscrow = (requirementId) => q(`UPDATE b2b_orders SET direct=false, status='PENDING_PAYMENT', paid_at=NULL, commission_percent=10, commission_amount=ROUND(subtotal*0.10,2), seller_payable=subtotal-ROUND(subtotal*0.10,2) WHERE requirement_id=$1 AND direct`, [requirementId])
   it('accepts one inspected phone and rejects an auto-filled phone', async () => {
     const body = { listingId: listing.id, ...priced([1, 10000]) }
     const withoutDevices = await call(seller, 'POST', `/vendor/b2b/requirements/${requirement}/quote`, { quantity: 1, unitPrice: 10000 })

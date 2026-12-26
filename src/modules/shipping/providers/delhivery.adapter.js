@@ -146,6 +146,15 @@ class DelhiveryAdapter {
     return { providerOrderId: shipment.order, providerShipmentId: created.awb, awb: created.awb, courier: 'Delhivery', labelUrl: null, trackingUrl: trackingUrl(created.awb) }
   }
 
+  /**
+   * Price of one repair-style parcel (rupees, GST included) or null.
+   * Delhivery documents only Delivered / RTO / DTO for `ss`; a customer pickup is priced as DTO (it ends at the shop). That mapping
+   * is not confirmed by Delhivery, so callers must keep a backup price.
+   */
+  async rate({ shopPin, customerPin, weightGrams, reverse = false }) {
+    return this.#getClient().charges({ originPin: shopPin, destinationPin: customerPin, weightGrams, status: reverse ? 'DTO' : 'Delivered' })
+  }
+
   async label(awb, opts) { return this.#getClient().label(awb, opts) }
 
   async schedulePickup({ pickupLocation, date, time = '14:00:00', packages = 1 }) {

@@ -1,4 +1,5 @@
 import { buildApp } from './app.js'
+import { startDemandPaySweep } from './modules/b2b/demand-pay.js'
 import { startCourierPoller } from './modules/courier-bookings/courier-sync.js'
 import { startVendorGeoReconcile } from './utils/vendor-geo-reconcile.js'
 import { refundLeads } from './modules/deal-fees/deal-fees.service.js'
@@ -75,6 +76,9 @@ const start = async () => {
     // Shiprocket Quick tracking poller (no-op while nothing is active)
     const shiprocketOrders = new ShiprocketOrdersService()
     setInterval(() => { shiprocketOrders.syncActive().catch(() => {}) }, 60_000).unref()
+
+    // Demand deals: remind buyers who have not paid, close what nobody paid for
+    startDemandPaySweep()
 
     // Delhivery parcels: shipped / out for delivery / delivered are applied by themselves
     startCourierPoller()

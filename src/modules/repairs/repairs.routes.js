@@ -14,6 +14,8 @@ import { evidencePath, verifyEvidence } from '../sell-requests/evidence-storage.
 import * as admin from './repairs.admin.js'
 import * as market from './repairs.market.js'
 import * as recheck from './repairs.recheck.js'
+import * as courier from './repairs.courier.js'
+import { customerPickupLabel } from './repairs.pickup-label.js'
 import * as pay from './repairs.pay.js'
 import * as media from './repairs.media.js'
 import * as svc from './repairs.service.js'
@@ -66,6 +68,14 @@ export async function repairsCustomerRoutes(fastify) {
   // quotes from nearby repair shops
   fastify.get('/:id/offers', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await market.listOffers(me(request), request.params.id, request.query || {}))))
   fastify.post('/:id/offers/:offerId/select', { preHandler: auth, schema: { params: offerParams } }, wrap(async (request) => ok(await market.selectOffer(me(request), request.params.id, request.params.offerId, request.body || {}))))
+  /** What pickup & delivery will cost the customer with this offer (shown before they confirm). */
+  fastify.get('/:id/offers/:offerId/courier-quote', { preHandler: auth, schema: { params: offerParams } }, wrap(async (request) =>
+    ok(await courier.customerQuote(me(request), request.params.id, request.params.offerId, { addressId: request.query?.addressId }))))
+  fastify.get('/:id/pickup-label.pdf', { preHandler: auth, schema: { params: idParams } }, wrap(async (request, reply) => {
+    const { pdf, fileName } = await customerPickupLabel(request.user.id, request.params.id)
+    return reply.header('Content-Type', 'application/pdf').header('Content-Disposition', `inline; filename="${fileName}"`)
+      .header('Cache-Control', 'private, no-store').header('X-Content-Type-Options', 'nosniff').send(pdf)
+  }))
   fastify.get('/:id/tracking', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await market.tracking(me(request), request.params.id))))
   fastify.post('/:id/rate', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await market.rate(me(request), request.params.id, request.body || {}))))
   fastify.get('/:id/messages', { preHandler: auth, schema: { params: idParams } }, wrap(async (request) => ok(await market.listMessages(me(request), request.params.id))))
@@ -205,8 +215,24 @@ export async function repairsManageRoutes(fastify) {
   act('confirm-price', doStaff, (a, id) => market.confirmPrice(a, id))
   act('generate-offers', doPlatform, async (a, id) => { await market.generateOffers(id); return svc.getManage(a, id) })
 
+  /** Before quoting: what the courier would cost the shop at this price (empty when it pays nothing). */
+  fastify.get(`${incoming}/courier-quote`, { preHandler: pre(view), schema: { params: idParams } }, wrap(async (request) => {
+    const actor = actorOf(request)
+    await market.vendorCanOpenMedia(actor, request.params.id)   // same rule as opening the request
+    return ok(await courier.shopQuote(actor.vendorId, request.params.id, request.query?.total))
+  }))
+
+  // courier charges: monitoring and corrections
+  fastify.get('/courier-charges', { preHandler: pre(platform('repairs.view')) }, wrap(async (request) => ok(await courier.listCharges(request.query || {}))))
+  fastify.post('/courier-charges/:id/action', { preHandler: pre(platform('repairs.finance')), schema: { params: idParams } }, wrap(async (request) => ok(await courier.adminAction(actorOf(request), request.params.id, request.body || {}))))
+
   // configuration
   const cfg = platform('repairs.settings')
+  fastify.get('/config/courier-rules', { preHandler: pre(platform('repairs.view')) }, wrap(async () => ok(await courier.listRules())))
+  fastify.post('/config/courier-rules', { preHandler: pre(cfg) }, wrap(async (request, reply) => reply.code(201).send(ok(await courier.createRule(actorOf(request), request.body || {})))))
+  fastify.put('/config/courier-rules/order', { preHandler: pre(cfg) }, wrap(async (request) => ok(await courier.orderRules(request.body?.ids))))
+  fastify.put('/config/courier-rules/:id', { preHandler: pre(cfg), schema: { params: idParams } }, wrap(async (request) => ok(await courier.updateRule(actorOf(request), request.params.id, request.body || {}))))
+  fastify.delete('/config/courier-rules/:id', { preHandler: pre(cfg), schema: { params: idParams } }, wrap(async (request) => ok(await courier.deleteRule(request.params.id))))
   fastify.get('/config/settings', { preHandler: pre(platform('repairs.view')) }, wrap(async () => ok(await admin.readSettings())))
   fastify.put('/config/settings', { preHandler: pre(cfg) }, wrap(async (request) => ok(await admin.updateSettings(actorOf(request), request.body || {}))))
   fastify.get('/config/services', { preHandler: pre(view) }, wrap(async (request) => ok(await admin.listServices({ includeInactive: isPlatformUser(request.user) }))))

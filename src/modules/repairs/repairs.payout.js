@@ -8,6 +8,7 @@
  * Idempotent: ledger rows carry fixed idempotency keys, so running it twice changes nothing.
  */
 import { tx } from './repairs.service.js'
+import { shopShare } from './repairs.courier.js'
 import { moveLedgerToWallet } from '../vendor-wallet/vendor-money.js'
 import { addEvent as addChargeEvent } from '../deal-fees/deal-fees.service.js'
 import { pingVendors } from '../../utils/vendor-live.js'
@@ -29,8 +30,8 @@ export async function payShopForRepair(requestId) {
     const { rows: [r] } = await client.query('SELECT * FROM repair_requests WHERE id = $1 FOR UPDATE', [requestId])
     if (!r || r.status !== 'COMPLETED' || r.flow !== 'MARKETPLACE' || !r.assigned_vendor_id) return null
     const vendorId = r.assigned_vendor_id
-    // Anything paid above the repair price stays with Dealkr to be refunded.
-    const gross = round2(Math.min(await inAppPaid(client, requestId), Number(r.approved_total) || 0))
+    // The customer's pickup / delivery charge is Dealkr's, so it comes off first; anything above the repair price stays to be refunded.
+    const gross = shopShare(await inAppPaid(client, requestId), r)
     if (!(gross > 0)) return null
 
     // Commission: Dealkr's deal-fee charge when there is one (and it is still due), else the repair's own settlement figure.

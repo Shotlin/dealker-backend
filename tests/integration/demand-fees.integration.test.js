@@ -5,7 +5,8 @@
  *   npx vitest run tests/integration/demand-flow.integration.test.js
  * The target database must already be fully migrated.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import crypto from 'node:crypto'
 import { usedPhoneFields } from './imei-helper.js'
 import jwt from 'jsonwebtoken'
 
@@ -19,6 +20,7 @@ d('vendor demand flow (real database)', () => {
     const unitNos = Array.from({ length: quantity }, (_, i) => i + 1)
     return { listingId: listing.id, quantity, unitNos, devicePrices: unitNos.map((unitNo) => ({ unitNo, unitPrice })) }
   }
+  const R = { payments: new Map(), refunds: [] }
   const V = {}
   const rand = () => String(Math.floor(Math.random() * 1e9)).padStart(9, '0')
   const letters = () => Array.from({ length: 5 }, () => 'abcdefghij'[Math.floor(Math.random() * 10)]).join('')
@@ -57,13 +59,18 @@ d('vendor demand flow (real database)', () => {
   }
 
   beforeAll(async () => {
-    Object.assign(process.env, { JWT_ACCESS_SECRET: 'x'.repeat(64), JWT_REFRESH_SECRET: 'y'.repeat(64), NODE_ENV: 'test', CORS_ORIGINS: 'http://localhost:3000' })
+    Object.assign(process.env, { JWT_ACCESS_SECRET: 'x'.repeat(64), JWT_REFRESH_SECRET: 'y'.repeat(64), NODE_ENV: 'test', CORS_ORIGINS: 'http://localhost:3000', RAZORPAY_KEY_ID: 'rzp_test_stub', RAZORPAY_KEY_SECRET: 'stub_secret_value', RAZORPAY_WEBHOOK_SECRET: 'whsec_stub_value' })
     q = (await import('../../src/config/database.js')).query
     defaultQc = (await import('../../src/modules/listing-units/units.service.js')).defaultQc
     listings = (await import('../../src/modules/listings/listings.service.js')).listingsService
     const { buildApp } = await import('../../src/app.js')
     app = await buildApp()
     await app.ready()
+    const rz = (await import('../../src/config/razorpay.js')).razorpay
+    rz.orders.create = async () => ({ id: `order_${rand()}` })
+    rz.payments.fetch = async (id) => R.payments.get(id)
+    rz.payments.fetchMultipleRefund = async () => ({ items: [] })
+    rz.payments.refund = async (id, b) => { R.refunds.push({ id, amount: b.amount }); return { id: `rfnd_${rand()}` } }
     V.buyer = await mkVendor('Demand Buyer')
     V.sellerA = await mkVendor('Seller A (has stock)')
     V.sellerB = await mkVendor('Seller B (no stock)')
@@ -137,28 +144,53 @@ d('vendor demand flow (real database)', () => {
     }
   })
 
-  it('unlocks only the seller who pays, then charges commission when the buyer pays', async () => {
+  it('the buyer cannot pay before a seller confirms; its phone tells it the moment it can', async () => {
+    for (const [path, body] of [[`/requirements/${V.req.id}/pay`, { method: 'WALLET' }], ['/pay/razorpay/order', { requirementIds: [V.req.id] }]]) {
+      const r = await call(V.buyer, 'POST', path, body)
+      expect([r.status, r.body.code], path).toEqual([409, 'SELLER_NOT_CONFIRMED'])
+    }
+    expect((await call(V.buyer, 'GET', '/demand/summary')).body.data.orders.to_pay).toBe(0)
+  })
+
+  it('unlocks only the seller who pays; the buyer pays just that order, even when the other seller confirms during Checkout', async () => {
     await q(`INSERT INTO wallets (user_id, balance) VALUES ($1,500) ON CONFLICT (user_id) DO UPDATE SET balance = 500`, [V.sellerA.userId])
     const pay = await import('../../src/modules/deal-fees/deal-fees.pay.js')
     await pay.payWallet(V.sellerA.id, V.sellerA.userId, { chargeIds: [(await charge(V.sellerA.order)).id], kind: 'LEAD' })
     const view = (await call(V.sellerA, 'GET', `/orders/${V.sellerA.order.id}`)).body.data
     expect(view.locked).toBe(false)
     expect(view.buyer).toMatchObject({ name: SECRET_NAME, phone: BUYER_PHONE })
-    expect((await call(V.buyer, 'GET', `/orders/${V.sellerA.order.id}`)).body.data.seller.phone).toBeTruthy()
+    expect((await call(V.buyer, 'GET', `/orders/${V.sellerA.order.id}`)).body.data.seller.phone).toBeUndefined()   // only after paying
     await noBuyer(V.sellerB)   // the other seller still owes
+    await vi.waitFor(async () => expect((await q(`SELECT data->>'kind' AS k FROM notifications WHERE user_id=$1 AND title='Seller confirmed. Pay now'`, [V.buyer.userId])).rows).toEqual([{ k: 'B2B_PAY_NOW' }]), { timeout: 5000 })
+
+    const start = await call(V.buyer, 'POST', '/pay/razorpay/order', { requirementIds: [V.req.id], expectedAmount: 84000 })
+    expect(start.status, JSON.stringify(start.body)).toBe(200)
+    expect(start.body.data.amountRupees).toBe(84000)
+    await q(`INSERT INTO wallets (user_id, balance) VALUES ($1,500) ON CONFLICT (user_id) DO UPDATE SET balance = 500`, [V.sellerB.userId])
+    await pay.payWallet(V.sellerB.id, V.sellerB.userId, { chargeIds: [(await charge(V.sellerB.order)).id], kind: 'LEAD' })
+    const paid = { id: `pay_${rand()}`, order_id: start.body.data.orderId, amount: 8400000, status: 'captured', method: 'upi' }
+    R.payments.set(paid.id, paid)
+    const ok = await call(V.buyer, 'POST', '/pay/razorpay/verify', { razorpayOrderId: paid.order_id, razorpayPaymentId: paid.id,
+      razorpaySignature: crypto.createHmac('sha256', 'stub_secret_value').update(`${paid.order_id}|${paid.id}`).digest('hex') })
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200)
+    expect(R.refunds).toHaveLength(0)
+    const st = async (o) => (await q('SELECT status FROM b2b_orders WHERE id=$1', [o.id])).rows[0].status
+    expect([await st(V.sellerA.order), await st(V.sellerB.order)]).toEqual(['PAID', 'PENDING_PAYMENT'])
 
     const id = V.sellerA.order.id
     await q(`UPDATE b2b_orders SET status='DISPATCHED' WHERE id=$1`, [id])
-    const qc = await call(V.buyer, 'POST', `/orders/${id}/qc`, { devices: [1, 2, 3].map((lineNo) => ({ lineNo, result: 'OK' })) })
+    const qc = await call(V.buyer, 'POST', `/orders/${id}/qc`, { devices: [{ lineNo: 1, result: 'RETURN', note: 'Dead screen' }, { lineNo: 2, result: 'OK' }, { lineNo: 3, result: 'OK' }] })
     expect(qc.status, JSON.stringify(qc.body)).toBe(200)
-    expect((await call(V.buyer, 'POST', `/orders/${id}/pay-direct`, { method: 'CASH' })).status).toBe(200)
+    expect(R.refunds.map((x) => x.amount)).toEqual([2800000])                      // the returned phone, back to the card
+    expect(await st(V.sellerA.order)).toBe('COMPLETED')
     expect(await charge(V.sellerA.order)).toMatchObject({ commission_status: 'DUE' })
-    expect(Number((await charge(V.sellerA.order)).commission_amount)).toBe(4200)   // 5% of ₹84,000
+    expect(Number((await charge(V.sellerA.order)).commission_amount)).toBe(2800)   // 5% of ₹56,000
   })
 
-  it('a locked seller can still cancel, and then owes nothing', async () => {
+  it('a seller can cancel before the buyer has paid', async () => {
     const r = await call(V.sellerB, 'POST', `/orders/${V.sellerB.order.id}/cancel`, { reason: 'Cannot supply, call 98765 43210' })
     expect(r.status, JSON.stringify(r.body)).toBe(200)
+    expect(r.body.data.refunded).toBe(0)
     expect((await charge(V.sellerB.order)).cancelled_at).not.toBeNull()
     expect(JSON.stringify((await call(V.buyer, 'GET', `/requirements/${V.req.id}`)).body)).not.toContain('98765 43210 ')
   })
@@ -170,6 +202,9 @@ d('vendor demand flow (real database)', () => {
     const q1 = (await call(V.sellerA, 'POST', `/requirements/${r.id}/quote`, deviceOffer(V.fresh, 2, 28000))).body.data
     const [o] = (await call(V.buyer, 'POST', `/requirements/${r.id}/award`, { selections: [{ quoteId: q1.id, quantity: 2 }] })).body.data
     expect(await charge(o)).toBeUndefined()
+    expect((await call(V.sellerA, 'GET', `/orders/${o.id}`)).body.data.buyer).toEqual({ name: SECRET_NAME })   // the phone follows the payment
+    await credit(V.buyer, 56000)
+    expect((await call(V.buyer, 'POST', `/requirements/${r.id}/pay`, { method: 'WALLET' })).status).toBe(200)
     expect((await call(V.sellerA, 'GET', `/orders/${o.id}`)).body.data.buyer.phone).toBe(BUYER_PHONE)
   })
 })

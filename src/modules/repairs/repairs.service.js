@@ -115,8 +115,13 @@ export async function moveTo(client, r, to, actor, label, cols = {}, meta = {}) 
   await addEvent(client, r.id, to, label, actor, { from: r.status, to, meta })
 }
 
-export const amountDue = (r) => Math.max(0, money.rupees(money.paise(r.approved_total) - money.paise(r.amount_paid)))
-const refundable = (r) => Math.max(0, money.rupees(money.paise(r.amount_paid) - money.paise(r.approved_total)))
+/** Before the price is approved (or after a cancel) nothing can be paid, so the courier charge is not due yet either. */
+const NOTHING_DUE = ['REQUESTED', 'ACCEPTED', 'INSPECTION', 'ESTIMATE_SENT', 'REJECTED', 'CANCELLED']
+/** Pickup & delivery charge the customer owes on top of the repair price (Dealkr's money, see repairs.courier). */
+export const courierOwed = (r) => (NOTHING_DUE.includes(r.status) ? 0 : Number(r.courier_charge) || 0)
+const billed = (r) => money.paise(r.approved_total) + money.paise(courierOwed(r))
+export const amountDue = (r) => Math.max(0, money.rupees(billed(r) - money.paise(r.amount_paid)))
+const refundable = (r) => Math.max(0, money.rupees(money.paise(r.amount_paid) - billed(r)))
 
 // ── create ──────────────────────────────────────────────────────────────
 
@@ -332,6 +337,17 @@ export function hideVendor(out, vendorName = null) {
   return out
 }
 
+/**
+ * The label the customer sticks on the box: ready as soon as the shop has booked the pickup, until the phone is collected.
+ * `downloaded` counts only for the latest booking (a new courier means a new label).
+ */
+export function pickupLabelState(r, events) {
+  const booked = events.filter((e) => e.kind === 'PICKUP_CREATED').pop()
+  if (!booked || r.status !== 'ACCEPTED' || r.fulfilment !== 'PICKUP_DELIVERY' || events.some((e) => e.kind === 'PICKED_UP')) return null
+  const got = events.filter((e) => e.kind === 'PICKUP_LABEL' && Number(e.id) > Number(booked.id))[0]
+  return { ref: String(booked.id), courier: booked.meta?.courier ?? null, downloaded: !!got, downloadedAt: got?.created_at.toISOString() ?? null }
+}
+
 function serialize(r, { actor, items = [], quotes = [], payments = [], events = [], media = [] } = {}) {
   const customerView = actor?.kind === 'CUSTOMER'
   const today = new Date().toISOString().slice(0, 10)
@@ -350,6 +366,7 @@ function serialize(r, { actor, items = [], quotes = [], payments = [], events = 
     deviceReceivedAt: r.device_received_at?.toISOString() ?? null,
     money: {
       approvedTotal: num(r.approved_total), agreedTotal: Number(r.approved_total) > 0 ? num(r.approved_total) : (r.offer_total != null ? num(r.offer_total) : null), advanceRequired: num(r.advance_required), amountPaid: num(r.amount_paid), amountDue: due,
+      courierCharge: num(r.courier_charge) ?? 0, billTotal: money.rupees(billed(r)),
       refundable: refundable(r), dueDate: ymd(r.due_date),
       overdue: !!(r.due_date && ymd(r.due_date) < today && due > 0),
     },
@@ -386,6 +403,7 @@ function serialize(r, { actor, items = [], quotes = [], payments = [], events = 
       }),
     media,
     recheck: recheckView(events),
+    pickupLabel: pickupLabelState(r, events),
     isReturn: isReturnJob(events, items),
   }
   if (!customerView) out.settlement = r.commission_amount != null ? { commissionPct: num(r.commission_pct), commission: num(r.commission_amount), vendorPayable: num(r.vendor_payable) } : null
@@ -417,6 +435,8 @@ async function loadDetail(r, actor) {
     query(`SELECT id, doc_number, doc_type FROM sales_documents WHERE source_type = 'REPAIR' AND source_id = $1 AND doc_type IN ('TAX_INVOICE','BILL_OF_SUPPLY')`, [r.id]),
   ])
   const out = serialize(r, { actor, items: items.rows, quotes: quotes.rows, payments: payments.rows, events: events.rows, media })
+  const { chargesView } = await import('./repairs.courier.js')   // lazy: repairs.courier imports this module
+  out.courierCharges = await chargesView(r.id, actor.kind)
   // The price the customer agreed to when choosing this shop (shown before the estimate is confirmed).
   if (r.selected_offer_id && actor.kind !== 'CUSTOMER') {
     const { rows: so } = await query('SELECT lines, subtotal, tax_pct, tax_amount, total, est_days_min, est_days_max, warranty_days, note FROM repair_offers WHERE id = $1', [r.selected_offer_id])
@@ -452,8 +472,9 @@ export async function getManage(actor, id) {
     // What reached the shop's Dealkr wallet for this repair (in-app payments, commission taken off).
     const { rows: led } = await query(
       `SELECT COALESCE(SUM(amount) FILTER (WHERE entry_type = 'GROSS_SALES'), 0) AS gross, COALESCE(-SUM(amount) FILTER (WHERE entry_type = 'COMMISSION'), 0) AS commission,
+              COALESCE(-SUM(amount) FILTER (WHERE entry_type = 'LOGISTICS'), 0) AS courier,
               COUNT(*)::int AS n FROM settlement_ledger WHERE reference_type = 'REPAIR' AND reference_id = $1`, [id])
-    out.walletPayout = led[0].n ? { gross: Number(led[0].gross), commission: Number(led[0].commission), net: Number(led[0].gross) - Number(led[0].commission) } : null
+    out.walletPayout = led[0].n ? { gross: Number(led[0].gross), commission: Number(led[0].commission), ...(Number(led[0].courier) > 0 ? { courier: Number(led[0].courier) } : {}), net: money.rupees(money.paise(led[0].gross) - money.paise(led[0].commission) - money.paise(led[0].courier)) } : null
   }
   return out
 }
@@ -466,7 +487,7 @@ export async function list(actor, f = {}) {
   const add = (sql, v) => { params.push(v); where.push(sql.replace('?', `$${params.length}`)) }
   if (f.channel === 'B2B' || f.channel === 'B2C') add('r.channel = ?', f.channel)
   if (f.vendorId && actor.kind === 'ADMIN') add('r.assigned_vendor_id = ?', f.vendorId)
-  if (f.overdue) where.push(`r.due_date < CURRENT_DATE AND r.approved_total > r.amount_paid`)
+  if (f.overdue) where.push(`r.due_date < CURRENT_DATE AND r.approved_total + r.courier_charge > r.amount_paid`)
   if (f.q) {
     params.push(`%${String(f.q).slice(0, 100)}%`)
     let byCustomer = `(r.customer_name || ' ' || r.customer_phone || ' ' || COALESCE(r.business_name,'') || ' ' || COALESCE(r.po_reference,'')) ILIKE $${params.length}`
@@ -521,8 +542,8 @@ export async function stats(actor) {
             COUNT(*) FILTER (WHERE r.status = 'ESTIMATE_SENT')::int AS awaiting_approval,
             COUNT(*) FILTER (WHERE r.status IN ('FAILED','ESTIMATE_REJECTED') OR r.rework_count > 0 AND r.status <> 'COMPLETED')::int AS problems,
             COUNT(*) FILTER (WHERE (r.status IN ('REQUESTED','ACCEPTED') AND r.sla_inspection_due < NOW()) OR (r.status IN ('ESTIMATE_APPROVED','IN_REPAIR','QC_PENDING') AND r.sla_repair_due < NOW()))::int AS sla_breached,
-            COALESCE(SUM(GREATEST(r.approved_total - r.amount_paid, 0)) FILTER (WHERE r.status NOT IN ('REJECTED','CANCELLED')), 0) AS outstanding,
-            COUNT(*) FILTER (WHERE r.due_date < CURRENT_DATE AND r.approved_total > r.amount_paid)::int AS overdue,
+            COALESCE(SUM(GREATEST(r.approved_total + CASE WHEN r.status = ANY('{ACCEPTED,INSPECTION,ESTIMATE_SENT}') THEN 0 ELSE r.courier_charge END - r.amount_paid, 0)) FILTER (WHERE r.status NOT IN ('REJECTED','CANCELLED')), 0) AS outstanding,
+            COUNT(*) FILTER (WHERE r.due_date < CURRENT_DATE AND r.approved_total + r.courier_charge > r.amount_paid)::int AS overdue,
             COALESCE(SUM(r.approved_total) FILTER (WHERE r.status = 'COMPLETED' AND r.completed_at >= date_trunc('month', NOW())), 0) AS completed_value_month
        FROM repair_requests r WHERE ${sc}`, params)
   const x = rows[0]
@@ -630,6 +651,7 @@ export const cancel = (actor, id, reason) => tx(async (client) => {
   const r = await lock(client, id, actor)
   // Once the device has arrived it must go back through an estimate rejection or a failure, so nothing is lost.
   await moveTo(client, r, 'CANCELLED', actor, 'Request cancelled', { decision_note: note }, { reason: note })
+  await (await import('./repairs.courier.js')).voidCharges(client, id)
 }).then(async () => { await reconcileDeal(id); notifyRepair('CANCELLED', id, { skipCustomer: actor.kind === 'CUSTOMER' }); return getManage(actor, id) })
 
 export const receiveDevice = (actor, id) => tx(async (client) => {
@@ -722,7 +744,7 @@ export async function creditCheck(client, r, total) {
   const { rows: t } = await client.query('SELECT credit_limit FROM repair_business_terms WHERE gstin = $1 AND is_active = TRUE', [r.gstin])
   const limit = Number(t[0]?.credit_limit || 0)
   const { rows } = await client.query(
-    `SELECT COALESCE(SUM(GREATEST(approved_total - amount_paid, 0)), 0) AS out FROM repair_requests
+    `SELECT COALESCE(SUM(GREATEST(approved_total + courier_charge - amount_paid, 0)), 0) AS out FROM repair_requests
       WHERE gstin = $1 AND id <> $2 AND status NOT IN ('REJECTED','CANCELLED','ESTIMATE_REJECTED','FAILED')`, [r.gstin, r.id])
   const outstanding = Number(rows[0].out)
   if (outstanding + total > limit) {
@@ -892,6 +914,7 @@ export const deliver = (actor, id, { itemIds } = {}) => tx(async (client) => {
     // In-app payments (held by Dealkr) go to the shop's Dealkr wallet, commission taken off.
     const { payShopForRepairSafe } = await import('./repairs.payout.js')
     await payShopForRepairSafe(id)
+    await (await import('./repairs.courier.js')).settleCourierSafe(id)
     notifyRepair('COMPLETED', id, { returned: o.returned })
     // Billing must never block a hand-over: if it fails the repair stays completed and the invoice can be issued
     // again from the dashboard (issuing is idempotent per repair).
@@ -970,6 +993,11 @@ export const recordPayment = (actor, id, input = {}) => tx(async (client) => {
     [id, kind, method, amount, text(input.reference, 80) || null, key, actor.userId, note])
   const delta = kind === 'REFUND' ? -amount : amount
   await client.query('UPDATE repair_requests SET amount_paid = amount_paid + $2, updated_at = NOW() WHERE id = $1', [id, delta])
+  await (await import('./repairs.courier.js')).markCustomerPaid(client, id)
   await addEvent(client, id, 'PAYMENT', `${kind === 'REFUND' ? 'Refunded' : 'Received'} ₹${amount} (${method.toLowerCase()})`, actor, { meta: { kind, method, amount } })
-  return { duplicate: false }
-}).then((o) => getManage(actor, id).then((r) => ({ ...r, duplicate: o.duplicate })))
+  return { duplicate: false, completed: r.status === 'COMPLETED' }
+}).then(async (o) => {
+  // a business on credit pays after the hand-over: the courier part it gave the shop still has to reach Dealkr
+  if (o.completed) await (await import('./repairs.courier.js')).settleCourierSafe(id)
+  return { ...(await getManage(actor, id)), duplicate: o.duplicate }
+})

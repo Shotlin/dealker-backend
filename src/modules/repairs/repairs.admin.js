@@ -23,6 +23,7 @@ const SETTING_FIELDS = {
   maxImages: { col: 'max_images', min: 0, max: 30 }, maxVideos: { col: 'max_videos', min: 0, max: 5 },
   maxImageMb: { col: 'max_image_mb', min: 1, max: 25 }, maxVideoMb: { col: 'max_video_mb', min: 5, max: 500 },
   marketplaceEnabled: { col: 'marketplace_enabled', bool: true }, autoQuoteEnabled: { col: 'auto_quote_enabled', bool: true },
+  courierChargesEnabled: { col: 'courier_charges_enabled', bool: true },
   searchRadiusKm: { col: 'search_radius_km', min: 1, max: 500 }, offerWindowHours: { col: 'offer_window_hours', min: 1, max: 336 },
   maxOffers: { col: 'max_offers', min: 1, max: 50 },
 }

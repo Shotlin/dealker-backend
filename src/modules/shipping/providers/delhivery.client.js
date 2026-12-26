@@ -9,6 +9,7 @@
  *   POST /fm/request/new/                                pickup request (JSON)
  *   GET  /api/v1/packages/json/?waybill=AWB              tracking
  *   POST /api/p/edit                                     cancel (`cancellation: true`)
+ *   GET  /api/kinko/v1/invoice/charges/.json             price of a parcel (approximate, GST included; at most 40 calls a minute)
  *
  * @module modules/shipping/providers/delhivery.client
  */
@@ -146,6 +147,18 @@ export class DelhiveryClient {
   async track(awb) {
     const data = await this.#call(`/api/v1/packages/json/?waybill=${encodeURIComponent(awb)}&verbose=2`)
     return data?.ShipmentData?.[0]?.Shipment || null
+  }
+
+  /**
+   * Delhivery's price for one parcel in rupees with GST, or null. `status` is Delhivery's own word for how the parcel ends:
+   * 'Delivered' (shop → customer) or 'DTO' (brought back to the shop).
+   */
+  async charges({ originPin, destinationPin, weightGrams, status = 'Delivered' }) {
+    const p = new URLSearchParams({ md: 'E', ss: status, pt: 'Pre-paid', o_pin: String(originPin), d_pin: String(destinationPin), cgm: String(Math.round(weightGrams)) })
+    const data = await this.#call(`/api/kinko/v1/invoice/charges/.json?${p}`)
+    const row = [data?.data ?? data].flat()[0]
+    const total = Number(row?.total_amount)
+    return Number.isFinite(total) && total > 0 ? Math.round(total * 100) / 100 : null
   }
 
   async cancel(awb) {

@@ -22,6 +22,8 @@ function register(fastify, pre, scopeOf) {
   fastify.get('/status', { preHandler: pre }, wrap(async () => ({ success: true, data: await courier.availability() })))
   fastify.get('/:kind/:orderId', { preHandler: pre }, wrap(async (req) => ({ success: true, data: await courier.getBooking(req.params.kind, req.params.orderId, opts(req)),
     suggestedWeightGrams: await courier.suggestedWeight(req.params.kind, req.params.orderId, opts(req)) })))
+  fastify.get('/:kind/:orderId/charge', { preHandler: pre }, wrap(async (req) => ({ success: true,
+    data: await courier.bookingCharge(req.params.kind, req.params.orderId, { ...opts(req), weightGrams: Math.round(Number(req.query?.weightGrams)) || null }) })))
   // the packed weight is mandatory: Delhivery charges by it
   fastify.post('/:kind/:orderId/book', { preHandler: pre }, wrap(async (req, reply) => {
     const weightGrams = Math.round(Number(req.body?.weightGrams))

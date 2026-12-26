@@ -80,7 +80,7 @@ const UNION = `
          COALESCE((SELECT i.brand || ' ' || i.model FROM repair_items i WHERE i.request_id = r.id ORDER BY i.line_no LIMIT 1), 'Repair'),
          (SELECT COUNT(*) FROM repair_items i WHERE i.request_id = r.id)::int, NULL,
          r.customer_name, r.channel, r.approved_total, r.vendor_payable,
-         NULL, CASE WHEN r.approved_total > 0 AND r.amount_paid >= r.approved_total THEN 'PAID' ELSE 'PENDING' END, NULL, NULL,
+         NULL, CASE WHEN r.approved_total > 0 AND r.amount_paid >= r.approved_total + r.courier_charge THEN 'PAID' ELSE 'PENDING' END, NULL, NULL,
          NULL, NULL, NULL
     FROM repair_requests r
    WHERE r.assigned_vendor_id = $1`

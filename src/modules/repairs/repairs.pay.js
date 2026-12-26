@@ -11,7 +11,8 @@ import { logger } from '../../config/logger.js'
 import { razorpay, getRazorpayKeyId, getRazorpayKeySecret } from '../../config/razorpay.js'
 import { WalletRepository } from '../wallet/wallet.repository.js'
 import { money } from './repairs.engine.js'
-import { RepairError, addEvent, amountDue, getManage, lock, text, tx } from './repairs.service.js'
+import { markCustomerPaid } from './repairs.courier.js'
+import { RepairError, addEvent, amountDue, courierOwed, getManage, lock, text, tx } from './repairs.service.js'
 
 const walletRepo = new WalletRepository()
 const PAYABLE = ['ESTIMATE_APPROVED', 'IN_REPAIR', 'QC_PENDING', 'REPAIRED', 'READY_FOR_DELIVERY', 'ESTIMATE_REJECTED', 'FAILED']
@@ -42,7 +43,7 @@ export async function options(actor, id) {
   const due = dueNow(r)
   const { rows: w } = await query('SELECT balance FROM wallets WHERE user_id = $1', [actor.userId])
   return {
-    total: Number(r.approved_total ?? 0), paid: Number(r.amount_paid), due: Number(amountDue(r)),
+    total: money.rupees(money.paise(r.approved_total ?? 0) + money.paise(courierOwed(r))), repairTotal: Number(r.approved_total ?? 0), courierCharge: courierOwed(r), paid: Number(r.amount_paid), due: Number(amountDue(r)),
     payNow: due ? { kind: due.kind, amount: due.amount } : null,
     fulfilment: r.fulfilment ?? null,
     // Cash at the shop only makes sense when the customer visits the shop; home pickup is paid online / wallet.
@@ -89,6 +90,7 @@ async function applyPayment(client, r, actor, { kind, method, amount, reference,
     `INSERT INTO repair_payments (request_id, kind, method, amount, reference, idempotency_key, recorded_by, note) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
     [r.id, kind, method, amount, reference || null, key, actor.userId, note || null])
   await client.query('UPDATE repair_requests SET amount_paid = amount_paid + $2, updated_at = NOW() WHERE id = $1', [r.id, amount])
+  await markCustomerPaid(client, r.id)
   await addEvent(client, r.id, 'PAYMENT', `Received ₹${amount} (${method.toLowerCase()}) — paid in the app`, actor, { meta: { kind, method, amount } })
   return true
 }

@@ -25,7 +25,7 @@ export const COPY = {
   RECHECK_SENT: (r, x) => ({ title: 'New problem found — approval needed', body: `${r.code}: the shop found ${x.count} more ${x.count === 1 ? 'problem' : 'problems'} (+${inr(x.total)}). Tap to approve or decline.` }),
   IN_REPAIR: (r) => ({ title: 'Repair started', body: `${r.code}: work has started on your device.` }),
   REPAIRED: (r) => ({ title: 'Your device is repaired', body: `${r.code}: repair and quality check are complete.` }),
-  PICKUP_CREATED: (r) => ({ title: 'Pickup booked', body: `${r.code}: a courier is booked to collect your device. Open the app for the booking details.` }),
+  PICKUP_CREATED: (r, x) => ({ title: 'Download your pickup label', body: `${r.code}: ${x.courier || 'a courier'} is booked to collect your device. Download the label in the app and stick it on the box before the pickup.` }),
   READY_FOR_DELIVERY: (r, x) => x.returned
     ? { title: 'Your phone is being returned', body: `${r.code}: your phone is ready to ${r.fulfilment === 'SHOP_VISIT' ? 'collect from the shop' : 'go back to you'} (not repaired).` }
     : { title: 'Ready for delivery', body: `${r.code}: your device is ready${r.service_mode === 'PICKUP' ? ' to be delivered' : ' for pickup'}.` },

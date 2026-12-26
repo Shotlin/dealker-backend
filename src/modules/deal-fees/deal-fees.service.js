@@ -261,6 +261,13 @@ export const customerWaitGate = (table) => async (request, reply) => {
 /** Tell the waiting customer that the lead fee is in and they can continue. Never fails the payment. */
 export async function notifyUnlocked(chargeIds) {
   try {
+    // Demand: the seller has said yes, so the buying vendor is asked to pay
+    const { rows: demand } = await query(`SELECT deal_id FROM deal_charges WHERE id = ANY($1::uuid[]) AND section = 'DEMAND' AND lead_status <> 'DUE' AND cancelled_at IS NULL`, [chargeIds])
+    if (demand.length) await (await import('../b2b/demand-pay.js')).sellerConfirmed(demand.map((d) => d.deal_id))
+  } catch (err) {
+    logger.error({ err: err.message, chargeIds }, 'the buyer could not be told that the seller confirmed')
+  }
+  try {
     const { rows } = await query(
       `SELECT c.section, c.deal_id, COALESCE(sr.user_id, rr.user_id) AS user_id, c.deal_code
          FROM deal_charges c

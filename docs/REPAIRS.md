@@ -98,3 +98,29 @@ A phone that goes back **unrepaired** (customer declines the price → `ESTIMATE
 - Tracking: `returned`, `returnReason`, `closed` is now only `REJECTED`/`CANCELLED`. Return steps — pickup: Accepted · Picked Up · At Shop · Price Declined · Return Booked · Out for Return Delivery · Phone Returned; shop visit: … · Price Declined · Ready to Collect · Collected. Normal pickup flow gained an optional "Delivery Booked" step.
 - Customer can pay the inspection fee (`ESTIMATE_REJECTED`/`FAILED` are payable). Marketplace returns are **not** held for a refund of an advance (`money.refundable` stays visible to finance); admin-assigned repairs still require the refund first.
 - Extra problems declined at the final check (`recheck/respond DECLINE`): the repair finishes at the original price; the balance (total − advance) is payable in the app and must be paid before delivery. Tests: `repairs-return.integration.test.js`.
+
+## Courier charges and the customer's pickup label (migration 290)
+
+**Who pays** is decided per trip (pickup, delivery) by the rules in *Dashboard → Repair Service → Pickup & Delivery Charges → Rules*.
+Rules are checked top to bottom; the first active one that fits (kind of repair, repair price) is copied onto the repair when the customer
+books. No rule, or the main switch off (`repair_settings.courier_charges_enabled`, off by default) = Dealkr pays and nobody is charged.
+
+| Payer | Amount | When it is taken |
+|---|---|---|
+| Customer | fixed at booking, shown before they confirm, never raised | with the repair bill (`repair_requests.courier_charge`, **not** part of `approved_total`) |
+| Shop | set when Delhivery is booked (packed weight), or the fixed price | from its Dealkr wallet once the repair is finished; too little money = stays due, retried by the courier poller |
+| Dealkr | – | only the cost is recorded |
+
+- The customer's courier money is Dealkr's. The shop's payout, commission and invoice use the repair price only. If the shop collected it in cash,
+  it is taken from the shop's wallet at the end (`shop_owes`).
+- A shop that uses its own courier (Porter, own rider) pays that courier itself: a "shop pays" trip ends as `NOT_USED`, also when Delhivery was booked first but never collected it. The shop is debited only once Delhivery has scanned the parcel. A "customer pays" trip is still charged and stays with Dealkr.
+- A client that does not send `courierTotal` when choosing the offer (older apps) has not shown the charge, so that customer is not charged.
+- Live price = Delhivery `invoice/charges`. It is approximate, and Delhivery does not document a value for customer pickups (we send `ss=DTO`), so every live rule needs a backup price. We also price every parcel as Express (`md=E`) while the booking itself sets no mode. Compare one real parcel with the Delhivery wallet before relying on live prices; fixed prices are safe until then.
+
+**Endpoints:** customer `GET /repairs/:id/offers/:offerId/courier-quote`, `GET /repairs/:id/pickup-label.pdf`; shop `GET /manage/courier/repair/:id/charge`,
+`GET /manage/repairs/market/incoming/:id/courier-quote`; admin `/manage/repairs/config/courier-rules`, `GET /manage/repairs/courier-charges`, `POST …/courier-charges/:id/action`.
+
+**Pickup label:** ready for the customer from the pickup booking until the phone is collected (`pickupLabel` on the repair and in tracking). Delhivery bookings give
+Delhivery's own PDF; other couriers, or a missing Delhivery PDF, give a Dealkr label. The first download is recorded as a `PICKUP_LABEL` event, which the shop sees.
+
+Test: `tests/integration/repairs-courier-charges.integration.test.js`.

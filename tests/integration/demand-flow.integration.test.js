@@ -5,7 +5,7 @@
  *   npx vitest run tests/integration/demand-flow.integration.test.js
  * The target database must already be fully migrated.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { usedPhoneFields } from './imei-helper.js'
 import { recordImeis } from './imei-helper.js'
 import jwt from 'jsonwebtoken'
@@ -166,16 +166,34 @@ d('vendor demand flow (real database)', () => {
     await call(V.buyer, 'GET', `/requirements/${V.req.id}`)
   })
 
-  it('awarding creates direct orders: no wallet, no escrow, no commission, ready for the seller to pack', async () => {
+  it('both sides accepted: the buyer can pay at once, no commission on the order, and nothing ships before it is paid', async () => {
     const award = await call(V.buyer, 'POST', `/requirements/${V.req.id}/award`, { selections: [{ quoteId: V.quoteA.id, quantity: 6 }, { quoteId: V.quoteB.id, quantity: 14 }] })
     expect(award.status).toBe(200)
     V.orders = award.body.data
     expect((await call(V.sellerA, 'GET', '/demand/summary')).body.data.offers.accepted).toBe(1)
     const rows = (await q(`SELECT status, payment_status, direct, commission_amount, seller_payable, subtotal FROM b2b_orders WHERE requirement_id=$1`, [V.req.id])).rows
     expect(rows).toHaveLength(2)
-    expect(rows.every((o) => o.direct && o.status === 'PAID' && o.payment_status === 'UNPAID' && Number(o.commission_amount) === 0 && Number(o.seller_payable) === Number(o.subtotal))).toBe(true)
+    expect(rows.every((o) => o.direct && o.status === 'PENDING_PAYMENT' && o.payment_status === 'UNPAID' && Number(o.commission_amount) === 0 && Number(o.seller_payable) === Number(o.subtotal))).toBe(true)
     expect((await q(`SELECT status, quantity_awarded FROM b2b_requirements WHERE id=$1`, [V.req.id])).rows[0]).toMatchObject({ status: 'OPEN', quantity_awarded: 20 }) // 20 of 50 units bought
     expect((await q(`SELECT COUNT(*)::int n FROM settlement_ledger WHERE vendor_id=$1 AND reason_code='B2B_PURCHASE'`, [V.buyer.id])).rows[0].n).toBe(0)
+    const orderA = V.orders.find((o) => o.seller_vendor_id === V.sellerA.id)
+    const orderB = V.orders.find((o) => o.seller_vendor_id === V.sellerB.id)
+    expect((await call(V.sellerA, 'POST', `/orders/${orderA.id}/status`, { status: 'PACKED' })).status).toBe(409)       // not paid yet
+    expect((await call(V.buyer, 'GET', `/orders/${orderA.id}`)).body.data.seller.phone).toBeUndefined()
+    const work = async (v) => (await app.inject({ method: 'GET', url: '/api/v1/manage/pending-work', headers: hdr(v) })).json().data
+    expect((await work(V.buyer)).items.filter((x) => x.target === 'DEMAND_PAY')).toHaveLength(2)
+    expect((await work(V.buyer)).items[0]).toMatchObject({ tone: 'PAY', action: 'Pay now', id: V.req.id })
+
+    // seller B's order is one from before "pay first": running, without money held by Dealkr
+    await q(`UPDATE b2b_orders SET status='PAID', paid_at=NOW() WHERE id=$1`, [orderB.id])
+    expect((await call(V.buyer, 'POST', `/requirements/${V.req.id}/pay`, { method: 'WALLET' })).body).toMatchObject({ code: 'INSUFFICIENT_WALLET', required: 6 * 29400 })
+    await credit(V.buyer, 6 * 29400)
+    V.buyerBefore = await balance(V.buyer)
+    expect((await call(V.buyer, 'POST', `/requirements/${V.req.id}/pay`, { method: 'WALLET', partial: true })).status).toBe(200)   // "partial" is ignored: always in full
+    expect(await balance(V.buyer)).toBe(V.buyerBefore - 6 * 29400)
+    expect((await q(`SELECT status, payment_status, balance_due::float AS due FROM b2b_orders WHERE id=$1`, [orderA.id])).rows[0]).toEqual({ status: 'PAID', payment_status: 'ESCROW_HELD', due: 0 })
+    expect((await work(V.sellerA)).items.some((x) => x.target === 'DEMAND_ORDER' && x.id === orderA.id && x.action === 'Send it')).toBe(true)
+    expect((await call(V.buyer, 'GET', `/orders/${orderA.id}`)).body.data.seller.phone).toBeTruthy()
   })
 
   it('fulfilment: pickup needs a slot, courier needs an AWB; the buyer cannot confirm delivery without checking devices', async () => {
@@ -222,7 +240,7 @@ d('vendor demand flow (real database)', () => {
     expect((await q(`SELECT COUNT(*)::int n FROM b2b_order_devices WHERE order_id=$1`, [orderA.id])).rows[0].n).toBe(0) // nothing half-saved
   })
 
-  it('a price cut goes to the seller; accepting settles the amount; the buyer pays the seller directly (UPI) and the order completes', async () => {
+  it('a price cut goes to the seller; accepting pays the seller the agreed amount and gives the buyer the difference back', async () => {
     const orderA = V.orders.find((o) => o.seller_vendor_id === V.sellerA.id)
     const ok = (n) => ({ lineNo: n, result: 'OK' })
     const done = await call(V.buyer, 'POST', `/orders/${orderA.id}/qc`, { devices: [1, 2, 3, 4, 5].map(ok).concat([{ lineNo: 6, result: 'PRICE_CUT', price: 19000, note: 'Cracked screen, 30,000 → 19,000' }]) })
@@ -240,23 +258,16 @@ d('vendor demand flow (real database)', () => {
     const total = 5 * 29400 + 19000
     expect(dec.body.data).toMatchObject({ qcStatus: 'AGREED', finalAmount: total })
 
-    expect((await call(V.sellerA, 'PUT', `/orders/${orderA.id}/upi`, { upiId: 'bad upi' })).status).toBe(422)
-    expect((await call(V.sellerA, 'PUT', `/orders/${orderA.id}/upi`, { upiId: 'seller@okbank' })).status).toBe(200)
-    expect((await call(V.sellerA, 'POST', `/orders/${orderA.id}/pay-direct`, { method: 'UPI', reference: 'UTR123456' })).status).toBe(404) // only the buyer pays
-    expect((await call(V.buyer, 'POST', `/orders/${orderA.id}/pay-direct`, { method: 'UPI', reference: '12' })).status).toBe(422)
-    const sellerBefore = await balance(V.sellerA)
-    expect((await call(V.buyer, 'POST', `/orders/${orderA.id}/pay-direct`, { method: 'UPI', reference: 'UTR123456' })).status).toBe(200)
-    expect(await balance(V.sellerA)).toBe(sellerBefore) // Dealkr holds and moves no money
-    const o = (await q(`SELECT status, payment_status, direct_pay_method, direct_pay_reference, final_amount, released_amount, commission_amount FROM b2b_orders WHERE id=$1`, [orderA.id])).rows[0]
-    expect(o).toMatchObject({ status: 'COMPLETED', payment_status: 'RELEASED', direct_pay_method: 'UPI', direct_pay_reference: 'UTR123456' })
-    expect(Number(o.final_amount)).toBe(total)
-    expect(Number(o.released_amount)).toBe(total)
-    expect(Number(o.commission_amount)).toBe(0)
-    expect((await call(V.buyer, 'POST', `/orders/${orderA.id}/pay-direct`, { method: 'UPI', reference: 'UTR123456' })).status).toBe(409) // never twice
-    expect((await q(`SELECT title FROM notifications WHERE user_id=$1 ORDER BY created_at DESC LIMIT 1`, [V.sellerA.userId])).rows[0].title).toBe('Payment received')
+    const o = (await q(`SELECT status, payment_status, final_amount, released_amount, commission_amount FROM b2b_orders WHERE id=$1`, [orderA.id])).rows[0]
+    expect(o).toMatchObject({ status: 'COMPLETED', payment_status: 'RELEASED' })
+    expect([Number(o.final_amount), Number(o.released_amount), Number(o.commission_amount)]).toEqual([total, total, 0])
+    expect(await balance(V.buyer)).toBe(V.buyerBefore - total)                       // got 10,400 back
+    expect(Number((await q(`SELECT balance FROM wallets WHERE user_id=$1`, [V.sellerA.userId])).rows[0].balance)).toBe(total)
+    expect((await call(V.buyer, 'POST', `/orders/${orderA.id}/pay-direct`, { method: 'UPI', reference: 'UTR123456' })).body.code).toBe('ALREADY_PAID')
+    expect((await q(`SELECT title FROM notifications WHERE user_id=$1 ORDER BY created_at DESC LIMIT 1`, [V.sellerA.userId])).rows[0].title).toBe('Payment released')
   })
 
-  it('a declined price cut returns only that device; the rest is paid; a clean lot agrees straight away', async () => {
+  it('an order from before pay-first still works: declined device goes back, the buyer pays the seller directly', async () => {
     const orderB = V.orders.find((o) => o.seller_vendor_id === V.sellerB.id)
     const devs = Array.from({ length: 14 }, (_, i) => ({ lineNo: i + 1, result: 'OK' }))
     devs[0] = { lineNo: 1, result: 'PRICE_CUT', price: 20000, note: 'Dead pixels' }
@@ -271,15 +282,22 @@ d('vendor demand flow (real database)', () => {
     expect(fin.body.data.qcStatus).toBe('AGREED')
     expect(fin.body.data.finalAmount).toBe(11 * 29800 + 25000) // devices 1 and 2 go back
     expect(fin.body.data.devices.filter((d) => d.finalPrice == null).map((d) => d.lineNo)).toEqual([1, 2])
+    expect((await call(V.sellerB, 'PUT', `/orders/${orderB.id}/upi`, { upiId: 'bad upi' })).status).toBe(422)
+    expect((await call(V.sellerB, 'PUT', `/orders/${orderB.id}/upi`, { upiId: 'seller@okbank' })).status).toBe(200)
+    expect((await call(V.sellerB, 'POST', `/orders/${orderB.id}/pay-direct`, { method: 'UPI', reference: 'UTR123456' })).status).toBe(404) // only the buyer pays
+    expect((await call(V.buyer, 'POST', `/orders/${orderB.id}/pay-direct`, { method: 'UPI', reference: '12' })).status).toBe(422)
     expect((await call(V.buyer, 'POST', `/orders/${orderB.id}/pay-direct`, { method: 'CASH' })).status).toBe(200) // cash needs no reference
     expect((await q(`SELECT status FROM b2b_orders WHERE id=$1`, [orderB.id])).rows[0].status).toBe('COMPLETED')
   })
 
-  it('every device returned closes the order, nothing is paid and the units are open for offers again', async () => {
+  it('every device returned: the buyer gets everything back and the units are open for offers again', async () => {
     const r2 = (await post({ isUrgent: false, quantity: 2 })).body.data
     const stock = await mkListing(V.sellerA, { stock: 2 })
     const q1 = (await call(V.sellerA, 'POST', `/requirements/${r2.id}/quote`, { ...deviceOffer(stock, 2, 30000), condition: 'REFURBISHED' })).body.data
     const [o] = (await call(V.buyer, 'POST', `/requirements/${r2.id}/award`, { selections: [{ quoteId: q1.id, quantity: 2 }] })).body.data
+    await credit(V.buyer, 60000)
+    const before = await balance(V.buyer)
+    expect((await call(V.buyer, 'POST', `/requirements/${r2.id}/pay`, { method: 'WALLET' })).status).toBe(200)
     await q(`UPDATE b2b_orders SET invoice_file_path='x.pdf' WHERE id=$1`, [o.id])
     await call(V.sellerA, 'POST', `/orders/${o.id}/status`, { status: 'PACKED' })
     await labelsDone(q, o.id)
@@ -287,6 +305,8 @@ d('vendor demand flow (real database)', () => {
     const res = await call(V.buyer, 'POST', `/orders/${o.id}/qc`, { devices: [{ lineNo: 1, result: 'RETURN', note: 'Not the model' }, { lineNo: 2, result: 'RETURN', note: 'Locked' }] })
     expect(res.status).toBe(200)
     expect((await q(`SELECT status, qc_status, final_amount FROM b2b_orders WHERE id=$1`, [o.id])).rows[0]).toMatchObject({ status: 'CANCELLED', qc_status: 'AGREED' })
+    expect(await balance(V.buyer)).toBe(before)
+    expect((await q(`SELECT payment_status FROM b2b_orders WHERE id=$1`, [o.id])).rows[0].payment_status).toBe('REFUNDED')
     expect((await q(`SELECT status, quantity_awarded FROM b2b_requirements WHERE id=$1`, [r2.id])).rows[0]).toMatchObject({ status: 'OPEN', quantity_awarded: 0 })
     expect((await call(V.buyer, 'POST', `/orders/${o.id}/pay-direct`, { method: 'CASH' })).status).toBe(409)
   })
@@ -306,6 +326,37 @@ d('vendor demand flow (real database)', () => {
     expect((await q(`SELECT status, quantity_awarded FROM b2b_requirements WHERE id=$1`, [r3.id])).rows[0]).toMatchObject({ status: 'OPEN', quantity_awarded: 0 })
     expect((await q(`SELECT status FROM b2b_quotes WHERE id=$1`, [q1.id])).rows[0].status).toBe('WITHDRAWN')
     expect((await call(V.sellerA, 'POST', `/orders/${o.id}/cancel`, { reason: 'again' })).status).toBe(409)
+  })
+
+  it('cancelled after payment: refunded in full; never paid: closed after 48 hours, not after 45 minutes', async () => {
+    const units = await import('../../src/modules/listing-units/units.service.js')
+    const order = async () => {
+      const r = (await post({ isUrgent: false, quantity: 2 })).body.data
+      const stock = await mkListing(V.sellerA, { stock: 2 })
+      const quote = (await call(V.sellerA, 'POST', `/requirements/${r.id}/quote`, { ...deviceOffer(stock, 2, 30000), condition: 'REFURBISHED' })).body.data
+      return { r, o: (await call(V.buyer, 'POST', `/requirements/${r.id}/award`, { selections: [{ quoteId: quote.id, quantity: 2 }] })).body.data[0] }
+    }
+    const a = await order()
+    await credit(V.buyer, 60000)
+    const before = await balance(V.buyer)
+    await call(V.buyer, 'POST', `/requirements/${a.r.id}/pay`, { method: 'WALLET' })
+    expect((await call(V.sellerA, 'POST', `/orders/${a.o.id}/cancel`, { reason: 'Sold in store' })).body.data.refunded).toBe(60000)
+    expect(await balance(V.buyer)).toBe(before)
+
+    const b = await order()
+    const status = async () => (await q(`SELECT status FROM b2b_orders WHERE id=$1`, [b.o.id])).rows[0].status
+    await q(`UPDATE listing_units SET reserved_at = NOW() - INTERVAL '3 hours' WHERE b2b_order_id=$1`, [b.o.id])
+    await q(`UPDATE b2b_orders SET payable_at = NOW() - INTERVAL '3 hours' WHERE id=$1`, [b.o.id])
+    vi.setSystemTime(Date.now() + 120000); await units.releaseStale()
+    expect(await status()).toBe('PENDING_PAYMENT')
+    const { remindUnpaid } = await import('../../src/modules/b2b/demand-pay.js')
+    await remindUnpaid(); await remindUnpaid()                                       // one reminder, not two
+    expect((await q(`SELECT pay_reminders FROM b2b_orders WHERE id=$1`, [b.o.id])).rows[0].pay_reminders).toBe(1)
+    await q(`UPDATE b2b_orders SET payable_at = NOW() - INTERVAL '49 hours' WHERE id=$1`, [b.o.id])
+    vi.setSystemTime(Date.now() + 240000); await units.releaseStale()
+    vi.useRealTimers()
+    expect(await status()).toBe('CANCELLED')
+    expect((await q(`SELECT status, quantity_awarded FROM b2b_requirements WHERE id=$1`, [b.r.id])).rows[0]).toEqual({ status: 'OPEN', quantity_awarded: 0 })
   })
 
   it('the dashboard sees demand: funnel, top models and requests nobody answered', async () => {

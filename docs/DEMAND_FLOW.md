@@ -13,6 +13,21 @@ requirement OPEN ──offers──▶ award (split quantity) ──▶ order PE
                                                 └─ short / wrong ─▶ DISPUTED ──admin──▶ release | partial | refund
 ```
 
+## Pay first (since 2026-12-26, migration 291)
+
+Vendor-to-vendor demand deals (`b2b_orders.direct`) are paid as soon as both sides said yes, not after the device check:
+
+1. Buyer accepts an offer → order `PENDING_PAYMENT`. The seller's offer is its yes. When the Demand lead fee is on, the seller's yes is **paying that fee**; until then the order is `locked` and cannot be paid (`409 SELLER_NOT_CONFIRMED`).
+2. The buyer is told "Seller confirmed. Pay now" (`B2B_PAY_NOW`) and pays in full by Razorpay or wallet. Dealkr holds it (`ESCROW_HELD`). A Checkout pays exactly the orders it started with (`b2b_razorpay_orders.order_ids`).
+3. Seller packs and ships. Buyer checks every device (OK / lower price / return); the seller answers lower prices.
+4. By itself: the seller gets the agreed amount in its wallet, the buyer gets the difference back the way it paid. All devices returned = full refund.
+
+Not paid: reminders after 1 and 24 hours, closed after 48 hours (unless the seller already paid its lead fee; then only the seller closes it).
+Contacts: the seller sees the buyer's phone after its lead fee or the payment; the buyer sees the seller's after paying.
+Orders from before this change have no `payment_id` and still finish with `pay-direct` after the check. No commission on the order itself: the Demand fee section charges it.
+
+`GET /api/v1/manage/pending-work` lists what waits for a vendor (dues first). The app shows it on top of the home page and as a pop-up on opening.
+
 ## What a requirement carries
 `product_name, brand, storage, quantity_needed, target_price (+ target_price_max), condition_pref (ANY|NEW|USED_OR_REFURBISHED), min_battery_health, display_pref (ANY|ORIGINAL|GRADE_AB), fulfilment_pref (ANY|PICKUP|DELIVERY), is_urgent, delivery_city/pincode, required_by, response_deadline, description`.
 `model_key` (derived: lower-case name without storage and brand words) powers matching and the catalogue thumbnail. Tags are computed: **URGENT** (flag, or needed within 3 days) and **BULK** (20+ units).

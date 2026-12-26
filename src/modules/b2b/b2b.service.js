@@ -5,6 +5,8 @@ import { moveLedgerToWallet, pullWalletToLedger, holdState } from '../vendor-wal
 import { createCharge, reconcileDeal } from '../deal-fees/deal-fees.service.js'
 import { redactContacts } from '../../utils/contact-redact.js'
 import { HIDDEN_BUYER, cleanOrderText, cleanRequirement, demandFeesOn, lockedOrders, maskRequirements, orderLeadFee, orderLock } from './demand-lock.js'
+import { NOT_CONFIRMED, payableOnly } from './demand-pay.js'
+import { pingVendors } from '../../utils/vendor-live.js'
 import { assertImeisRecorded } from '../order-labels/device-ids.js'
 import { assertLabelsDownloaded } from '../order-labels/order-labels.service.js'
 import { assertPackingProof } from '../packing-proofs/packing-proofs.service.js'
@@ -66,6 +68,7 @@ async function advances(db, orders) {
   }
   for (const o of orders) {
     const sub = Number(o.subtotal)
+    if (o.direct) { out.set(o.id, sub); continue }   // a demand deal is always paid in full
     const adv = lineAdvance(rules.get(o.quote_id), sub, Number(o.quantity))
     out.set(o.id, adv > 0 && adv < sub ? adv : sub)
   }
@@ -145,6 +148,8 @@ async function commit(client) {
   const items = client.__push
   client.__push = null
   if (items?.length) setImmediate(() => { pushVendors(items).catch(() => {}) })
+  // the banner inside the open app (the inbox row and the push are already taken care of)
+  for (const { vendorIds, title, body, data } of items || []) pingVendors(vendorIds, { kind: 'b2b', title, body, data })
 }
 
 export async function commissionFor(sellerVendorId, client = { query }, { categoryId = null, productId = null } = {}) {
@@ -396,12 +401,45 @@ function deviceView(e, saved) {
   }
 }
 
+const NOT_CONFIRMED_YET = () => err(409, 'The seller has not confirmed yet. We tell you as soon as you can pay.', 'SELLER_NOT_CONFIRMED')
+const paidText = (o, r) => (o.direct
+  ? `${o.order_number}: the buyer paid ${inr(o.subtotal)}. Dealkr holds it. Pack the devices and create the pickup.`
+  : `Payment for ${r.product_name} is secured in escrow — please pack and dispatch`)
+
+/** A paid demand deal is settled: the seller gets the agreed amount, the buyer gets back what was lowered or returned. */
+async function releaseHeld(client, o, total, actor) {
+  const back = round2(Number(o.subtotal) - total)
+  if (back > 0) {
+    const p = (await client.query(`SELECT method, reference FROM b2b_payments WHERE id=$1`, [o.payment_id])).rows[0]
+    const key = `b2b:${o.id}:REFUND:qc`
+    if (p?.method === 'RAZORPAY') await refundOnline(p.reference, back, key)
+    else if (p?.method === 'WALLET') {
+      await lockSettlement(client, o.buyer_vendor_id)
+      await ledgerEntry(client, o.buyer_vendor_id, back, { reasonCode: 'B2B_REFUND', reason: `Refund after the device check · ${o.order_number}`, referenceId: o.id, key })
+    }
+  }
+  const key = `b2b:${o.id}:GROSS`
+  await lockSettlement(client, o.seller_vendor_id)
+  if (!(await client.query(`SELECT 1 FROM settlement_ledger WHERE idempotency_key=$1`, [key])).rows[0]) {
+    const balance = round2(await ledgerBalance(client, o.seller_vendor_id) + total)
+    await client.query(`INSERT INTO settlement_ledger (vendor_id, entry_type, amount, balance_after, reason, idempotency_key) VALUES ($1,'GROSS_SALES',$2,$3,$4,$5)`,
+      [o.seller_vendor_id, total, balance, `Demand order ${o.order_number}`, key])
+    await moveLedgerToWallet(client, o.seller_vendor_id, total, { key: `b2b:${o.id}`, sourceId: o.id, description: `Demand order ${o.order_number}`, orderRef: o.order_number })
+  }
+  await client.query(`UPDATE b2b_orders SET status='COMPLETED', payment_status='RELEASED', released_at=NOW(), released_amount=$2, seller_payable=$2, updated_at=NOW() WHERE id=$1`, [o.id, total])
+  await event(client, o.requirement_id, o.id, 'RELEASED', actor, `${inr(total)} paid to the seller${back > 0 ? `, ${inr(back)} returned to the buyer` : ''}`)
+  await notifyVendors(client, [o.seller_vendor_id], 'Payment released', `${inr(total)} for ${o.order_number} was added to your wallet`, { orderId: o.id, kind: 'B2B_RELEASED' })
+  await notifyVendors(client, [o.buyer_vendor_id].filter(Boolean), 'Order complete', back > 0 ? `${o.order_number}: ${inr(back)} is refunded to you.` : `${o.order_number}: the seller has been paid.`, { orderId: o.id, kind: 'B2B_COMPLETED' })
+  await finishRequirementIfDone(client, o.requirement_id)
+}
+
 /** Every price is settled: fix the amount to pay. Nothing left to buy → the order closes and the devices go back. */
 async function agree(client, o, actor) {
   const sum = (await client.query(`SELECT COALESCE(SUM(final_price),0) AS total, COUNT(*) FILTER (WHERE final_price IS NOT NULL) AS kept FROM b2b_order_devices WHERE order_id=$1`, [o.id])).rows[0]
   const total = round2(Number(sum.total))
   if (Number(sum.kept) === 0) {
-    await client.query(`UPDATE b2b_orders SET status='CANCELLED', qc_status='AGREED', final_amount=0, payment_status='UNPAID', cancel_reason='Every device was returned after the check', updated_at=NOW() WHERE id=$1`, [o.id])
+    await client.query(`UPDATE b2b_orders SET status='CANCELLED', qc_status='AGREED', final_amount=0, payment_status=$2, cancel_reason='Every device was returned after the check', updated_at=NOW() WHERE id=$1`, [o.id, o.payment_id ? 'REFUNDED' : 'UNPAID'])
+    const refunded = o.payment_id ? await refundBuyer(client, o, o.quantity, 'qc') : 0
     await releaseForOrder(client, o.id)
     // Nothing was bought: the offer is withdrawn and the buyer's units are open for new offers again.
     await client.query(
@@ -411,11 +449,12 @@ async function agree(client, o, actor) {
       `UPDATE b2b_requirements SET quantity_awarded = GREATEST(0, quantity_awarded - $2), status = CASE WHEN status IN ('AWARDED','IN_FULFILMENT') THEN 'OPEN' ELSE status END,
               response_deadline = GREATEST(response_deadline, NOW() + interval '48 hours'), updated_at = NOW() WHERE id = $1`, [o.requirement_id, o.quantity])
     await event(client, o.requirement_id, o.id, 'ORDER_CANCELLED', actor, 'Every device was returned to the seller after the check')
-    await notifyVendors(client, [o.seller_vendor_id, o.buyer_vendor_id].filter(Boolean), 'Order closed', `${o.order_number}: every device goes back to the seller. Nothing is to be paid.`, { orderId: o.id, kind: 'B2B_CANCELLED' })
+    await notifyVendors(client, [o.seller_vendor_id, o.buyer_vendor_id].filter(Boolean), 'Order closed', `${o.order_number}: every device goes back to the seller. ${refunded ? `${inr(refunded)} is refunded to the buyer.` : 'Nothing is to be paid.'}`, { orderId: o.id, kind: 'B2B_CANCELLED' })
     return
   }
   await client.query(`UPDATE b2b_orders SET qc_status='AGREED', final_amount=$2, updated_at=NOW() WHERE id=$1`, [o.id, total])
   await event(client, o.requirement_id, o.id, 'PRICE_AGREED', actor, `Final price ${inr(total)}`)
+  if (o.payment_id) return releaseHeld(client, o, total, actor)
   await notifyVendors(client, [o.buyer_vendor_id, o.seller_vendor_id].filter(Boolean), 'Price agreed', `${o.order_number}: the final price is ${inr(total)}. The buyer now pays the seller directly.`, { orderId: o.id, kind: 'B2B_PRICE_AGREED' })
 }
 
@@ -657,17 +696,20 @@ export const b2b = {
     const ids = [...new Set((requirementIds || []).map(String).filter((i) => UUID_RE.test(i)))]
     if (!ids.length || ids.length > 25) throw err(400, 'Choose the orders you want to pay for', 'VALIDATION_ERROR')
     const { rows } = await query(
-      `SELECT r.id, r.requirement_number, r.buyer_vendor_id, COALESCE(SUM(o.subtotal), 0) AS due, COUNT(o.id)::int AS n
+      `SELECT r.id, r.requirement_number, r.buyer_vendor_id, COALESCE(SUM(o.subtotal) FILTER (WHERE NOT ${NOT_CONFIRMED('o')}), 0) AS due,
+              COUNT(o.id) FILTER (WHERE NOT ${NOT_CONFIRMED('o')})::int AS n, COUNT(o.id)::int AS pending,
+              array_agg(o.id ORDER BY o.id) FILTER (WHERE o.id IS NOT NULL AND NOT ${NOT_CONFIRMED('o')}) AS order_ids
          FROM b2b_requirements r LEFT JOIN b2b_orders o ON o.requirement_id = r.id AND o.status = 'PENDING_PAYMENT'
         WHERE r.id = ANY($1) GROUP BY r.id`, [ids])
     if (rows.length !== ids.length) throw err(404, 'Order not found', 'NOT_FOUND')
     for (const r of rows) {
       if (r.buyer_vendor_id !== actor.vendorId) throw err(403, 'Only the buyer can pay', 'FORBIDDEN')
-      if (!r.n) throw err(409, `Nothing to pay for ${r.requirement_number}`, 'NOTHING_TO_PAY')
+      if (!r.n) throw r.pending ? NOT_CONFIRMED_YET() : err(409, `Nothing to pay for ${r.requirement_number}`, 'NOTHING_TO_PAY')
     }
+    const orderIds = rows.flatMap((r) => r.order_ids || []).sort()
     let amount = round2(rows.reduce((sum, r) => sum + Number(r.due), 0))
     if (partial) {
-      const pend = (await query(`SELECT * FROM b2b_orders WHERE requirement_id = ANY($1) AND status = 'PENDING_PAYMENT'`, [ids])).rows
+      const pend = (await query(`SELECT * FROM b2b_orders WHERE id = ANY($1) AND status = 'PENDING_PAYMENT'`, [orderIds])).rows
       const adv = await advances({ query }, pend)
       amount = round2([...adv.values()].reduce((a, b) => a + b, 0))
     }
@@ -678,7 +720,7 @@ export const b2b = {
     }
     const open = (await query(
       `SELECT * FROM b2b_razorpay_orders WHERE vendor_id = $1 AND status = 'CREATED' AND partial = $4 AND amount = $2
-          AND requirement_ids @> $3::uuid[] AND requirement_ids <@ $3::uuid[] ORDER BY created_at DESC LIMIT 1`, [actor.vendorId, amount, ids, !!partial])).rows[0]
+          AND requirement_ids @> $3::uuid[] AND requirement_ids <@ $3::uuid[] AND order_ids = $5::uuid[] ORDER BY created_at DESC LIMIT 1`, [actor.vendorId, amount, ids, !!partial, orderIds])).rows[0]
     let order = open
     if (!order) {
       let rzp
@@ -692,8 +734,8 @@ export const b2b = {
         throw err(502, 'Could not start the payment. Please try again.', 'PAYMENTS_UNAVAILABLE')
       }
       order = (await query(
-        `INSERT INTO b2b_razorpay_orders (vendor_id, razorpay_order_id, amount, requirement_ids, partial) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-        [actor.vendorId, rzp.id, amount, ids, !!partial])).rows[0]
+        `INSERT INTO b2b_razorpay_orders (vendor_id, razorpay_order_id, amount, requirement_ids, partial, order_ids) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [actor.vendorId, rzp.id, amount, ids, !!partial, orderIds])).rows[0]
     }
     return {
       keyId: getRazorpayKeyId(), orderId: order.razorpay_order_id, amount: paise(amount), amountRupees: amount, currency: 'INR',
@@ -776,7 +818,7 @@ export const b2b = {
       if (o.status === 'PAID') { await client.query('ROLLBACK'); return { skipped: true } }
       const reqs = (await client.query(`SELECT * FROM b2b_requirements WHERE id = ANY($1) ORDER BY id FOR UPDATE`, [o.requirement_ids])).rows
       const due = (await client.query(
-        `SELECT * FROM b2b_orders WHERE requirement_id = ANY($1) AND status = 'PENDING_PAYMENT' ORDER BY id FOR UPDATE`, [o.requirement_ids])).rows
+        `SELECT * FROM b2b_orders WHERE requirement_id = ANY($1) AND status = 'PENDING_PAYMENT' AND ($2::uuid[] IS NULL OR id = ANY($2)) ORDER BY id FOR UPDATE`, [o.requirement_ids, o.order_ids])).rows
       const adv = o.partial ? await advances(client, due) : null
       const owe = (x) => (adv ? adv.get(x.id) : Number(x.subtotal))
       const total = round2(due.reduce((sum, x) => sum + owe(x), 0))
@@ -789,6 +831,7 @@ export const b2b = {
       } else {
         for (const r of reqs) {
           const mine = due.filter((x) => x.requirement_id === r.id)
+          if (!mine.length) continue
           const amount = round2(mine.reduce((sum, x) => sum + owe(x), 0))
           const p = (await client.query(
             `INSERT INTO b2b_payments (requirement_id, payer_vendor_id, amount, method, reference) VALUES ($1,$2,$3,'RAZORPAY',$4) RETURNING *`,
@@ -801,8 +844,7 @@ export const b2b = {
           }
           if (r.status === 'AWARDED') await client.query(`UPDATE b2b_requirements SET status='IN_FULFILMENT', updated_at=NOW() WHERE id=$1`, [r.id])
           await event(client, r.id, null, 'PAID', actor, `${inr(amount)}${o.partial ? ' advance' : ''} paid with Razorpay and held in escrow for ${mine.length} order(s)`)
-          await notifyVendors(client, mine.map((x) => x.seller_vendor_id), 'Payment received',
-            `Payment for ${r.product_name} is secured in escrow — please pack and dispatch`, { requirementId: r.id, kind: 'B2B_PAID' })
+          for (const x of mine) await notifyVendors(client, [x.seller_vendor_id], 'Payment received', paidText(x, r), { requirementId: r.id, orderId: x.id, kind: 'B2B_PAID' })
         }
         await client.query(`UPDATE b2b_razorpay_orders SET status = 'PAID', razorpay_payment_id = $2, paid_at = NOW(), updated_at = NOW() WHERE id = $1`, [o.id, paymentId])
         logger.info({ rzpOrderId, source, requirements: reqs.length }, 'B2B Razorpay payment settled')
@@ -896,7 +938,7 @@ export const b2b = {
                 COALESCE(SUM((SELECT COUNT(*) FROM b2b_quotes q WHERE q.requirement_id = r.id AND q.status = 'SUBMITTED' AND r.status = 'OPEN')), 0)::int AS offers_waiting
            FROM b2b_requirements r WHERE buyer_vendor_id = $1`, [vendorId]),
       query(
-        `SELECT COUNT(*) FILTER (WHERE buyer_vendor_id = $1 AND status = 'PENDING_PAYMENT')::int AS to_pay,
+        `SELECT COUNT(*) FILTER (WHERE buyer_vendor_id = $1 AND status = 'PENDING_PAYMENT' AND NOT ${NOT_CONFIRMED('b2b_orders')})::int AS to_pay,
                 COUNT(*) FILTER (WHERE buyer_vendor_id = $1 AND status IN ('DISPATCHED','DELIVERED'))::int AS to_receive,
                 COUNT(*) FILTER (WHERE buyer_vendor_id = $1 AND status = ANY($2))::int AS buying_active,
                 COUNT(*) FILTER (WHERE seller_vendor_id = $1 AND status IN ('PAID','PACKED'))::int AS to_dispatch,
@@ -1174,7 +1216,7 @@ export const b2b = {
         const o = (await client.query(
           `INSERT INTO b2b_orders (order_number, requirement_id, quote_id, buyer_vendor_id, seller_vendor_id, quantity, unit_price, subtotal, commission_percent, commission_amount, seller_payable, device_prices,
                                    direct, status, payment_status, paid_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, CASE WHEN $13 THEN 'PAID' ELSE 'PENDING_PAYMENT' END, 'UNPAID', CASE WHEN $13 THEN NOW() END) RETURNING *`,
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, 'PENDING_PAYMENT', 'UNPAID', NULL) RETURNING *`,
           [`B2BO-${on}`, requirementId, q.id, r.buyer_vendor_id, q.seller_vendor_id, qty, unitPrice, subtotal, pct, comm, round2(subtotal - comm), devices && JSON.stringify(devices), direct])).rows[0]
         if (q.unit_nos) {
           const selected = devices ? devices.map((device) => device.unit_no) : q.unit_nos.slice(q.quantity_awarded, q.quantity_awarded + qty)
@@ -1188,13 +1230,16 @@ export const b2b = {
         // Demand deal: the chosen seller owes the lead fee before it sees the buyer (nothing while the switch is off).
         const charge = direct ? await createCharge(client, { section: 'DEMAND', dealId: o.id, vendorId: q.seller_vendor_id, code: o.order_number, title: `${qty} × ${r.product_name}`, amount: subtotal }) : null
         const fee = charge?.lead_status === 'DUE' ? Number(charge.lead_fee) : 0
+        // Both sides have said yes: the buyer can pay now. With a lead fee the seller's yes is paying it (see demand-pay.sellerConfirmed).
+        if (direct && !fee) await client.query(`UPDATE b2b_orders SET payable_at = NOW() WHERE id = $1`, [o.id])
         await event(client, requirementId, o.id, 'AWARDED', actor, `${qty} × from ${q.seller_name} for ${inr(subtotal)}`)
-        await notifyVendors(client, [q.seller_vendor_id], 'Offer accepted', fee ? `${qty} × ${r.product_name} — pay the ${inr(fee)} lead fee under Dealkr Fees to see the buyer and continue.` : direct ? `${qty} × ${r.product_name} — pack it and create the pickup. The buyer pays you directly after checking every device.` : `${qty} × ${r.product_name} — waiting for the buyer's payment`, { requirementId, orderId: o.id, kind: 'B2B_AWARDED' })
+        await notifyVendors(client, [q.seller_vendor_id], 'Offer accepted', fee ? `${qty} × ${r.product_name}. Pay the ${inr(fee)} lead fee to accept. The buyer is then asked to pay.` : `${qty} × ${r.product_name}. The buyer is asked to pay now. We tell you when to pack it.`, { requirementId, orderId: o.id, kind: 'B2B_AWARDED' })
+        if (direct && !fee) await notifyVendors(client, [r.buyer_vendor_id], 'Pay now to confirm', `${o.order_number}: pay ${inr(subtotal)} for ${qty} × ${r.product_name}. The seller sends it after you pay.`, { requirementId, orderId: o.id, kind: 'B2B_PAY_NOW' }, { push: false })
         created.push(o)
       }
       const newAwarded = r.quantity_awarded + total
       const full = newAwarded >= r.quantity_needed
-      await client.query(`UPDATE b2b_requirements SET quantity_awarded=$2, status=$3, updated_at=NOW() WHERE id=$1`, [requirementId, newAwarded, full ? (direct ? 'IN_FULFILMENT' : 'AWARDED') : 'OPEN'])
+      await client.query(`UPDATE b2b_requirements SET quantity_awarded=$2, status=$3, updated_at=NOW() WHERE id=$1`, [requirementId, newAwarded, full ? 'AWARDED' : 'OPEN'])
       if (full) await client.query(`UPDATE b2b_quotes SET status='NOT_SELECTED', updated_at=NOW() WHERE requirement_id=$1 AND quantity_awarded=0 AND status='SUBMITTED'`, [requirementId])
       await commit(client)
       return created
@@ -1217,8 +1262,8 @@ export const b2b = {
       const r = (await client.query(`SELECT * FROM b2b_requirements WHERE id=$1 FOR UPDATE`, [requirementId])).rows[0]
       if (!r) throw err(404, 'Requirement not found', 'NOT_FOUND')
       if (!actor.isAdmin && r.buyer_vendor_id !== actor.vendorId) throw err(403, 'Only the buyer can pay', 'FORBIDDEN')
-      const orders = (await client.query(`SELECT * FROM b2b_orders WHERE requirement_id=$1 AND status='PENDING_PAYMENT' FOR UPDATE`, [requirementId])).rows
-      if (!orders.length) throw err(409, 'Nothing to pay for this requirement', 'NOTHING_TO_PAY')
+      const { orders, waiting } = await payableOnly((await client.query(`SELECT * FROM b2b_orders WHERE requirement_id=$1 AND status='PENDING_PAYMENT' FOR UPDATE`, [requirementId])).rows)
+      if (!orders.length) throw waiting ? NOT_CONFIRMED_YET() : err(409, 'Nothing to pay for this requirement', 'NOTHING_TO_PAY')
       const adv = partial ? await advances(client, orders) : null
       const owe = (o) => (adv ? adv.get(o.id) : Number(o.subtotal))
       const amount = round2(orders.reduce((s, o) => s + owe(o), 0))
@@ -1250,7 +1295,7 @@ export const b2b = {
       if (partial) for (const o of orders) await client.query(`UPDATE b2b_orders SET advance_amount=$2, balance_due=$3 WHERE id=$1`, [o.id, owe(o), round2(Number(o.subtotal) - owe(o))])
       if (r.status === 'AWARDED') await client.query(`UPDATE b2b_requirements SET status='IN_FULFILMENT', updated_at=NOW() WHERE id=$1`, [requirementId])
       await event(client, requirementId, null, 'PAID', actor, `${inr(amount)}${partial ? ' advance' : ''} held in escrow for ${orders.length} order(s)`)
-      await notifyVendors(client, orders.map((o) => o.seller_vendor_id), 'Payment received', `Payment for ${r.product_name} is secured in escrow — please pack and dispatch`, { requirementId, kind: 'B2B_PAID' })
+      for (const o of orders) await notifyVendors(client, [o.seller_vendor_id], 'Payment received', paidText(o, r), { requirementId, orderId: o.id, kind: 'B2B_PAID' })
       await commit(client)
       return { ...p, amount, orders: orders.map((o) => o.id) }
     } catch (x) { await client.query('ROLLBACK').catch(() => {}); throw x } finally { client.release() }
@@ -1305,11 +1350,11 @@ export const b2b = {
       await client.query('BEGIN')
       const o = (await client.query(`SELECT * FROM b2b_orders WHERE id=$1 FOR UPDATE`, [orderId])).rows[0]
       if (!o || (!actor.isAdmin && o.seller_vendor_id !== vendorId)) throw err(404, 'Order not found', 'NOT_FOUND')
-      if (!['PAID', 'PACKED'].includes(o.status)) throw err(409, o.status === 'PENDING_PAYMENT' ? 'This order is not paid yet' : 'It is too late to cancel — the order has been dispatched', 'INVALID_TRANSITION')
+      if (!['PAID', 'PACKED'].includes(o.status) && !(o.direct && o.status === 'PENDING_PAYMENT')) throw err(409, o.status === 'PENDING_PAYMENT' ? 'This order is not paid yet' : 'It is too late to cancel — the order has been dispatched', 'INVALID_TRANSITION')
       const r = (await client.query(`SELECT * FROM b2b_requirements WHERE id=$1 FOR UPDATE`, [o.requirement_id])).rows[0]
-      // A direct order has taken no money yet, so there is nothing to refund.
-      const refunded = o.direct ? 0 : await refundBuyer(client, o, o.quantity, 'cancel')
-      await client.query(`UPDATE b2b_orders SET status='CANCELLED', payment_status=$3, cancel_reason=$2, released_amount=0, updated_at=NOW() WHERE id=$1`, [orderId, reason.trim(), o.direct ? 'UNPAID' : 'REFUNDED'])
+      // Nothing to refund when the buyer has not paid through Dealkr (yet).
+      const refunded = await refundBuyer(client, o, o.quantity, 'cancel')
+      await client.query(`UPDATE b2b_orders SET status='CANCELLED', payment_status=$3, cancel_reason=$2, released_amount=0, updated_at=NOW() WHERE id=$1`, [orderId, reason.trim(), o.payment_id ? 'REFUNDED' : 'UNPAID'])
       await releaseForOrder(client, orderId)
       // The seller failed to deliver: the offer is withdrawn unless another order on the same offer is still alive.
       await client.query(
@@ -1643,7 +1688,7 @@ export const b2b = {
       const o = (await client.query(`SELECT * FROM b2b_orders WHERE id=$1 FOR UPDATE`, [orderId])).rows[0]
       if (!o || (!actor.isAdmin && o.buyer_vendor_id !== actor.vendorId)) throw err(404, 'Order not found', 'NOT_FOUND')
       if (!o.direct || o.qc_status !== 'AGREED') throw err(409, 'Check the devices and agree the price first', 'INVALID_TRANSITION')
-      if (o.status === 'COMPLETED') throw err(409, 'This order is already paid', 'ALREADY_PAID')
+      if (o.status === 'COMPLETED' || o.payment_id) throw err(409, 'This order is already paid', 'ALREADY_PAID')
       if (!(Number(o.final_amount) > 0)) throw err(409, 'There is nothing to pay for this order', 'NOTHING_TO_PAY')
       await client.query(
         `UPDATE b2b_orders SET status='COMPLETED', payment_status='RELEASED', direct_pay_method=$2, direct_pay_reference=$3, direct_paid_at=NOW(),
@@ -1725,6 +1770,7 @@ export const b2b = {
     const fees = !viewer.isAdmin && await demandFeesOn()
     const locked = fees ? Boolean(await orderLock(o)) : false
     const paid = !locked && !['PENDING_PAYMENT', 'CANCELLED'].includes(o.status)
+    const leadFee = isSeller ? await orderLeadFee(o) : null
     const events = (await query(
       `SELECT type, actor_label, note, created_at FROM b2b_events
         WHERE requirement_id=$1 AND (order_id=$2 OR (order_id IS NULL AND type IN ('POSTED','PAID'))) ORDER BY created_at`, [o.requirement_id, orderId])).rows
@@ -1741,9 +1787,10 @@ export const b2b = {
       order: { ...stripInvoicePath(locked ? { ...cleanOrderText(o), seller_upi: null, direct_pay_reference: null } : o), unit_price: n(o.unit_price), subtotal: n(o.subtotal), commission_percent: n(o.commission_percent), commission_amount: n(o.commission_amount), seller_payable: n(o.seller_payable), released_amount: n(o.released_amount), advance_amount: n(o.advance_amount), balance_due: n(o.balance_due) },
       requirement: locked ? { ...cleanRequirement(num(r)), ...(isSeller ? { buyer_name: HIDDEN_BUYER } : {}) } : num(r),
       seller: { name: seller?.name, ...(paid && !isSeller ? { phone: seller?.phone, city: seller?.city, pincode: seller?.pincode, address: seller?.address } : { city: seller?.city }) },
-      buyer: buyer ? { name: locked && isSeller ? HIDDEN_BUYER : buyer.name, ...(paid && !isBuyer ? { phone: buyer.phone } : {}) } : { name: 'Dealkr' },
+      // a seller that paid its lead fee may call the buyer even before the buyer has paid
+      buyer: buyer ? { name: locked && isSeller ? HIDDEN_BUYER : buyer.name, ...((paid || leadFee?.status === 'PAID') && !isBuyer ? { phone: buyer.phone } : {}) } : { name: 'Dealkr' },
       locked,
-      leadFee: isSeller ? await orderLeadFee(o) : null,
+      leadFee,
       payment: payment ? { ...payment, amount: Number(payment.amount) } : null,
       events: fees ? events.map((e) => ({ ...e, note: redactContacts(e.note) })) : events,
       viewer: { isBuyer: Boolean(isBuyer), isSeller: Boolean(isSeller), isAdmin: Boolean(viewer.isAdmin) },

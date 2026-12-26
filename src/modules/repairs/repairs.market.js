@@ -23,6 +23,7 @@ import { logger } from '../../config/logger.js'
 import { haversineKm } from '../../utils/distance.js'
 import { advanceFor, computeQuote, money, TABS } from './repairs.engine.js'
 import { notifyRepair } from './repairs.notify.js'
+import { planSelection, saveSelection } from './repairs.courier.js'
 import { pingVendors } from '../../utils/vendor-live.js'
 import { attachmentPreview, cleanAttachments, viewAttachments } from '../../utils/chat-attachments.js'
 import {
@@ -578,6 +579,9 @@ export async function selectOffer(actor, requestId, offerId, input = {}) {
     address = [a.address_line1, a.address_line2, a.landmark, a.city, a.state, a.pincode].filter(Boolean).join(', ')
   }
 
+  // Who pays the courier, and how much: worked out before the transaction because Delhivery is asked for its price.
+  const courierPlan = fulfilment === 'PICKUP_DELIVERY' ? await planSelection(actor, requestId, offerId, { addressId: input.addressId, pickupAddress: address, courierTotal: input.courierTotal }) : null
+
   const chosen = await tx(async (client) => {
     const r = await lock(client, requestId, actor)
     if (r.flow !== 'MARKETPLACE') throw new RepairError('INVALID_STATE', 'This request does not use quotes', 409)
@@ -605,6 +609,7 @@ export async function selectOffer(actor, requestId, offerId, input = {}) {
       pickup_slot: slot, appointment_at: appointment,
     }, { offerId, vendorId: o.vendor_id, total: Number(o.total), fulfilment })
     await chargeShop(client, r, o.vendor_id, { total: o.total, lines: o.lines })
+    await saveSelection(client, requestId, courierPlan)
     if (slot) await addEvent(client, requestId, 'PICKUP_SCHEDULED', 'Pickup scheduled', actor, { meta: { slot: slot.toISOString() } })
     if (appointment) await addEvent(client, requestId, 'APPOINTMENT_BOOKED', 'Shop appointment booked', actor, { meta: { at: appointment.toISOString() } })
     return { vendorId: o.vendor_id, vendorName: o.vendor_name, total: Number(o.total), code: r.code, customer: String(r.customer_name || 'Customer').trim().split(/\s+/)[0] }
@@ -696,8 +701,8 @@ export const createPickup = (actor, id, input = {}) => tx(async (client) => {
   if (when) await patch(client, id, { pickup_slot: when })
   await addEvent(client, id, 'PICKUP_CREATED', 'Pickup created', actor, { meta })
   await patch(client, id, {})
-  return true
-}).then((fresh) => { if (fresh) notifyRepair('PICKUP_CREATED', id); return getManage(actor, id) })
+  return { courier: meta.courier }
+}).then((fresh) => { if (fresh) notifyRepair('PICKUP_CREATED', id, fresh); return getManage(actor, id) })
 
 /**
  * The shop books the courier that takes the phone back to the customer — after a repair, or (returned = true) when the
@@ -882,6 +887,7 @@ export async function tracking(actor, requestId) {
     serviceCenter: v[0] && !(actor.kind === 'CUSTOMER' && r.awaitingVendor) ? { id: r.serviceCenterId, name: v[0].name, phone: actor.kind === 'CUSTOMER' && await lockedCharge(requestId, r.serviceCenterId) ? null : v[0].phone, technician: r.technician } : null,
     steps,
     amount: { approvedTotal: r.money.approvedTotal, amountPaid: r.money.amountPaid, amountDue: r.money.amountDue },
+    pickupLabel: r.pickupLabel, courierCharges: r.courierCharges ?? null,
     warrantyUntil: r.warrantyUntil, rating: r.rating,
   }
 }
