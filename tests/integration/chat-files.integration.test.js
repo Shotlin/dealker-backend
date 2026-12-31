@@ -21,7 +21,11 @@ realDb('chat files are private', () => {
     fs.writeFileSync(path.join(UPLOAD_DIR, 'chat-test', 'a.pdf'), '%PDF-1.4 test')
     publicUrl = `${PUBLIC_BASE}/chat-test/a.pdf`
   })
-  afterAll(async () => { await app?.close() })
+  afterAll(async () => {
+    const { UPLOAD_DIR } = await import('../../src/modules/uploads/local-uploads.routes.js')
+    fs.rmSync(path.join(UPLOAD_DIR, 'chat-test'), { recursive: true, force: true })
+    await app?.close()
+  })
 
   it('moves an upload out of public storage and serves it only by signed link', async () => {
     const [stored] = await files.protectAttachments([{ url: publicUrl, name: 'a.pdf', type: 'FILE' }])
