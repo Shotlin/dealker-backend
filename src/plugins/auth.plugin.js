@@ -1,3 +1,4 @@
+import { isRevoked } from '../utils/token-revocation.js'
 import fp from 'fastify-plugin'
 import fjwt from '@fastify/jwt'
 import cookie from '@fastify/cookie'
@@ -43,6 +44,14 @@ async function authPlugin(fastify) {
           success: false,
           message: 'Unauthorized — invalid token payload',
           code: ERROR_CODES.UNAUTHORIZED,
+        })
+      }
+
+      if (await isRevoked(request)) {
+        return reply.code(401).send({
+          success: false,
+          message: 'Session has been logged out',
+          code: ERROR_CODES.SESSION_INVALID,
         })
       }
 

@@ -1,3 +1,4 @@
+import { requestSerializer } from "./utils/log-redact.js";
 import { fileURLToPath } from "node:url";
 import Fastify from "fastify";
 import { env } from "./config/env.js";
@@ -17,6 +18,7 @@ export const buildApp = async () => {
   const app = Fastify({
     logger: {
       level: env.LOG_LEVEL,
+      serializers: { req: requestSerializer },
       ...(env.LOG_PRETTY && {
         transport: {
           target: "pino-pretty",
@@ -28,7 +30,7 @@ export const buildApp = async () => {
         },
       }),
     },
-    trustProxy: true,
+    trustProxy: env.TRUST_PROXY_HOPS,
     ajv: {
       customOptions: {
         removeAdditional: "all",
@@ -107,6 +109,14 @@ export const buildApp = async () => {
   // Users — fully implemented
   await app.register(import("./modules/users/users.routes.js"), {
     prefix: "/api/v1/users",
+  });
+
+  // Consent, data summary, nominee and privacy requests (DPDP)
+  await app.register(async (i) => i.register((await import("./modules/privacy/privacy.routes.js")).privacyRoutes), {
+    prefix: "/api/v1/privacy",
+  });
+  await app.register(async (i) => i.register((await import("./modules/privacy/privacy.routes.js")).adminPrivacyRoutes), {
+    prefix: "/api/v1/admin/privacy",
   });
 
   // Categories — fully implemented

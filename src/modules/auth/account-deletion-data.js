@@ -31,6 +31,9 @@ const DELETE_BY_USER = [
   ['referral_codes', 'user_id'],
   ['support_tickets', 'user_id'],
   ['order_notes', 'author_id'],
+  // consent_records stay: they are the proof of what was agreed, and hold no name or phone.
+  ['privacy_nominees', 'user_id'],
+  ['privacy_requests', 'user_id'],
 ]
 
 const SELL = 'SELECT id FROM sell_requests WHERE user_id = $1 OR (user_id IS NULL AND customer_phone = $2)'

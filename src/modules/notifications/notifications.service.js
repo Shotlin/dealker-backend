@@ -1,3 +1,4 @@
+import { marketingOptOuts } from '../privacy/privacy.service.js'
 import { sendPush } from '../../utils/pushNotification.js'
 import { logger } from '../../config/logger.js'
 import { resolveAlertProfile } from '../../utils/alert-profiles.js'
@@ -23,7 +24,7 @@ export class NotificationsService {
     }
 
     if (notification.user_id !== userId) {
-      throw new Error('Not authorized to modify this notification')
+      throw Object.assign(new Error('Not authorized to modify this notification'), { statusCode: 404 })
     }
 
     return await this.repository.markAsRead(notificationId)
@@ -50,7 +51,7 @@ export class NotificationsService {
     }
 
     if (notification.user_id !== userId) {
-      throw new Error('Not authorized to delete this notification')
+      throw Object.assign(new Error('Not authorized to delete this notification'), { statusCode: 404 })
     }
 
     return await this.repository.deleteNotification(notificationId)
@@ -85,7 +86,8 @@ export class NotificationsService {
   // `app` picks which FreshCuts app's device(s) get the PUSH: 'customer'
   // (default — every existing caller is customer-facing), 'vendor' for the
   // vendor app. The in-app row and Socket.IO emit are per-user and unchanged.
-  async sendNotification(userId, { title, body, type = 'general', data = {}, channelId, sound, app = 'customer' }) {
+  async sendNotification(userId, { title, body, type = 'general', data = {}, channelId, sound, app = 'customer', marketing = false }) {
+    if (marketing && (await marketingOptOuts([userId])).size) return null
     // Order-lifecycle events (customer-order-event.helper.js's output,
     // type:'ORDER_STATUS' + data.timelineType) go through the admin-
     // configurable settings (migration 144) before anything else happens:

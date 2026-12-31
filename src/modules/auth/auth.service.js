@@ -1,3 +1,4 @@
+import { clearOtpGuesses, reserveOtpSend, takeOtpGuess } from '../../utils/otp-guard.js'
 import { generateOTP, storeOTP, verifyOTP } from '../../utils/otp.js'
 import { resolveSmsConfig, sendSmsOtp, verifySmsOtp } from '../../utils/sms.js'
 import { getRuntime, refreshRuntime } from '../sms-settings/sms-settings.runtime.js'
@@ -108,6 +109,7 @@ export class AuthService {
 
     // Real SMS (2Factor.in) when it is set up: dashboard "SMS OTP" page first, legacy env vars as a fallback.
     if (await resolveSmsConfig()) {
+      const giveBack = await reserveOtpSend(phone)
       const smsResult = await sendSmsOtp(phone)
       if (smsResult.success) {
         await redis.set(
@@ -116,9 +118,11 @@ export class AuthService {
           'EX',
           env.OTP_EXPIRY_SECONDS
         )
+        await clearOtpGuesses(otpKey)
         logger.info({ phone: phone.slice(-4) }, 'OTP sent via 2Factor SMS')
         return { smsOtp: true }  // Flag: tell controller not to return OTP
       }
+      await giveBack()
       logger.error({ phone: phone.slice(-4) }, '2Factor SMS failed')
       if (env.NODE_ENV === 'production') {
         // Never pretend a code was sent: tell the person to try again (a 4xx so the app shows the message).
@@ -176,10 +180,14 @@ export class AuthService {
     let otpValid = false
     await refreshRuntime()
 
+    const tooMany = { success: false, message: 'Too many wrong attempts. Please try again later with a new OTP.' }
+
     if (this._isDemoOtpPhone(phone)) {
+      if (!(await takeOtpGuess(otpKey))) return tooMany
       if (`${otp || ''}`.trim() !== env.DEMO_OTP_CODE) {
         return { success: false, message: 'Invalid OTP' }
       }
+      await clearOtpGuesses(otpKey)
       otpValid = true
       await redis.del(`${SMS_SESSION_PREFIX}${otpKey}`)
       logger.info({ phone: phone.slice(-4) }, 'Demo OTP verified')
@@ -189,8 +197,13 @@ export class AuthService {
     const sessionId = otpValid ? null : await redis.get(`${SMS_SESSION_PREFIX}${otpKey}`)
 
     if (sessionId) {
+      if (!(await takeOtpGuess(otpKey))) {
+        await redis.del(`${SMS_SESSION_PREFIX}${otpKey}`)
+        return tooMany
+      }
       const smsResult = await verifySmsOtp(sessionId, otp)
       if (smsResult.success) {
+        await clearOtpGuesses(otpKey)
         otpValid = true
         await redis.del(`${SMS_SESSION_PREFIX}${otpKey}`)
       } else {

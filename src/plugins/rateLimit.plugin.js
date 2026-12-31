@@ -4,29 +4,18 @@ import { env } from '../config/env.js'
 import { redis } from '../config/redis.js'
 
 /**
- * Default rate-limit key: the real client IP (behind Cloudflare / nginx).
+ * Default rate-limit key: the client IP. `request.ip` comes from Fastify's `trustProxy`
+ * (the hop nginx added). Never read CF-Connecting-IP / X-Forwarded-For here: any caller can write them.
  */
 export function clientIpKey(request) {
-  const cfConnectingIp = request.headers['cf-connecting-ip']
-  if (typeof cfConnectingIp === 'string' && cfConnectingIp.trim()) {
-    return cfConnectingIp.trim()
-  }
-
-  const xRealIp = request.headers['x-real-ip']
-  if (typeof xRealIp === 'string' && xRealIp.trim()) {
-    return xRealIp.trim()
-  }
-
-  const forwardedFor = request.headers['x-forwarded-for']
-  if (typeof forwardedFor === 'string' && forwardedFor.trim()) {
-    return forwardedFor.split(',')[0].trim()
-  }
-
   return request.ip
 }
 
+/** Never throttled: payment provider callbacks and health checks. */
+export const isExempt = (request) => /^\/(health|api\/v1\/payments\/webhook|api\/webhook\/shipping\/)/.test(request.url)
+
 /**
- * Redis-backed rate limiting for routes that opt in via `config.rateLimit`.
+ * Redis-backed rate limiting: a general ceiling on every route; `config.rateLimit` sets a tighter one.
  */
 async function rateLimitPlugin(fastify) {
   if (!env.RATE_LIMIT_ENABLED) {
@@ -35,11 +24,12 @@ async function rateLimitPlugin(fastify) {
   }
 
   await fastify.register(rateLimit, {
-    global: false,
+    global: true,
+    allowList: isExempt,
     redis,
     hook: 'onRequest',
     nameSpace: 'bakaloo:ratelimit:',
-    max: env.RATE_LIMIT_MAX,
+    max: env.RATE_LIMIT_GLOBAL_MAX,
     timeWindow: env.RATE_LIMIT_WINDOW,
     skipOnError: true,
     keyGenerator: clientIpKey,

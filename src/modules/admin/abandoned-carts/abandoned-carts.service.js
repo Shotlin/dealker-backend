@@ -79,11 +79,14 @@ export class AdminAbandonedCartsService {
     const vars = buildTemplateVars(episode, extraVars)
     const notifService = new NotificationsService(new NotificationsRepository(), fastify)
     const notification = await notifService.sendNotification(episode.user.id, {
+      marketing: true,
       title: renderTemplate(title, vars),
       body: renderTemplate(body, vars),
       type: 'abandoned_cart',
       ...target(episode, { abandonedCartId: id, imageUrl: imageUrl || null }, deepLink),
     })
+
+    if (!notification) return fail('This customer turned offers off', 'MARKETING_OPTED_OUT')
 
     await repo.recordNotification(id, { notificationId: notification.id, sentBy: adminUserId })
     return { success: true, notificationId: notification.id }
@@ -206,11 +209,13 @@ export class AdminAbandonedCartsService {
     const vars = buildTemplateVars(episode, extraVars)
     const notifService = new NotificationsService(new NotificationsRepository(), fastify)
     const notification = await notifService.sendNotification(episode.user.id, {
+      marketing: true,
       title: renderTemplate(payload.title, vars),
       body: renderTemplate(payload.body, vars),
       type: 'abandoned_cart',
       ...target(episode, { abandonedCartId: id, couponCode: extraVars?.code ?? null }, payload.deepLink),
     })
+    if (!notification) return fail('This customer turned offers off', 'MARKETING_OPTED_OUT')
     await repo.recordNotification(id, { notificationId: notification.id, sentBy: adminUserId })
     return { success: true, notificationId: notification.id }
   }

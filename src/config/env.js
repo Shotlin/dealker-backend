@@ -63,6 +63,10 @@ const envSchema = z.object({
   OTP_MAX_ATTEMPTS: z.coerce.number().default(5),
   OTP_LOCKOUT_SECONDS: z.coerce.number().default(1800),
   OTP_LENGTH: z.coerce.number().default(6),
+  // Per phone: how many real OTPs a day (IST), the wait between two, and how long wrong guesses are counted.
+  OTP_DAILY_SEND_LIMIT: z.coerce.number().int().min(1).default(3),
+  OTP_RESEND_COOLDOWN_SECONDS: z.coerce.number().int().min(0).default(30),
+  OTP_GUESS_WINDOW_SECONDS: z.coerce.number().int().min(60).default(900),
   ALLOW_DEMO_OTP: booleanFromEnv.default(false),
   // Comma-separated list of 10-digit phones that bypass real SMS delivery
   // (used for App Store / Play Store reviewer demo accounts).
@@ -92,6 +96,12 @@ const envSchema = z.object({
   RATE_LIMIT_ENABLED: booleanFromEnv.default(true),
   RATE_LIMIT_MAX: z.coerce.number().default(100),
   RATE_LIMIT_WINDOW: z.coerce.number().default(60000),
+  // Ceiling for every route without its own limit, per client IP per window. Kept high: many mobile users share one IP.
+  RATE_LIMIT_GLOBAL_MAX: z.coerce.number().int().min(100).default(1200),
+  // Reverse proxies in front of the API (nginx = 1). Only that many X-Forwarded-For hops are believed.
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).default(1),
+  // Extra host suffixes allowed by CORS (comma separated, e.g. "example.com"). CORS_ORIGINS is the normal list.
+  CORS_ALLOWED_SUFFIXES: z.string().default(''),
   OTP_RATE_LIMIT_MAX: z.coerce.number().default(5),
   OTP_RATE_LIMIT_WINDOW: z.coerce.number().default(300000),
 
@@ -141,6 +151,8 @@ const envSchema = z.object({
   //      (design §17.3).
   MULTI_VENDOR_PRODUCT_APPROVAL: booleanFromEnv.default(false),
 
+  // Version of the published privacy policy. Raise it to ask everyone to accept again.
+  PRIVACY_POLICY_VERSION: z.string().default('2026-12-31'),
   // 2Factor.in SMS OTP
   TWO_FACTOR_API_KEY: z.string().optional(),
   // Template name registered on 2Factor.in dashboard.

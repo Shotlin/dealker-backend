@@ -1,3 +1,4 @@
+import { revokeAccessToken } from '../../utils/token-revocation.js'
 import { success, error } from '../../utils/apiResponse.js'
 import { env } from '../../config/env.js'
 
@@ -150,6 +151,7 @@ export class AuthController {
    * POST /logout
    */
   async logout(request, reply) {
+    await revokeAccessToken(request)
     await this.service.logout(request.user.id, request.user.role)
 
     reply.clearCookie('refreshToken', { path: '/api/v1/auth' })

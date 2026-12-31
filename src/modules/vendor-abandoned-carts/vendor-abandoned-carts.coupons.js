@@ -148,12 +148,13 @@ export async function sendCoupon(vendorId, id, input = {}, { userId, fastify } =
 
   try {
     const notif = await new NotificationsService(new NotificationsRepository(), fastify).sendNotification(ep.user_id, {
+      marketing: true,
       title: `${off} ${line.product_name}`,
       body: `${shop} sent you a one-time coupon ${coupon.code}. Use it on ${line.product_name} in your cart before ${fmtDate(validUntil)}.`,
       type: 'coupon',
       data: { deepLink: '/cart', couponCode: coupon.code, priceMode: ep.price_mode, vendorId, source: 'vendor' },
     })
-    await query(`UPDATE abandoned_cart_vendor_coupons SET notification_id = $2 WHERE id = $1`, [rows[0].id, notif.id])
+    await query(`UPDATE abandoned_cart_vendor_coupons SET notification_id = $2 WHERE id = $1`, [rows[0].id, notif?.id ?? null])
   } catch {
     // The coupon exists and is in the shopper's list, but nothing was pushed: undo so the vendor is not charged a slot.
     await query(`DELETE FROM abandoned_cart_vendor_coupons WHERE id = $1`, [rows[0].id]).catch(() => {})

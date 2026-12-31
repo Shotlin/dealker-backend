@@ -30,20 +30,13 @@ async function corsPlugin(fastify) {
   const origins = expandLoopbackOrigins(configuredOrigins)
   const allowSet = new Set(origins)
 
-  // Existing production domain families are always allowed regardless of env
-  // config, so they are not blocked by a missing CORS_ORIGINS entry after a
-  // deploy. Matches:
-  //   - bakaloo.in and any subdomain (www, api, dash, etc.)
-  //   - shotlin.in and any subdomain
-  //   - *.vercel.app preview/production deployments
-  const allowedHostSuffixes = ['bakaloo.in', 'shotlin.in', 'vercel.app']
-  const allowedProductionOrigins = new Set(['https://dash.fc.opslin.com'])
+  // Only what is configured. A wildcard like *.vercel.app would let anybody's site call the API with credentials.
+  const allowedHostSuffixes = `${env.CORS_ALLOWED_SUFFIXES || ''}`.split(',').map((h) => h.trim()).filter(Boolean)
 
   function isOriginAllowed(origin) {
     // Non-browser requests (curl, server-to-server) send no Origin header.
     if (!origin) return true
     if (allowSet.has(origin)) return true
-    if (allowedProductionOrigins.has(origin)) return true
     try {
       const { hostname, protocol } = new URL(origin)
       if (protocol !== 'https:' && protocol !== 'http:') return false
@@ -74,8 +67,10 @@ async function corsPlugin(fastify) {
       'X-Role-Scope',
       'X-Warehouse-Scope',
       'X-Storefront-Token',
+      // The website asks for its theme with the last ETag.
+      'If-None-Match',
     ],
-    exposedHeaders: ['X-Total-Count', 'X-Total-Pages'],
+    exposedHeaders: ['X-Total-Count', 'X-Total-Pages', 'ETag', 'X-RateLimit-Reset'],
     maxAge: 86400,
   })
 }

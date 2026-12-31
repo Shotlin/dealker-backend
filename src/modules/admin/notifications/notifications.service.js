@@ -1,3 +1,4 @@
+import { marketingOptOuts } from '../../privacy/privacy.service.js'
 import { AdminNotificationsRepository } from './notifications.repository.js'
 import { logAdminActivity } from '../../../utils/activityLogger.js'
 import { logger } from '../../../config/logger.js'
@@ -110,7 +111,10 @@ export class AdminNotificationsService {
     // even for a user whose device never got a valid push token (see
     // repository doc comment). Best-effort: a failure here must not skip
     // the push attempt below.
-    const allTargetUserIds = await repo.getTargetUserIds(segment, segmentValue)
+    // Campaigns are offers: leave out everyone who said no to them.
+    const everyone = await repo.getTargetUserIds(segment, segmentValue)
+    const optedOut = await marketingOptOuts(everyone)
+    const allTargetUserIds = everyone.filter((id) => !optedOut.has(id))
     // Vendor campaigns are push-only: the vendor app has no notification
     // inbox, and a vendor who is also a customer (same phone) must not see
     // a vendor announcement in their customer Notification tab.
@@ -125,7 +129,8 @@ export class AdminNotificationsService {
       }
     }
 
-    const targets = await repo.getTargetUsersWithTokens(segment, segmentValue)
+    const withTokens = await repo.getTargetUsersWithTokens(segment, segmentValue)
+    const targets = withTokens.filter((t) => !optedOut.has(t.user_id ?? t.id))
     if (!targets.length) {
       await repo.updateCampaignStatus(campaignId, 'SENT', {
         sentCount: 0,

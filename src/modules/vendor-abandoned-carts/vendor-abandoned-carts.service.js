@@ -254,13 +254,14 @@ export async function remind(vendorId, id, input = {}, { userId, fastify }) {
 
   try {
     const notif = await new NotificationsService(new NotificationsRepository(), fastify).sendNotification(ep.user_id, {
+      marketing: true,
       title: chosen.title,
       body: chosen.body,
       type: 'abandoned_cart',
       app: ep.price_mode === 'wholesale' ? 'vendor' : 'customer',
       data: { deepLink: ep.price_mode === 'wholesale' ? '/wholesale/cart' : '/cart', priceMode: ep.price_mode, vendorId, source: 'vendor' },
     })
-    await query(`UPDATE abandoned_cart_vendor_reminders SET notification_id = $2 WHERE id = $1`, [reminderId, notif.id])
+    await query(`UPDATE abandoned_cart_vendor_reminders SET notification_id = $2 WHERE id = $1`, [reminderId, notif?.id ?? null])
     await query(
       `INSERT INTO abandoned_cart_events (abandoned_cart_id, event_type, actor_type, actor_id, metadata) VALUES ($1,'VENDOR_REMINDER_SENT','VENDOR',$2,$3)`,
       [id, userId || null, JSON.stringify({ vendorId, template: templateKey, productIds: items.map((i) => i.product_id) })])
