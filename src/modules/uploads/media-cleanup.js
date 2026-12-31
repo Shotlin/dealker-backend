@@ -16,6 +16,7 @@ import { getClient, query } from '../../config/database.js'
 import { cloudinary, extractCloudinaryAssetInfo } from '../../config/cloudinary.js'
 import { UPLOAD_DIR, PUBLIC_BASE } from './local-uploads.routes.js'
 import { evidencePath } from '../sell-requests/evidence-storage.js'
+import { chatFilePath } from '../../utils/chat-files.js'
 
 const EVERY_MS = 60_000
 const BATCH = 50
@@ -95,6 +96,12 @@ async function removeOne(url) {
 }
 
 async function removePrivateEvidence(key, source) {
+  if (source === 'chat.attachment') {
+    await fs.promises.unlink(chatFilePath(key)).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    return 'deleted'
+  }
   if (!['sell_request_media.storage_key', 'repair_media.storage_key'].includes(source)) {
     throw new Error('Unsupported private media source')
   }

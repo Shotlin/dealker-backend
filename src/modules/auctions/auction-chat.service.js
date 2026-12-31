@@ -11,6 +11,7 @@ import { query } from '../../config/database.js'
 import { pingVendors } from '../../utils/vendor-live.js'
 import { AuctionError, notifyUser } from './auction.shared.js'
 import { attachmentPreview, cleanAttachments, viewAttachments } from '../../utils/chat-attachments.js'
+import { protectAttachments } from '../../utils/chat-files.js'
 
 const OPEN = ['SOLD'] // only once the winner has paid
 
@@ -45,7 +46,7 @@ export async function sendChat(actor, auctionId, input = {}) {
   const shown = body || attachmentPreview(files)
   const { rows: c } = await query('SELECT COUNT(*)::int AS n FROM auction_messages WHERE auction_id = $1 AND buyer_id = $2', [a.id, a.winner_id])
   if (c[0].n >= 500) throw new AuctionError('RATE_LIMITED', 'This chat is full', 429)
-  const { rows } = await query('INSERT INTO auction_messages (auction_id, buyer_id, sender_role, sender_id, body, attachments) VALUES ($1,$2,$3,$4,$5,$6::jsonb) RETURNING *', [a.id, a.winner_id, role, actor.userId, body, JSON.stringify(files)])
+  const { rows } = await query('INSERT INTO auction_messages (auction_id, buyer_id, sender_role, sender_id, body, attachments) VALUES ($1,$2,$3,$4,$5,$6::jsonb) RETURNING *', [a.id, a.winner_id, role, actor.userId, body, JSON.stringify(await protectAttachments(files))])
   if (role === 'SELLER') notifyUser(a.winner_id, { title: 'Message from the seller', body: shown.slice(0, 80), data: { type: 'AUCTION_CHAT', auctionId: a.id } })
   else if (a.vendor_id) pingVendors([a.vendor_id], { kind: 'chat', title: 'New message from the buyer', body: shown.slice(0, 80), data: { auctionId: a.id }, push: true })
   return view(rows[0], role)

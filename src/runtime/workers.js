@@ -100,6 +100,8 @@ export async function startWorkerRuntime() {
   startSubscriptionSweeper()
   const { startEvidenceCleanup } = await import('../workers/evidence-cleanup.worker.js')
   startEvidenceCleanup()
+  const { startDataRetention } = await import('../workers/data-retention.worker.js')
+  startDataRetention()
 
   // Promo campaigns — starts/ends scheduled discounts and sections on time.
   const { startPromoCampaignWorker } = await import('../workers/promo-campaign.worker.js')

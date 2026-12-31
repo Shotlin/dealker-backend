@@ -1,3 +1,4 @@
+import { openAttachments } from '../../utils/chat-links.js'
 import { query, getClient } from '../../config/database.js'
 import { orderOverview } from '../order-overview/order-overview.service.js'
 import { returnStep, STEP_LABEL } from './return-steps.js'
@@ -132,7 +133,7 @@ export const refundCaseService = {
       messages: msgRows.filter((m) => m.ticket_id === t.id).map((m) => ({
         id: m.id, from: m.sender_type,
         name: m.sender_type === 'CUSTOMER' ? (t.channel === 'VENDOR_APP' ? `${t.owner_name || 'Seller'} (seller)` : r.customer_name) : m.sender_type === 'SYSTEM' ? 'Dealkr' : m.sender_name,
-        body: m.body, internal: m.is_internal, attachments: Array.isArray(m.attachments) ? m.attachments : [], at: m.created_at,
+        body: m.body, internal: m.is_internal, attachments: openAttachments(m.attachments), at: m.created_at,
       })),
     }))
 

@@ -56,6 +56,20 @@ export async function scrubAccountData(query, user, vendorIds, purge) {
   await query(`DELETE FROM address_shop_distances WHERE user_id = $1 OR address_id IN (SELECT id FROM addresses WHERE user_id = $1)`, id)
   await query(`DELETE FROM procurement_comments WHERE user_id = $1`, id)
 
+  // Private chat files of the messages removed below.
+  for (const [table, where, params] of [
+    ['support_messages', 'sender_id = $1', id],
+    ['sell_request_messages', `sender_user_id = $1 OR request_id IN (SELECT id FROM sell_requests WHERE user_id = $1 OR (user_id IS NULL AND customer_phone = $2))`, contact],
+    ['repair_messages', `sender_id = $1 OR request_id IN (${REPAIR})`, contact],
+    ['auction_messages', 'buyer_id = $1 OR sender_id = $1', id],
+  ]) {
+    await query(`
+      INSERT INTO media_deletion_queue (url, source, private_storage)
+        SELECT substr(a->>'url', 9), 'chat.attachment', true
+          FROM ${table} m, jsonb_array_elements(CASE WHEN jsonb_typeof(m.attachments) = 'array' THEN m.attachments ELSE '[]'::jsonb END) a
+         WHERE (${where}) AND a->>'url' LIKE 'private:%'
+    `, params)
+  }
   await query(`DELETE FROM support_messages WHERE sender_id = $1`, id)
   await query(`DELETE FROM ticket_comments WHERE user_id = $1`, id)
   await query(`UPDATE sell_requests SET user_id = $1 WHERE user_id IS NULL AND customer_phone = $2`, contact)

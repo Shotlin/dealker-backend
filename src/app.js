@@ -1,3 +1,4 @@
+import { trustProxyHops } from './plugins/trust-proxy.js'
 import { requestSerializer } from "./utils/log-redact.js";
 import { fileURLToPath } from "node:url";
 import Fastify from "fastify";
@@ -30,7 +31,7 @@ export const buildApp = async () => {
         },
       }),
     },
-    trustProxy: env.TRUST_PROXY_HOPS,
+    trustProxy: trustProxyHops(env.TRUST_PROXY_HOPS),
     ajv: {
       customOptions: {
         removeAdditional: "all",
@@ -186,6 +187,8 @@ export const buildApp = async () => {
   await app.register(async (i) => i.register((await import("./modules/sell-requests/sell-requests.routes.js")).sellEvidenceFileRoutes), {
     prefix: "/api/v1/media",
   });
+  // Chat attachments (private; signed, expiring links only)
+  await app.register(import("./modules/uploads/chat-files.routes.js"), { prefix: "/api/v1/media" });
   // Purchase invoices of devices (private; signed, expiring links only)
   await app.register(async (i) => i.register((await import("./modules/device-invoices/device-invoices.routes.js")).deviceInvoiceFileRoutes), {
     prefix: "/api/v1/media",

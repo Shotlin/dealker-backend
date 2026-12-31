@@ -8,6 +8,7 @@
  *
  * @module modules/disputes/disputes.service
  */
+import { openAttachments } from '../../utils/chat-links.js'
 import { returnStep, STEP_LABEL } from '../refund-requests/return-steps.js'
 import { query } from '../../config/database.js'
 
@@ -197,7 +198,7 @@ async function tickets(ids) {
     raised_at: t.created_at, amount: null,
     customer: { name: t.name, phone: t.phone },
     vendors: (byVendor[t.id] || []).map(vendorRef),
-    customer_says: (byMsg[t.id] || []).slice(-3).map((m) => ({ text: m.body, label: null, evidence: m.attachments || [], at: m.created_at })),
+    customer_says: (byMsg[t.id] || []).slice(-3).map((m) => ({ text: m.body, label: null, evidence: openAttachments(m.attachments), at: m.created_at })),
     vendor_says: [],
   }))
 }

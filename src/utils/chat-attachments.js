@@ -1,4 +1,5 @@
 import { env } from '../config/env.js'
+import { openAttachments } from './chat-links.js'
 
 /**
  * Photos and files that ride along with a chat message (sale, repair, auction).
@@ -46,4 +47,4 @@ export function attachmentPreview(files) {
 }
 
 /** Attachments column → API shape (always an array). */
-export const viewAttachments = (v) => (Array.isArray(v) ? v : [])
+export const viewAttachments = (v) => openAttachments(v)

@@ -26,6 +26,7 @@ import { notifyRepair } from './repairs.notify.js'
 import { planSelection, saveSelection } from './repairs.courier.js'
 import { pingVendors } from '../../utils/vendor-live.js'
 import { attachmentPreview, cleanAttachments, viewAttachments } from '../../utils/chat-attachments.js'
+import { protectAttachments } from '../../utils/chat-files.js'
 import {
   CATEGORIES, PROBLEMS, RepairError, addEvent, amountDue, chargeShop, getManage, getSettings, lock, moveTo, num, patch, text, tx,
 } from './repairs.service.js'
@@ -1184,7 +1185,7 @@ export async function sendMessage(actor, requestId, input = {}) {
   const shown = body || attachmentPreview(files)
   const { rows: c } = await query('SELECT COUNT(*)::int AS n FROM repair_messages WHERE request_id = $1', [requestId])
   if (c[0].n >= 500) throw new RepairError('RATE_LIMITED', 'This chat is full', 429)
-  const { rows } = await query(`INSERT INTO repair_messages (request_id, sender_role, sender_id, body, attachments) VALUES ($1,$2,$3,$4,$5::jsonb) RETURNING *`, [requestId, role, actor.userId, body, JSON.stringify(files)])
+  const { rows } = await query(`INSERT INTO repair_messages (request_id, sender_role, sender_id, body, attachments) VALUES ($1,$2,$3,$4,$5::jsonb) RETURNING *`, [requestId, role, actor.userId, body, JSON.stringify(await protectAttachments(files))])
   if (role === 'CUSTOMER' && request.serviceCenterId) pingVendors([request.serviceCenterId], { kind: 'chat', title: 'New repair message', body: shown.slice(0, 80), data: { requestId }, push: true })
   if (role === 'VENDOR') notifyRepair('MESSAGE', requestId, { preview: shown.slice(0, 80) })
   return msgView(rows[0], role)

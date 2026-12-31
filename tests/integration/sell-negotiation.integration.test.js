@@ -227,7 +227,10 @@ d('sell negotiation', () => {
       expect(v.status, JSON.stringify(v.body)).toBe(200)
       const c = await call('POST', `${S}/${id}/threads/${T.buyA.vendorId}/messages`, T.cust, { body: '', attachments: [{ url: pdfUrl, name: 'bill.pdf', type: 'FILE' }] })
       expect(c.status, JSON.stringify(c.body)).toBe(200)
-      expect(c.data.messages.at(-1).attachments[0]).toMatchObject({ url: pdfUrl, type: 'FILE' })
+      const sent = c.data.messages.at(-1).attachments[0]
+      expect(sent.type).toBe('FILE')
+      // The public upload is taken private: readers get a signed link instead.
+      expect(sent.url).toMatch(/\/api\/v1\/media\/chat\/.+\.pdf\?exp=\d+&sig=/)
     })
     it('keeps other customers and unrelated buyers out', async () => {
       expect((await call('GET', `${S}/${id}/threads`, T.other)).status).toBe(404)

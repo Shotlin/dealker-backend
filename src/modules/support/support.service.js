@@ -1,3 +1,4 @@
+import { openAttachments, protectAttachments } from '../../utils/chat-files.js'
 import { query, getClient } from '../../config/database.js'
 import { getSocketEmitter } from '../../plugins/socket-emitter.js'
 import { pingVendors } from '../../utils/vendor-live.js'
@@ -286,7 +287,7 @@ export const supportService = {
 
   // ── Messages ─────────────────────────────────────────────────────────
   async addMessage(id, { body, attachments = [], internal = false, sender }) {
-    const files = Array.isArray(attachments) ? attachments.slice(0, 5) : []
+    const files = await protectAttachments(Array.isArray(attachments) ? attachments.slice(0, 5) : [])
     const text = String(body || '').trim()
     if (!text && !files.length) throw httpError(400, 'Message is empty', 'VALIDATION_ERROR')
     const shown = text || (files.length === 1 ? (files[0].type === 'IMAGE' ? '📷 Photo' : `📎 ${files[0].name || 'File'}`) : `📎 ${files.length} attachments`)

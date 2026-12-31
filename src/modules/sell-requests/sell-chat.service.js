@@ -15,6 +15,7 @@ import { query } from '../../config/database.js'
 import { SellError, tx } from './sell-requests.service.js'
 import { notifySellEvent } from './sell-requests.notify.js'
 import { attachmentPreview, cleanAttachments, viewAttachments } from '../../utils/chat-attachments.js'
+import { protectAttachments } from '../../utils/chat-files.js'
 
 const OPEN = ['PENDING', 'IN_PROGRESS']
 const WRITABLE = ['PENDING', 'IN_PROGRESS', 'APPROVED']
@@ -143,7 +144,7 @@ export async function customerSend(userId, id, vendorId, bodyRaw, filesRaw) {
     const body = cleanBody(bodyRaw, { assigned, files, recent: assigned ? [] : await recentLines(client, id, vendorId, 'CUSTOMER') })
     await client.query(
       `INSERT INTO sell_request_messages (request_id, vendor_id, sender_role, sender_user_id, body, attachments, customer_read_at) VALUES ($1,$2,'CUSTOMER',$3,$4,$5::jsonb,NOW())`,
-      [id, vendorId, userId, body, JSON.stringify(files)])
+      [id, vendorId, userId, body, JSON.stringify(await protectAttachments(files))])
     return body || attachmentPreview(files)
   })
   await notifySellEvent('MESSAGE_FROM_CUSTOMER', id, { vendorId, preview, skipCustomer: true })
@@ -187,7 +188,7 @@ export async function vendorSend(actor, id, bodyRaw, filesRaw) {
     const text = cleanBody(bodyRaw, { assigned, files, recent: assigned ? [] : await recentLines(client, id, actor.vendorId, 'VENDOR') })
     await client.query(
       `INSERT INTO sell_request_messages (request_id, vendor_id, sender_role, sender_user_id, body, attachments, vendor_read_at) VALUES ($1,$2,'VENDOR',$3,$4,$5::jsonb,NOW())`,
-      [id, actor.vendorId, actor.userId || null, text, JSON.stringify(files)])
+      [id, actor.vendorId, actor.userId || null, text, JSON.stringify(await protectAttachments(files))])
     return text || attachmentPreview(files)
   })
   notifySellEvent('MESSAGE_FROM_VENDOR', id, { vendorId: actor.vendorId, preview: body })
