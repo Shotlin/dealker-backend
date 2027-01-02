@@ -6,6 +6,7 @@ import { env } from "./config/env.js";
 import { query } from "./config/database.js";
 import { redis } from "./config/redis.js";
 import { sanitize } from "./middlewares/sanitize.js";
+import { allowEmptyDelete } from "./middlewares/allow-empty-delete.js";
 import { installRouteCollector } from "./utils/permission-audit.js";
 
 /**
@@ -40,6 +41,10 @@ export const buildApp = async () => {
       },
     },
   });
+
+  // Before any route or body parsing: a DELETE with no body must not be refused
+  // just because the client labelled it JSON (see the middleware).
+  app.addHook("onRequest", allowEmptyDelete);
 
   // ─── PLUGINS (order matters) ────────────────────────────
   await app.register(import("./plugins/errorHandler.plugin.js"));
